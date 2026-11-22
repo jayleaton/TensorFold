@@ -65,11 +65,11 @@ const Fake = struct {
     }
 };
 
-const Bufs = struct { y: u64 = 0x1000_0000, wts: u64 = 0x2000_0000, moe_f32: u64 = 0x3000_0000, slots: usize = slots };
+const Bufs = struct { y: u64 = 0x1000_0000, wts: u64 = 0x2000_0000, moe_f32: u64 = 0x3000_0000, slots: usize = slots, picks: u64 = 0, moe_act: u64 = 0, cap: usize = 0, owner: ?@import("cuda_owner_slots.zig").Bufs = null };
 
 const Pass = struct {
     s: *const Bufs,
-    k: struct { moe_sum: cuda.Function },
+    k: struct { moe_sum: cuda.Function, owner_pack: cuda.Function = undefined, owner_sum: cuda.Function = undefined },
     stream: cuda.Stream,
     pending_f32: bool = false,
 };
@@ -122,7 +122,7 @@ test "the ranks' rows cover a split pass once, in blocks that pad at most the sc
     try expectEqual(@as(usize, 2 * 8192), exchange.clearedRows(2, batch.max_chunk));
 }
 
-test "a split pass reduce-scatters its rank's block in place, sums that block's rows and gathers the sums in place" {
+test "a split pass under capture reduce-scatters its rank's block in place, sums that block's rows and gathers the sums in place" {
     var d: cuda.Driver = undefined;
     d.api.cuLaunchKernel = Fake.launch;
     const bufs: Bufs = .{};
@@ -132,7 +132,7 @@ test "a split pass reduce-scatters its rank's block in place, sums that block's 
         defer close(pair);
         var pass: Pass = .{ .s = &bufs, .k = .{ .moe_sum = .{ .d = &d, .handle = @ptrFromInt(1) } }, .stream = .{ .d = &d, .handle = null } };
         Fake.reset();
-        try exchange.run(&pass, &c, n);
+        try exchange.run(&pass, &c, null, n);
         const h = (n + 1) / 2;
         const lo = rank * h;
         const rows = if (rank == 0) h else n - h;

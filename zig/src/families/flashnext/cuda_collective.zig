@@ -68,7 +68,8 @@ pub const Collective = struct {
         return c.lib.check(result, "NCCL nonblocking operation");
     }
 
-    fn wait(c: *Collective, stream: ?cuda.Stream, until: u64) !void {
+    /// Until NCCL has taken the queued work and `point` (null, a stream or an event) is done.
+    fn wait(c: *Collective, point: anytype, until: u64) !void {
         errdefer c.abort();
         while (true) {
             try c.link.checkPeer();
@@ -77,9 +78,8 @@ pub const Collective = struct {
             try c.lib.check(c.api.ncclCommGetAsyncError(c.comm, &state), "ncclCommGetAsyncError");
             if (state != 0 and state != 7) return c.lib.check(state, "NCCL asynchronous operation");
             if (state == 0) {
-                if (stream) |s| {
-                    if (try s.done()) return;
-                } else return;
+                if (@TypeOf(point) == @TypeOf(null)) return;
+                if (try point.done()) return;
             }
             wire.pause();
         }
@@ -89,6 +89,12 @@ pub const Collective = struct {
     pub fn finish(c: *Collective, stream: cuda.Stream) !void {
         if (c.failed or c.comm == null) return error.RankDisconnected;
         try c.wait(stream, wire.deadline(c.timeout_ms));
+    }
+
+    /// Wait for `event` with finish's peer, asynchronous-error and timeout checks: the host reads what it recorded.
+    pub fn reached(c: *Collective, event: cuda.Event) !void {
+        if (c.failed or c.comm == null) return error.RankDisconnected;
+        try c.wait(event, wire.deadline(c.timeout_ms));
     }
 
     pub fn benchmarkShape(c: *Collective) !nccl.Shape {
@@ -147,6 +153,26 @@ pub const Collective = struct {
         errdefer c.abort();
         try c.link.checkPeer();
         try c.submitted(c.lib.api.ncclAllReduce(values, values, count, .f32, .sum, c.comm, stream.handle));
+        try c.wait(null, wire.deadline(c.timeout_ms));
+    }
+
+    /// `sent` FP32 values to the peer from `send` and `got` from it into `recv`, in one group; zero posts nothing.
+    pub fn swap(c: *Collective, stream: cuda.Stream, send: u64, sent: usize, recv: u64, got: usize) !void {
+        if (c.failed or c.comm == null) return error.RankDisconnected;
+        if (sent == 0 and got == 0) return;
+        errdefer c.abort();
+        try c.link.checkPeer();
+        const peer: c_int = @intCast(1 - c.rank);
+        try c.lib.check(c.lib.api.ncclGroupStart(), "ncclGroupStart");
+        if (sent != 0) c.submitted(c.lib.api.ncclSend(send, sent, .f32, peer, c.comm, stream.handle)) catch |e| {
+            _ = c.lib.api.ncclGroupEnd();
+            return e;
+        };
+        if (got != 0) c.submitted(c.lib.api.ncclRecv(recv, got, .f32, peer, c.comm, stream.handle)) catch |e| {
+            _ = c.lib.api.ncclGroupEnd();
+            return e;
+        };
+        try c.submitted(c.lib.api.ncclGroupEnd());
         try c.wait(null, wire.deadline(c.timeout_ms));
     }
 

@@ -9,6 +9,7 @@ const gather_lanes = @import("cuda_ple_gather_lanes.zig");
 const tk = @import("cuda_tile_kernels.zig");
 const load = @import("cuda_prompt_load.zig");
 const shared = @import("cuda_batch_side.zig");
+const owner_slots = @import("cuda_owner_slots.zig");
 const layers_n = wt.layers_n;
 const linear_n = wt.linear_n;
 const dims = wt.dims;
@@ -71,10 +72,6 @@ pub const gdn_fused_threads: u32 = 384;
 /// Pairs an expert item takes: the core rows kernel's tile.
 const rows_tile: usize = cuda.experts.RowsExperts.tile;
 const plan_small: usize = cuda.grouped.small;
-
-fn cint(v: usize) c_int {
-    return @intCast(v);
-}
 
 fn cdiv(a: usize, b: usize) usize {
     return (a + b - 1) / b;
@@ -330,6 +327,7 @@ pub const Scratch = struct {
     host: ?cuda.HostBuffer = null,
     /// The uploads from `host` and the event recorded after a pass's last one: the next pass waits before writing it.
     staging: ?Staging(Uploads) = null,
+    owner: ?owner_slots.Bufs = null, // --tp 2: the owner-slot exchange's prefix sums
 
     fn add(s: *Scratch, gpa: std.mem.Allocator, d: *const cuda.Driver, len: usize) !u64 {
         var b = try cuda.DeviceBuffer.alloc(d, @max(len, 256));
@@ -402,7 +400,7 @@ pub const Scratch = struct {
         n += cap * dims * 2 + cap * (dims / 32) * 4 + cap * wide * 2 + cap * dims * 2 + 4 * cap * dims * 4;
         n += cap * wide * 2 * 2 + cap * streams * 4 + vocab * 2 + head_rows * vocab + half * 4 + 4096;
         n += (cap + 1) * dims * 4 + cap * pocket_stride * 4;
-        n += cap * out_k * 4 + cap * dims * 6;
+        n += cap * out_k * 4 + cap * dims * 6 + (if (z.owner) owner_slots.Bufs.ints(cap) * 4 else 0);
         return n;
     }
 
@@ -497,6 +495,7 @@ pub const Scratch = struct {
         try stream.synchronize();
         s.host = try cuda.HostBuffer.alloc(d, hostAt(cap)[5]);
         s.staging = .{ .q = .{ .stream = stream, .event = try cuda.Event.init(d, false) } };
+        if (z.owner) s.owner = try owner_slots.Bufs.alloc(d, cap);
         if (shared.on()) s.side = try shared.Side.init(d); // last: a refused allocation above never makes a stream
         return s;
     }
@@ -507,6 +506,7 @@ pub const Scratch = struct {
             g.ready() catch {};
             g.q.event.deinit();
         }
+        if (s.owner) |*o| o.free();
         if (s.host) |*h| h.free();
         if (s.side) |*x| x.deinit();
         for (s.bufs.items) |*b| b.free();

@@ -26,7 +26,7 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
         if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").run(self, native, n);
         if (native.world != 1) {
             const collective = self.m.collective orelse return error.TensorParallelUnavailable;
-            if (exchange.rowSplit(native.world, n)) return exchange.run(self, collective, n);
+            if (exchange.rowSplit(native.world, n)) return exchange.run(self, collective, null, n);
             try collective.sum(self.stream, s.y, pairs * dims);
         }
         return;
@@ -43,7 +43,7 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
         if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").run(self, native, n);
         if (native.world != 1) {
             const collective = self.m.collective orelse return error.TensorParallelUnavailable;
-            if (exchange.rowSplit(native.world, n)) return exchange.run(self, collective, n);
+            if (exchange.rowSplit(native.world, n)) return exchange.run(self, collective, null, n);
             try collective.sum(self.stream, s.y, pairs * dims);
         }
         return;
@@ -55,6 +55,8 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
     const picks = if (native.world == 1) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
     const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
     if (zs.clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
+    const split = native.world != 1 and exchange.rowSplit(native.world, n);
+    const planned = if (split) try exchange.plan(self, .{ .first = owned.first, .count = owned.count, .split = native.split_shared, .rank = native.rank }, n) else null;
     const side = try shared.fork(self, native, n);
     switch (owned.format) {
         .nvfp4 => {
@@ -70,7 +72,7 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
     if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").run(self, native, n);
     if (native.world != 1) {
         const collective = self.m.collective orelse return error.TensorParallelUnavailable;
-        if (exchange.rowSplit(native.world, n)) return exchange.run(self, collective, n);
+        if (split) return exchange.run(self, collective, planned, n);
         try collective.sum(self.stream, s.y, pairs * dims);
     }
 }

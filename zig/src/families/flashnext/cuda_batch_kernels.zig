@@ -104,6 +104,9 @@ pub const Kernels = struct {
     moe_sum: cuda.Function,
     copy_cols: cuda.Function,
     ep_picks: cuda.Function,
+    owner_rows: cuda.Function,
+    owner_pack: cuda.Function,
+    owner_sum: cuda.Function,
     shift: cuda.Function,
     /// Each sparse row's top blocks (attention._select / _select_tiles), native.
     select: cuda.Function,
@@ -147,6 +150,9 @@ pub const Kernels = struct {
         k.moe_sum = try k.batch.function("fn_moe_sum");
         k.copy_cols = try k.batch.function("fn_copy_cols");
         k.ep_picks = try k.batch.function("fn_ep_picks");
+        k.owner_rows = try k.batch.function("fn_owner_rows");
+        k.owner_pack = try k.batch.function("fn_owner_pack");
+        k.owner_sum = try k.batch.function("fn_owner_sum");
         k.shift = try k.batch.function("fn_shift_window");
         k.select = try k.batch.function("fn_qsa_select");
         k.select_lanes = try k.batch.function("fn_qsa_select_lanes");

@@ -23,10 +23,10 @@ pub fn run(gpu: check.Gpu, c: *Collective, stream: cuda.Stream, rank: usize) !vo
     defer glue.deinit();
     var mod = try cuda.Module.load(gpu.d, cuda.kernels.flashnext_batch);
     defer mod.unload();
-    const k: Kernels = .{ .moe_sum = try mod.function("fn_moe_sum") };
+    const k: Kernels = .{ .moe_sum = try mod.function("fn_moe_sum"), .owner_rows = try mod.function("fn_owner_rows"), .owner_pack = try mod.function("fn_owner_pack"), .owner_sum = try mod.function("fn_owner_sum") };
     const tri: flash.Tri = .{ .s = stream, .own = &glue };
-    for ([_]usize{ 65, 66, 67, 255, 1536, 1537, 8192 }) |n| try pass(gpu, c, stream, tri, k, rank, n);
-    check.pass("rank {d}: the exchange's written rows, square sums and normalized rows equal the all-reduce's for 65 to 8,192 rows, odd and even; a changed sum fails", .{rank});
+    for ([_]usize{ 65, 66, 67, 255, 1536, 1537, 8192 }) |n| for ([_]Mode{ .owner_split, .owner_whole, .scatter }) |mode| try pass(gpu, c, stream, tri, k, rank, n, mode);
+    check.pass("rank {d}: the owner-slot exchange's (split and whole shared slot) and the reduce-scatter's written rows, square sums and normalized rows equal the all-reduce's for 65 to 8,192 rows, odd and even; a changed sum fails", .{rank});
 }
 
 /// sumBlock leaves block `rank` of the two ranks' values summed exactly, from one value to a vocabulary half.
@@ -76,8 +76,10 @@ fn planted(gpu: check.Gpu, c: *Collective, stream: cuda.Stream, rank: usize) !vo
     check.pass("rank {d}: reduce-scatter equals the all-reduce on planted -0, subnormals, extremes, infinities, NaN and two-rank values", .{rank});
 }
 
-const Kernels = struct { moe_sum: cuda.Function };
-const Bufs = struct { y: u64, wts: u64, moe_f32: u64, slots: usize = slots };
+const Kernels = struct { moe_sum: cuda.Function, owner_rows: cuda.Function, owner_pack: cuda.Function, owner_sum: cuda.Function };
+const Bufs = struct { y: u64, wts: u64, moe_f32: u64, slots: usize = slots, picks: u64, moe_act: u64, cap: usize, owner: ?flash.owner_slots.Bufs };
+/// The owner-slot exchange with the shared slot split or whole on rank 0, or the reduce-scatter a capture keeps.
+const Mode = enum { owner_split, owner_whole, scatter };
 const Pass = struct { s: *const Bufs, k: Kernels, stream: cuda.Stream, pending_f32: bool = false };
 
 /// A writeback's outputs over the pass's rows and the spare one, poisoned so a row no launch writes shows.
@@ -131,10 +133,11 @@ fn bf16(v: f32) u16 {
     return @truncate(@as(u32, @bitCast(v)) >> 16);
 }
 
-/// Routed pairs owned by a rank drawn per pair, the shared slot's columns in halves; a few elements on both ranks.
-fn fill(y: []f32, wts: []f32, n: usize, rank: usize) void {
+/// Routed owners drawn per pair (picks to match), the shared slot halved or rank 0's; a scatter's few on both ranks.
+fn fill(y: []f32, wts: []f32, picks: []i32, n: usize, rank: usize, mode: Mode) void {
     @memset(y, 0);
     @memset(wts, 0);
+    @memset(picks, 0);
     for (0..n) |r| for (0..slots) |k| {
         const pair = r * slots + k;
         const w = mix(pair ^ 0x77);
@@ -142,24 +145,35 @@ fn fill(y: []f32, wts: []f32, n: usize, rank: usize) void {
         if (r == 3 and k == 4) wts[pair] = std.math.nan(f32);
         if (r == 5 and k == 2) wts[pair] = std.math.inf(f32);
         const owner = mix(pair ^ 0x3a) & 1;
+        picks[pair] = if (k == slots - 1) 512 else @intCast(owner * 256 + mix(pair ^ 0x91) % 256);
         for (0..dims) |d| {
             const at = pair * dims + d;
             const h = mix(at);
-            const own = if (k == slots - 1) (d >= dims / 2) == (rank == 1) else owner == rank;
-            if (own) y[at] = value(h) else if (h % 50_021 == 7) y[at] = value(mix(h)) * 0.75;
+            const shared = if (mode == .owner_whole) rank == 0 else (d >= dims / 2) == (rank == 1);
+            const own = if (k == slots - 1) shared else owner == rank;
+            if (own) y[at] = value(h) else if (mode == .scatter and h % 50_021 == 7) y[at] = value(mix(h)) * 0.75;
         }
     };
 }
 
 /// The all-reduce and both mode-2 writebacks against the exchange and both mode-4 writebacks, on the same inputs.
-fn pass(gpu: check.Gpu, c: *Collective, stream: cuda.Stream, tri: flash.Tri, k: Kernels, rank: usize, n: usize) !void {
+fn pass(gpu: check.Gpu, c: *Collective, stream: cuda.Stream, tri: flash.Tri, k: Kernels, rank: usize, n: usize, mode: Mode) !void {
     const a = gpu.gpa;
     const rows = n + 1;
     const y = try a.alloc(f32, rows * slots * dims);
     defer a.free(y);
     const wts = try a.alloc(f32, rows * slots);
     defer a.free(wts);
-    fill(y, wts, n, rank);
+    const picks = try a.alloc(i32, rows * slots);
+    defer a.free(picks);
+    fill(y, wts, picks, n, rank, mode);
+    var pd = try cuda.DeviceBuffer.fromHost(gpu.d, std.mem.sliceAsBytes(picks));
+    defer pd.free();
+    // the experts' activations: the owner-slot rounds pack into them, several rounds a full chunk
+    var act = try cuda.DeviceBuffer.alloc(gpu.d, n * slots * 640 * 2);
+    defer act.free();
+    var ob = try flash.owner_slots.Bufs.alloc(gpu.d, n);
+    defer ob.free();
     const hs = try a.alloc(u16, n * wide + n * streams);
     defer a.free(hs);
     for (hs, 0..) |*v, i| v.* = bf16(@as(f32, @floatFromInt(mix(i ^ 0x51) >> 40)) / (1 << 23) - 1);
@@ -199,9 +213,12 @@ fn pass(gpu: check.Gpu, c: *Collective, stream: cuda.Stream, tri: flash.Tri, k: 
     try tri.hcWriteback(h, outs[0].hout.ptr, outs[0].pss.ptr, dummy.ptr, "*bf16", inj, y_a.ptr, "*fp32", wd.ptr, "*fp32", rs, n, dims, streams, 2, 10, 11, 1);
     try tri.hcWritebackNorm(h, outs[1].hout.ptr, outs[1].pss.ptr, dummy.ptr, inj, y_a.ptr, wd.ptr, sc, outs[1].norm.ptr, eps, rs, n, dims, streams, 2, 10, 11, 1);
 
-    const bufs: Bufs = .{ .y = y_b.ptr, .wts = wd.ptr, .moe_f32 = moe.ptr };
+    const bufs: Bufs = .{ .y = y_b.ptr, .wts = wd.ptr, .moe_f32 = moe.ptr, .picks = pd.ptr, .moe_act = act.ptr, .cap = n, .owner = ob };
     var p: Pass = .{ .s = &bufs, .k = k, .stream = stream };
-    try flash.moe_exchange.run(&p, c, n);
+    const o: flash.moe_exchange.Owner = .{ .first = rank * 256, .count = 256, .split = mode == .owner_split, .rank = rank };
+    const planned = if (mode == .scatter) null else try flash.moe_exchange.plan(&p, o, n);
+    try check.expect((planned != null) == (mode != .scatter), "rank {d}: the owner-slot exchange plans outside a capture", .{rank});
+    try flash.moe_exchange.run(&p, c, planned, n);
     try check.expect(p.pending_f32, "rank {d}: the exchange leaves its sum pending in fp32", .{rank});
     try tri.hcWriteback(h, outs[2].hout.ptr, outs[2].pss.ptr, moe.ptr, "*fp32", inj, dummy.ptr, "*bf16", dummy.ptr, "*bf16", rs, n, dims, streams, 4, 1, 1, 1);
     try tri.hcWritebackNorm(h, outs[3].hout.ptr, outs[3].pss.ptr, moe.ptr, inj, dummy.ptr, dummy.ptr, sc, outs[3].norm.ptr, eps, rs, n, dims, streams, 4, 1, 1, 1);
@@ -235,5 +252,5 @@ fn pass(gpu: check.Gpu, c: *Collective, stream: cuda.Stream, tri: flash.Tri, k: 
     const ref = try check.download(gpu, outs[0].hout);
     defer a.free(ref);
     try check.expect(!std.mem.eql(u8, changed, ref), "rank {d}: a flipped sum bit at {d} changes the written rows", .{ rank, at });
-    check.pass("rank {d}: {d} rows: exchange bytes equal the all-reduce's; nothing written past the spare row; the changed-sum control fails as planted", .{ rank, n });
+    check.pass("rank {d}: {d} rows, {t}: exchange bytes equal the all-reduce's; nothing written past the spare row; the changed-sum control fails as planted", .{ rank, n, mode });
 }

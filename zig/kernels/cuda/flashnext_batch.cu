@@ -584,6 +584,7 @@ extern "C" __global__ void fn_ep_picks(const int* __restrict__ picks, int* __res
 }
 
 #include "flashnext_gdn_tpr.cuh"
+#include "flashnext_owner.cuh"
 
 // The prompt GDN block in one kernel a value head (front, chain, gated norm; their bits), no fp32 rows through memory.
 #include "flashnext_gdn_fused.cuh"

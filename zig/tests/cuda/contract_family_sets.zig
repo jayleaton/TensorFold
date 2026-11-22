@@ -30,6 +30,7 @@ pub const Sets = struct {
     qwen3_asr: *@import("contract_qwen3_asr.zig").Set,
     glm_vision: *@import("contract_glm_vision.zig").Set,
     modelopt: *@import("contract_flashnext_modelopt.zig").Set,
+    owner: *@import("contract_flashnext_owner.zig").Set,
     grouped: *Grouped,
     flashnext: *@import("contract_flashnext_more.zig").Set,
     exl3: *@import("contract_exl3.zig").Set,
@@ -92,6 +93,8 @@ pub const Sets = struct {
         errdefer glm_vision.deinit();
         const modelopt = try @import("contract_flashnext_modelopt.zig").Set.init(gpu, s, a, list);
         errdefer modelopt.deinit();
+        const owner = try @import("contract_flashnext_owner.zig").Set.init(gpu, s, a, list);
+        errdefer owner.deinit();
         const grouped = try gpu.gpa.create(Grouped);
         errdefer gpu.gpa.destroy(grouped);
         grouped.* = Grouped.init(gpu, s, affine4);
@@ -178,6 +181,7 @@ pub const Sets = struct {
             .qwen3_asr = qwen3_asr,
             .glm_vision = glm_vision,
             .modelopt = modelopt,
+            .owner = owner,
             .grouped = grouped,
             .flashnext = flashnext,
             .exl3 = exl3,
@@ -227,6 +231,7 @@ pub const Sets = struct {
         sets.flashnext.deinit();
         sets.grouped.deinit();
         sets.gpa.destroy(sets.grouped);
+        sets.owner.deinit();
         sets.modelopt.deinit();
         sets.qwen3_asr.deinit();
         sets.nemo_audio.deinit();
