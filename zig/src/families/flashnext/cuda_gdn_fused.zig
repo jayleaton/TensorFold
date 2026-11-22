@@ -1,10 +1,11 @@
-//! The prompt GDN block's launches: fn_gdn_fused (front, chain, gated norm in one kernel a value head), the gated norm.
+//! The prompt GDN block's launches: fn_gdn_fused (front, chain, gated norm in one kernel a value head), its split form.
 const std = @import("std");
 const cuda = @import("cuda");
 const gdn = @import("cuda_gdn.zig");
 const Heads = @import("cuda_heads.zig").Heads;
 const parts = @import("cuda_batch_state.zig");
 const eps = @import("cuda_prompt_wt.zig").eps;
+const Gdn = @import("cuda_batch_kernels.zig").Gdn;
 
 /// One kernel a value head for a lone stream's pass, unless TF_FLASHNEXT_GDN_FUSED=0 (three launches, the same bits).
 pub fn on() bool {
@@ -42,4 +43,54 @@ pub fn norm(f: cuda.Function, stream: cuda.Stream, ys: u64, proj: u64, norm_w: u
     b.add(eps);
     for ([_]u64{ out, xs }) |v| b.add(v);
     try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = heads.nv }, .block = .{ .x = gdn.dv } }, stream, &b);
+}
+
+/// fn_gdn_chain_split's state rows a block (gdn_split::ROWS) and threads a row (gdn_split::TPR).
+pub const split_rows: u32 = 64;
+pub const split_tpr: u32 = 8;
+pub const split_threads: u32 = split_rows * split_tpr;
+/// fn_gdn_chain_split's staged rows: 2 x 16 steps of q, k (128 fp32 each), its v rows, g and beta.
+pub const split_smem: u32 = 2 * 16 * ((2 * 128 + split_rows) * 4 + 16);
+
+/// Whether a pass on heads h splits each head's state rows over blocks: when every block has an SM of its own.
+pub fn splitOn(sms: u32, h: Heads) bool {
+    return sms >= h.nv * (gdn.dv / split_rows);
+}
+
+/// The unfused rows the split form passes through memory: fn_gdn_front's outputs and the chain's readouts.
+pub const Rows = struct { q: u64, k: u64, v: u64, gb: u64, ys: u64 };
+
+/// A prompt pass's GDN block: the split form where splitOn allows, else fn_gdn_fused; the same bits either way.
+pub fn run(g: *const Gdn, stream: cuda.Stream, in: In, rows: usize, r: Rows, out: u64, xs: u64, sms: u32) !void {
+    if (splitOn(sms, in.heads)) return split(g, stream, in, rows, r, out, xs);
+    try launch(g.fused, stream, in, rows, out, xs);
+}
+
+/// The split form of `launch`: fn_gdn_front, fn_gdn_chain_split (marks included) and fn_gdn_norm, launch's bits.
+pub fn split(g: *const Gdn, stream: cuda.Stream, in: In, rows: usize, r: Rows, out: u64, xs: u64) !void {
+    const h = in.heads;
+    var f: cuda.Args = .{};
+    for ([_]u64{ in.proj, in.conv, in.cw, in.a_log, in.dt, r.q, r.k, r.v, r.gb }) |v| f.add(v);
+    try cuda.launch.launch(g.front, .{ .grid = .{ .x = @intCast(rows), .y = h.nk + h.nv }, .block = .{ .x = 256 } }, stream, &f);
+    var a: cuda.Args = .{};
+    for ([_]u64{ r.q, r.k, r.v, r.gb, in.state, in.state_out }) |v| a.add(v);
+    a.add(@as(c_int, @intCast(rows)));
+    a.add(r.ys);
+    // the marks run with whole heads only: a rank's half set (fn_gdn_chain_split_h8) takes none
+    std.debug.assert(h.nv == gdn.nv or (in.cuts[0].row == 0 and in.cuts[1].row == 0));
+    if (h.nv == gdn.nv) for (in.cuts) |c| {
+        a.add(@as(c_int, @intCast(c.row)));
+        a.add(c.state);
+    };
+    const grid: cuda.launch.Dim3 = .{ .x = h.nv, .y = @as(u32, @intCast(gdn.dv)) / split_rows };
+    try cuda.launch.launch(g.split, .{ .grid = grid, .block = .{ .x = split_threads }, .shared = split_smem }, stream, &a);
+    try norm(g.norm, stream, r.ys, in.proj, in.norm, out, xs, rows, h);
+}
+
+test "the split chain runs where each of its blocks has an SM: a GB10's rank halves, every head set on 188 SMs" {
+    try std.testing.expect(!splitOn(48, .full));
+    try std.testing.expect(splitOn(48, .half));
+    try std.testing.expect(splitOn(96, .full));
+    try std.testing.expect(splitOn(188, .full) and splitOn(188, .half));
+    try std.testing.expect(!splitOn(40, .half));
 }

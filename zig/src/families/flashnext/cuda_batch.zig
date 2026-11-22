@@ -262,7 +262,7 @@ pub fn Pass(comptime Tri: type) type {
                 // the three in one kernel a value head: the same per-row op sequences, no fp32 rows through memory
                 const st = self.seq.state[li].ptr;
                 const in: gdn_fused.In = .{ .proj = s.proj, .conv = self.seq.conv[li].ptr, .cw = lw.cw.ptr, .a_log = lw.a_log.ptr, .dt = lw.dt.ptr, .state = st, .state_out = if (keep.state_out != 0) keep.state_out else st, .norm = lw.norm.ptr, .heads = h, .cuts = cuts };
-                try gdn_fused.launch(g.fused, self.stream, in, n, s.gout, s.gxs);
+                try gdn_fused.run(g, self.stream, in, n, .{ .q = s.gq, .k = s.gk, .v = s.gv, .gb = s.ggb, .ys = s.ys }, s.gout, s.gxs, self.k.forms.sms);
             } else if (self.lanes.len == 0 and keep.log != 0) {
                 // pending rows (one GPU, whole heads: --tp refuses them): the window goes into the log after them
                 try late.front(self.k, self.stream, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, keep);

@@ -28,6 +28,8 @@ pub const tile_kernels = @import("cuda_tile_kernels.zig");
 pub const tiles = @import("cuda_tiles.zig");
 pub const readout_fused = @import("readout_fused.zig");
 pub const gdn = @import("cuda_gdn.zig");
+/// The prompt GDN block's launches and its split chain's sizes, which flashnext-gdn-split-contract launches.
+pub const gdn_fused = @import("cuda_gdn_fused.zig");
 pub const mlp = @import("cuda_mlp.zig");
 pub const moe = @import("cuda_moe.zig");
 pub const attn = @import("cuda_attn.zig");

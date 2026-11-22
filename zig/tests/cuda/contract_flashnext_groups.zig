@@ -6,6 +6,7 @@ const flash = @import("flashnext");
 const check = @import("check.zig");
 const glue_k = @import("contract_flashnext_glue.zig");
 const heads_k = @import("contract_flashnext_heads.zig");
+const split_k = @import("contract_flashnext_split.zig");
 const Columns = @import("contract_flashnext_columns.zig").Columns;
 const lay = @import("flashnext_gdn_heads.zig");
 
@@ -22,6 +23,7 @@ pub const Set = struct {
     ranks: [std.enums.values(heads_k.Kind).len * 2]heads_k.Rank = undefined,
     n_ranks: usize = 0,
     columns: [4]Columns = undefined,
+    split: ?split_k.Set = null,
     n_columns: usize = 0,
 
     /// Every registration onto `kernels`, from the flashnext_batch, flashnext_attn and flashnext_hcf images.
@@ -54,6 +56,8 @@ pub const Set = struct {
             self.n_ranks += 1;
         };
         for (&self.ranks) |*m| try kernels.append(a, m.kernel());
+        self.split = .{};
+        try self.split.?.add(gpu, s, batch, kernels);
         for (&self.columns, 0..) |*m, i| {
             m.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = try batch.function("fn_copy_cols"), .slot = i % 2 == 1, .control = i >= 2 };
             self.n_columns += 1;
@@ -62,6 +66,7 @@ pub const Set = struct {
     }
 
     pub fn deinit(self: *Set) void {
+        if (self.split) |*x| x.deinit();
         for (self.columns[0..self.n_columns]) |*m| m.deinit();
         for (self.ranks[0..self.n_ranks]) |*m| m.deinit();
         for (self.glues[0..self.n_glues]) |*m| m.deinit();

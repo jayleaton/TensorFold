@@ -8,6 +8,7 @@ const qmm_smem = state.qmm_smem;
 const chain_tpr_smem = state.chain_tpr_smem;
 const gdn_fused_smem = state.gdn_fused_smem;
 const Heads = @import("cuda_heads.zig").Heads;
+const gdn_fused = @import("cuda_gdn_fused.zig");
 
 /// The DeltaNet kernels of one head geometry: the full heads', or their `_h8` twins' (8 key and 24 value heads).
 pub const Gdn = struct {
@@ -18,10 +19,12 @@ pub const Gdn = struct {
     /// front + chain + gated norm in one kernel a value head (prompt passes of 64 rows or more).
     fused: cuda.Function,
     norm: cuda.Function,
+    /// fused's chain with each value head's state rows over several blocks (fn_gdn_front and fn_gdn_norm around it).
+    split: cuda.Function,
 
     /// The entry point of `field` for the full heads (suffix "") or a twin set (suffix "_h8").
     pub fn symbol(comptime field: []const u8, comptime suffix: [:0]const u8) [:0]const u8 {
-        const names = .{ .front = "fn_gdn_front", .chain = "fn_gdn_rows", .chain_to = "fn_gdn_rows_to", .chain_tpr = "fn_gdn_chain_tpr", .fused = "fn_gdn_fused", .norm = "fn_gdn_norm" };
+        const names = .{ .front = "fn_gdn_front", .chain = "fn_gdn_rows", .chain_to = "fn_gdn_rows_to", .chain_tpr = "fn_gdn_chain_tpr", .fused = "fn_gdn_fused", .norm = "fn_gdn_norm", .split = "fn_gdn_chain_split" };
         return @field(names, field) ++ suffix;
     }
 
@@ -30,6 +33,7 @@ pub const Gdn = struct {
         inline for (@typeInfo(Gdn).@"struct".field_names) |name| @field(g, name) = try m.function(symbol(name, suffix));
         try g.chain_tpr.allowDynamicShared(chain_tpr_smem);
         try g.fused.allowDynamicShared(gdn_fused_smem);
+        try g.split.allowDynamicShared(gdn_fused.split_smem);
         return g;
     }
 };
@@ -38,6 +42,7 @@ pub const Gdn = struct {
 pub const Forms = struct {
     gdn_fused: bool = true, // TF_FLASHNEXT_GDN_FUSED
     gdn_chain_tpr: bool = false, // TF_FLASHNEXT_GDN_CHAIN_TPR
+    sms: u32 = 0, // the device's multiprocessors: the fused block's passes split their chains on enough (splitOn)
     hc_fuse: bool = true, // TF_FLASHNEXT_HC_FUSE
     in_pass: bool = true, // TF_FLASHNEXT_KEEP_INPASS
     readout_rows: usize = 64, // TF_FLASHNEXT_READOUT_ROWS (maxInt: never)
@@ -46,7 +51,7 @@ pub const Forms = struct {
 
     pub fn resolve() Forms {
         return .{
-            .gdn_fused = @import("cuda_gdn_fused.zig").on(),
+            .gdn_fused = gdn_fused.on(),
             .gdn_chain_tpr = @import("cuda_gdn.zig").chainTpr(),
             .hc_fuse = @import("cuda_batch_hc.zig").on(),
             .in_pass = @import("cuda_lanes_snap.zig").keepInPass(),
@@ -137,6 +142,7 @@ pub const Kernels = struct {
         const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
         if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times
         const sms = try currentSmCount(d);
+        k.forms.sms = @intCast(sms);
         k.nvfp4 = try cuda.experts.Nvfp4Experts.load(d, @intCast(sms));
         errdefer k.nvfp4.unload();
         k.fp8 = try cuda.experts.Fp8Experts.load(d, @intCast(sms));
@@ -211,7 +217,7 @@ pub const Kernels = struct {
 };
 
 test "a split layer's DeltaNet launches, the rollback replay's front and chain too, take the _h8 twins; a whole one today's" {
-    const want = [_][:0]const u8{ "fn_gdn_front_h8", "fn_gdn_rows_h8", "fn_gdn_rows_to_h8", "fn_gdn_chain_tpr_h8", "fn_gdn_fused_h8", "fn_gdn_norm_h8" };
+    const want = [_][:0]const u8{ "fn_gdn_front_h8", "fn_gdn_rows_h8", "fn_gdn_rows_to_h8", "fn_gdn_chain_tpr_h8", "fn_gdn_fused_h8", "fn_gdn_norm_h8", "fn_gdn_chain_split_h8" };
     const names = @typeInfo(Gdn).@"struct".field_names;
     inline for (names, want) |field, name| {
         try std.testing.expectEqualStrings(name, Gdn.symbol(field, "_h8"));
