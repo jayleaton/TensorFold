@@ -80,9 +80,13 @@ __device__ __forceinline__ void hc_writeback(const __nv_bfloat16* H, __nv_bfloat
         branch = rbf(acc);
     }
     const int warp = threadIdx.x >> 5;
-    for (int s = 0; s < S; ++s) {
+    float hin[MAXS];  // every stream's H read before the first HOUT store (they may alias): the S loads fly together
+#pragma unroll
+    for (int s = 0; s < MAXS; ++s) hin[s] = s < S ? bf(H[(static_cast<long long>(r) * S + s) * D + d]) : 0.0f;
+#pragma unroll
+    for (int s = 0; s < MAXS && s < S; ++s) {
         const long long at = static_cast<long long>(r) * S * D + static_cast<long long>(s) * D + d;
-        float hv = bf(H[at]);
+        float hv = hin[s];
         if constexpr (MODE != 0) {
             hv = rbf(__fmaf_rn(branch, bf(INJ[r * S + s]), hv));
             HOUT[at] = __float2bfloat16_rn(hv);
