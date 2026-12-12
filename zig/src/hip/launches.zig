@@ -367,6 +367,8 @@ pub const Launcher = struct {
         l.sum_partials = try att.function("tf_sum_partials");
         l.mamba = try mamba.Fns.load(l.mods[@backingInt(kernels.Group.mamba)]);
         l.draft = try draft.Fns.load(l.mods[@backingInt(kernels.Group.draft)]);
+        try l.draft.initFlags(r);
+        errdefer l.draft.deinitFlags(r);
         l.exl3 = try exl3.Fns.load(l.mods[@backingInt(kernels.Group.exl3)]);
         l.dsv41 = try dsv41.Fns.load(l.mods[@backingInt(kernels.Group.dsv41)], l.mods[@backingInt(kernels.Group.dsv41_route)]);
         const chip = caps.Caps.of(kernels.arch) orelse return error.Invalid;
@@ -386,6 +388,7 @@ pub const Launcher = struct {
     }
 
     pub fn unload(l: *Launcher) void {
+        l.draft.deinitFlags(l.r);
         for (&l.mods) |*m| m.unload();
     }
 

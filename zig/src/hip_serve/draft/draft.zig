@@ -8,6 +8,7 @@ pub const weights = @import("weights.zig");
 pub const context = @import("context.zig");
 pub const select = @import("select.zig");
 pub const frame = @import("frame.zig");
+const absorb = @import("absorb.zig");
 pub const shortlist = @import("shortlist.zig");
 
 const dr = lanes.drafter;
@@ -35,7 +36,7 @@ pub const Target = struct {
     tree_nodes: usize = 0,
 
     pub fn ops(t: Target, arena: *hip.Arena) hip.ops.Ops {
-        return .{ .l = t.lib, .bf16 = t.act == .bf16, .stream = t.stream.handle, .arena = arena, .blas = t.blas };
+        return .{ .l = t.lib, .bf16 = t.act == .bf16, .stream = t.stream.handle, .arena = arena, .draft = true, .blas = t.blas };
     }
 
     pub fn from(src: anytype) Target {
@@ -144,7 +145,10 @@ pub const Draft = struct {
             .shortlist_on = shortlist.headSlices(t.head) != null and c.topk <= 64,
             .graphs = frame.Graphs.init(gpa),
         };
-        d.w = try weights.load(gpa, io, t.driver, dir, weights.Shape.of(c));
+        const pack_w12 = t.lib.affine.wmma12 != null and t.lib.fuse and t.act == .bf16 and
+            c.hidden >= 512 and c.qWidth() >= 512 and c.intermediate >= 512 and
+            streams * c.block <= 64 and absorb_rows <= 64;
+        d.w = try weights.loadWith(gpa, io, t.driver, dir, weights.Shape.of(c), pack_w12);
         errdefer d.w.deinit();
         const drafts = streams * (c.block - 1);
         d.logits = try gpa.alloc(f32, drafts * c.topk);
@@ -216,7 +220,7 @@ pub const Draft = struct {
         return prev;
     }
 
-    fn net(d: *const Draft) frame.Net {
+    pub fn net(d: *const Draft) frame.Net {
         return .{ .c = d.c, .w = &d.w, .m = .{ .embed = d.t.embed, .head = d.t.head }, .act = d.t.act };
     }
 
@@ -462,23 +466,7 @@ pub const Draft = struct {
         const d = cast(p);
         const t0 = std.Io.Clock.awake.now(d.io);
         defer d.timed(&d.times.absorbs, &d.times.absorb_ns, t0);
-        const dtype: lanes.backend.Features.Dtype = if (d.t.act == .bf16) .bf16 else .f16;
-        for (items) |it| {
-            const o = d.streams.get(it.stream) orelse return error.UnknownStream;
-            if (it.offered > 0 and o.ctx.grown > 0) {
-                var prefix: [context.most_held + 1]u32 = undefined;
-                for (prefix[0..@min(it.follow.len, prefix.len)], 0..) |*x, i| x.* = @intCast(i);
-                const kept = it.rows orelse prefix[0..@min(it.follow.len, prefix.len)];
-                d.landing.observeTree(it.stream.sampling != null, o.ctx.parents[0..o.ctx.grown], o.ctx.own[0..o.ctx.grown], it.offered, kept);
-            }
-            o.ctx.grown = 0;
-            const start = try absorbStart(it, d.c.n_taps * d.c.hidden * 2, dtype);
-            const n = if (it.rows) |rs| rs.len else it.features.rows;
-            try d.absorbRows(&o.ctx, it.features.buffer, d.t.taps.rows, start, n, it.rows);
-            const was_widened = o.ctx.widen.widened;
-            o.ctx.widen.observeSlice(it.follow);
-            if (!was_widened and o.ctx.widen.widened) d.times.widened_streams += 1;
-        }
+        try absorb.run(d, items);
     }
 
     fn holdFn(p: *anyopaque, items: []const dr.Hold) anyerror!void {
