@@ -20,18 +20,23 @@ fn stressColumn(rng: std.Random, col: []f32) void {
     attn.mirroredScaled(rng, col, if (col.len > 4096) 8 else 64);
 }
 
-/// Decode: the chunk and merge kernels' symbols; prompt: pattn_kernel's symbol, rows a block, dynamic shared bytes.
+/// Decode: the chunk and merge kernels' symbols; prompt: the kernel's symbol, rows a block, dynamic shared bytes, and
+/// threads and query heads a block (0: pattn_kernel's 16 rows a warp over eight warps).
 pub const Form = union(enum) {
     decode: struct { chunk: [:0]const u8, merge: [:0]const u8 },
-    prompt: struct { sym: [:0]const u8, rows: usize, smem: u32 },
+    prompt: struct { sym: [:0]const u8, rows: usize, smem: u32, threads: u32 = 256, hpc: usize = 0 },
 };
 
 /// A launch's fixed heads and head dim, its kernels, and whether they come from the controls image.
-pub const Cfg = struct { name: []const u8, h: usize, hk: usize, d: usize, form: Form, control: bool = false, served: []const c.Shape };
+/// `base`: the prompt kernel whose bytes it must equal (gate 3 then compares bits, not the float64 bound).
+pub const Cfg = struct { name: []const u8, h: usize, hk: usize, d: usize, form: Form, control: bool = false, served: []const c.Shape, base: ?Form = null };
 
 const pattn64 = "_ZN20tf_prefill_attention12pattn_kernelILi64ELi8ELi4ELi8EEEvPK13__nv_bfloat16S3_S3_PS1_iiiiifPKix";
 const pattn128 = "_ZN20tf_prefill_attention12pattn_kernelILi128ELi8ELi4ELi8EEEvPK13__nv_bfloat16S3_S3_PS1_iiiiifPKix";
 const prompt128_served = [_]c.Shape{ .{ .rows = 256, .n = 16, .k = 0 }, .{ .rows = 64, .n = 16, .k = 3000 }, .{ .rows = 100, .n = 16, .k = 500 } };
+const pattn128x8: Form = .{ .prompt = .{ .sym = "_ZN20tf_prefill_attention12pattn_kernelILi128ELi8ELi8ELi8EEEvPK13__nv_bfloat16S3_S3_PS1_iiiiifPKix", .rows = 16, .smem = 8 * 32 * 16 * 16 } };
+const gqa128: Form = .{ .prompt = .{ .sym = "tf_pattn_gqa_128", .rows = 16, .smem = 2 * 64 * 128 * 2, .threads = 128, .hpc = 4 } };
+const gqa_served = [_]c.Shape{ .{ .rows = 256, .n = 32, .k = 0 }, .{ .rows = 64, .n = 32, .k = 3000 }, .{ .rows = 100, .n = 32, .k = 500 }, .{ .rows = 1024, .n = 32, .k = 0 } };
 const decode64: Form = .{ .decode = .{ .chunk = "tf_paged_attn_chunk_segs_64", .merge = "tf_paged_attn_merge_segs_64" } };
 const prompt64: Form = .{ .prompt = .{ .sym = pattn64, .rows = 32, .smem = 8 * 32 * 8 * 16 } };
 const decode_served = [_]c.Shape{ .{ .rows = 1, .n = 32, .k = 3000 }, .{ .rows = 16, .n = 32, .k = 1500 }, .{ .rows = 128, .n = 32, .k = 700 }, .{ .rows = 8, .n = 32, .k = 4000 } };
@@ -46,6 +51,9 @@ pub const cfgs = [_]Cfg{
     // LFM3's full-attention layers: 16 query heads over 4 KV heads of 128
     .{ .name = "cuda paged prompt pattn_kernel<128, 8, 4, 8>, 16/4 heads of 128, 512-key pages", .h = 16, .hk = 4, .d = 128, .form = .{ .prompt = .{ .sym = pattn128, .rows = 32, .smem = 8 * 32 * 16 * 16 } }, .served = &prompt128_served },
     .{ .name = "control: paged prompt rows at head 128 reading their values from the neighbouring 8 dims", .h = 16, .hk = 4, .d = 128, .form = .{ .prompt = .{ .sym = "tf_ctl_pattn_128", .rows = 32, .smem = 8 * 32 * 16 * 16 } }, .control = true, .served = &prompt128_served },
+    // Muse Glimmer's global layers: 32 query heads over 2 KV heads of 128, four heads and 16 rows a 128-thread block
+    .{ .name = "cuda paged prompt tf_pattn_gqa_128, 32/2 heads of 128, 512-key pages", .h = 32, .hk = 2, .d = 128, .form = gqa128, .served = &gqa_served, .base = pattn128x8 },
+    .{ .name = "control: tf_pattn_gqa_128 reading its values from the neighbouring 8 dims", .h = 32, .hk = 2, .d = 128, .form = .{ .prompt = .{ .sym = "tf_ctl_pattn_gqa_128", .rows = 16, .smem = 2 * 64 * 128 * 2, .threads = 128, .hpc = 4 } }, .control = true, .served = &gqa_served },
 } ++ dense.cfgs;
 
 /// The dense OCR decoders' layouts: two query heads a block at head 128 (groups 6 and 2) and 64 (group 2).
@@ -121,6 +129,7 @@ pub fn spec(f: Cfg) c.Spec {
         .decode => .{ .name = f.name, .accum = .f32, .depth = keyChain, .ops = 1, .out = .bf16, .tiles = .{ .{}, .{}, .{ .size = 64 } }, .served = f.served, .sums = .{ .why = decode_why } },
         .prompt => |p| .{ .name = f.name, .accum = .f32, .depth = keyChain, .ops = 1, .out = .bf16, .tiles = .{ .{ .size = p.rows }, .{}, .{ .size = 64, .min = 0 } }, .served = f.served, .sums = .{ .why = attn.why } },
     };
+    if (f.base != null) s.replaces = "pattn_kernel<128, 8, 8, 8>";
     if (f.form == .prompt and f.h == 48 and !f.control) s.known = .{
         .gate = .nonfinite,
         .finding = "the tiled diagnostic skips a last tile whose only visible score is NaN (position 1984)",
@@ -138,13 +147,14 @@ pub const Paged = struct {
     rig: rig_.Rig,
     f: Cfg,
     fns: [2]cuda.Function, // decode: chunk, merge; prompt: the kernel twice
+    base: ?cuda.Function = null, // prompt: the kernel whose bytes it must equal (Cfg.base)
     r: ?attn.Ref = null,
     shape: c.Shape = .{ .rows = 0, .n = 0, .k = 0 },
     segs: std.ArrayList(Seg) = .empty,
     ids: std.ArrayList(i32) = .empty, // every stream's page table, one after another
     arena: std.ArrayList(u16) = .empty, // pages of PS elements: page rows of keys, then of values, then pad
     q: std.ArrayList(u16) = .empty,
-    dev: struct { q: u64 = 0, arena: u64 = 0, meta: u64 = 0, ids: u64 = 0, out: u64 = 0, xs: u64 = 0, po: u64 = 0, pm: u64 = 0, pl: u64 = 0 } = .{},
+    dev: struct { q: u64 = 0, arena: u64 = 0, meta: u64 = 0, ids: u64 = 0, out: u64 = 0, xs: u64 = 0, po: u64 = 0, pm: u64 = 0, pl: u64 = 0, base: u64 = 0 } = .{},
     nch: usize = 0,
 
     pub fn deinit(self: *Paged) void {
@@ -249,6 +259,7 @@ pub const Paged = struct {
         self.dev.meta = try self.rig.input(std.mem.sliceAsBytes(metas));
         self.dev.ids = try self.rig.input(std.mem.sliceAsBytes(self.ids.items));
         self.dev.out = try self.rig.output(n * f.h * f.d * 2);
+        if (f.base != null) self.dev.base = try self.rig.scratch(n * f.h * f.d * 2);
         if (f.form == .decode) {
             self.dev.xs = try self.rig.output(n * f.h * f.d / 64 * 4);
             const parts = n * self.nch * f.h;
@@ -304,7 +315,6 @@ pub const Paged = struct {
     pub fn run(self: *Paged) !void {
         const f = self.f;
         const n = self.shape.rows;
-        const g_: usize = f.h / f.hk;
         const s = self.rig.s;
         switch (f.form) {
             .decode => {
@@ -320,22 +330,33 @@ pub const Paged = struct {
                 sg.n = @intCast(self.segs.items.len);
                 try self.decode(false, self.fns, sg, n, self.dev.q, self.dev.out);
             },
-            .prompt => |p| {
-                const x = self.segs.items[0];
-                var a: cuda.Args = .{};
-                a.add(self.dev.q);
-                a.add(self.dev.arena);
-                a.add(self.dev.arena + page * self.kvd() * 2);
-                a.add(self.dev.out);
-                for ([_]usize{ x.pos0, n, f.h, f.hk, g_ }) |v| a.add(@as(c_int, @intCast(v)));
-                a.add(@as(f32, @floatCast(self.scale())));
-                a.add(self.dev.ids + x.first * 4);
-                a.add(@as(i64, @intCast(self.ps())));
-                const hpc = 16 * 8 / p.rows; // a block's query heads: 16 rows a warp, eight warps
-                try cuda.launch.launch(self.fns[0], .{ .grid = .{ .x = @intCast((n + p.rows - 1) / p.rows), .y = @intCast(f.hk * (g_ / hpc)) }, .block = .{ .x = 256 }, .shared = p.smem }, s, &a);
-            },
+            .prompt => |p| try self.prompt(self.fns[0], p, self.dev.out),
         }
         try s.synchronize();
+    }
+
+    fn prompt(self: *Paged, f_: cuda.Function, p: @FieldType(Form, "prompt"), out: u64) !void {
+        const f = self.f;
+        const x = self.segs.items[0];
+        const n = self.shape.rows;
+        var a: cuda.Args = .{};
+        a.add(self.dev.q);
+        a.add(self.dev.arena);
+        a.add(self.dev.arena + page * self.kvd() * 2);
+        a.add(out);
+        for ([_]usize{ x.pos0, n, f.h, f.hk, f.h / f.hk }) |v| a.add(@as(c_int, @intCast(v)));
+        a.add(@as(f32, @floatCast(self.scale())));
+        a.add(self.dev.ids + x.first * 4);
+        a.add(@as(i64, @intCast(self.ps())));
+        const hpc = if (p.hpc != 0) p.hpc else 16 * 8 / p.rows; // a block's query heads
+        try cuda.launch.launch(f_, .{ .grid = .{ .x = @intCast((n + p.rows - 1) / p.rows), .y = @intCast(f.hk * (f.h / f.hk / hpc)) }, .block = .{ .x = p.threads }, .shared = p.smem }, self.rig.s, &a);
+    }
+
+    /// The base kernel's bytes on the prepared inputs (gate 3's baseline for a replacement).
+    pub fn replaced(self: *Paged) ![]const u8 {
+        try self.prompt(self.base.?, self.f.base.?.prompt, self.dev.base);
+        try self.rig.s.synchronize();
+        return self.rig.bytes(self.dev.base, self.shape.rows * self.f.h * self.f.d * 2);
     }
 
     pub fn promptSegments(self: *const Paged) AttnSegs {
@@ -436,7 +457,12 @@ pub const Set = struct {
                     break :blk .{ fn_, fn_ };
                 },
             };
-            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .fns = fns };
+            const base: ?cuda.Function = if (f.base) |b| blk: {
+                const fn_ = try prompt.function(b.prompt.sym);
+                try fn_.allowDynamicShared(b.prompt.smem);
+                break :blk fn_;
+            } else null;
+            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .fns = fns, .base = base };
             self.n += 1;
         }
         for (self.items[0..self.n]) |*x| try kernels.append(gpu.gpa, x.kernel());
