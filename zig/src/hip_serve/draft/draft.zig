@@ -9,6 +9,7 @@ pub const context = @import("context.zig");
 pub const select = @import("select.zig");
 pub const frame = @import("frame.zig");
 pub const shortlist = @import("shortlist.zig");
+const holds = @import("holds.zig");
 
 const dr = lanes.drafter;
 const Stream = lanes.Stream;
@@ -108,7 +109,7 @@ pub const Draft = struct {
     costs: [16]lanes.config.Cost = undefined,
     n_costs: usize = 0,
     /// Whole-block hold passes by stream count (timeHolds): how a full_block target's rounds price holding streams.
-    holds: [hold_counts.len]lanes.depth.HoldCost = undefined,
+    holds: [holds.counts.len]lanes.depth.HoldCost = undefined,
     n_holds: usize = 0,
     times: Times = .{},
     shortlist_on: bool = false,
@@ -279,31 +280,9 @@ pub const Draft = struct {
         d.gpa.destroy(o);
     }
 
-    /// Whole-block holds of 1, 2, 4, 8 and 16 pooled contexts at once (as many as the pool and a frame hold), timed.
+    /// Whole-block holds of 1, 2, 4, 8 and 16 pooled contexts at once, timed (holds.zig).
     pub fn timeHolds(d: *Draft) !void {
-        if (!d.t.full_block) return;
-        var items: [hold_counts[hold_counts.len - 1]]dr.Hold = undefined;
-        var contexts: [items.len]*Ctx = undefined;
-        d.n_holds = 0;
-        for (hold_counts) |n| {
-            if (n > d.pool.items.len or n > d.frame_streams) break;
-            for (items[0..n], contexts[0..n], d.pool.items[0..n]) |*it, *ctx, o| {
-                ctx.* = &o.ctx;
-                o.ctx.clear();
-                try d.absorbRows(&o.ctx, d.blank.base(), 1, 0, 1, null);
-                it.* = .{ .stream = undefined, .pending = 0, .position = 2, .depth = @intCast(d.c.block - 1) };
-            }
-            var quickest = std.math.inf(f64);
-            for (0..4) |_| {
-                const t0 = std.Io.Clock.awake.now(d.io);
-                try d.frames(items[0..n], contexts[0..n]);
-                quickest = @min(quickest, ms(d.io, t0));
-            }
-            for (d.pool.items[0..n]) |o| o.ctx.clear();
-            d.holds[d.n_holds] = .{ .streams = @intCast(n), .depth = @intCast(d.c.block - 1), .ms = quickest };
-            d.n_holds += 1;
-            std.log.info("dflash2 hip: whole-block hold of {d} streams {d:.2} ms", .{ n, quickest });
-        }
+        return holds.time(d);
     }
 
     /// `n` contexts ready in the pool, for the streams the server admits.
@@ -354,7 +333,7 @@ pub const Draft = struct {
     }
 
     /// Frames of the holds, `frame_streams` at a time; each context then holds its chain.
-    fn frames(d: *Draft, items: []const dr.Hold, contexts: []const *Ctx) !void {
+    pub fn frames(d: *Draft, items: []const dr.Hold, contexts: []const *Ctx) !void {
         var at: usize = 0;
         while (at < items.len) : (at += d.frame_streams) {
             const n = @min(d.frame_streams, items.len - at);
@@ -480,6 +459,8 @@ pub const Draft = struct {
             .lane_costs = costs,
             .tree_nodes = @intCast(d.tree_nodes),
             .hold_costs = d.holds[0..d.n_holds],
+            // block rows attend |dpos| < window and convolve within the block: older prompt rows go unread
+            .prompt_reach = @intCast(d.c.window),
         };
     }
 
@@ -582,9 +563,6 @@ pub fn absorbStart(it: dr.Absorb, row_bytes: usize, dtype: lanes.backend.Feature
     return it.start;
 }
 
-/// Stream counts timeHolds times a whole-block hold at.
-const hold_counts = [_]usize{ 1, 2, 4, 8, 16 };
-
 /// The least a draft step costs, so the round loop never takes a draft for free.
 pub const min_step_ms = 0.01;
 
@@ -596,7 +574,7 @@ pub fn stepMs(one_ms: f64, block_ms: f64, block: usize) f64 {
     return if (std.math.isFinite(each) and each >= min_step_ms) each else min_step_ms;
 }
 
-fn ms(io: std.Io, t0: std.Io.Timestamp) f64 {
+pub fn ms(io: std.Io, t0: std.Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6;
 }
 
