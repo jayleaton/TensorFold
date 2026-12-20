@@ -95,8 +95,22 @@ Dequant costs about 16%, barriers plus streaming about 2%. The rest, from about 
 kernel's own instruction stream: hipcc issues its activation-fragment reads two at a time and waits on each pair, where
 the ceiling loop issues all 8 of a step at once. Reading fragments a step ahead, a `sched_barrier` between reads and
 WMMAs, and `sched_group_barrier` interleaving were each measured; none produced the batched form, and the barrier forms
-ran up to 1.5× slower. Ablations on the served kernel (no dequant, no activation staging, weights from L2, no barriers)
-each moved it by at most 10%. Hardware counters read zero on this host, so the split of that last third is not measured.
+ran up to 1.5× slower. Hardware counters read zero on this host.
+
+## Round 3: the gap, measured (`r3-ablations.txt`)
+
+- **Not the grid:** a launch that fills exactly one round of resident workgroups runs at the same ~100 TFLOPS as the
+  served shapes.
+- **Not occupancy, bank conflicts or weight latency:** padding LDS down to 6 waves/SIMD, conflict-free store
+  addresses, and prefetching weights 2–3 blocks ahead each leave the time unchanged or worse.
+- **Activation staging is the largest single cost:** removing it saves 17–20%, half from the global loads and half from
+  the LDS stores. With staging, weight streaming and barriers all removed, the loop reaches 132–136 TFLOPS.
+- **Moving staging elsewhere did not recover it:** producer waves, forced occupancy, 16-wave workgroups, and
+  activations loaded straight into registers were all slower or level, the last even from an ideal fragment-ordered
+  buffer.
+- **64 rows:** the shape sits at the ridge point (228 FLOP per weight byte against 255 for the card). The time is the
+  WMMA rate with the dequant shared by only 4 row tiles, not workgroup count or occupancy. A 64-row pair kernel was
+  2.5% faster in one run and was not adopted.
 
 ## Layout finding
 

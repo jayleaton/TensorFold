@@ -118,13 +118,12 @@ static uint32_t rnd() {
 }
 
 
-// The launch policy of zig/src/hip/launches/nvfp4_wmma.zig: one tile a wave on eight-wave workgroups, SwiGLU's gate
-// and up meeting in LDS except at 17 to 32 rows, where one wave reads both.
 // The launch policy of zig/src/hip/launches/nvfp4_wmma.zig. Up to 64 rows: one tile a wave on eight-wave
 // workgroups (four up to 16 rows), SwiGLU's gate and up meeting in LDS except at 17 to 32 rows, where one wave reads both. More rows: the
-// wide kernels with row slices in the grid, picked by tile count.
+// wide kernels with row slices in the grid, picked by tile count. NV4_KIND=<Kind index> forces one kernel for ablations.
 enum Kind { R16, R32, R32_PAIR, R64, W64, W128, W128_PAIR };
 static Kind choose(int m, int epi, int tiles16) {
+    if (const char* f = getenv("NV4_KIND")) return static_cast<Kind>(atoi(f));
     if (m <= 16) return R16;
     if (m <= 32) return epi == 2 ? R32_PAIR : R32;
     if (m <= 64) return R64;

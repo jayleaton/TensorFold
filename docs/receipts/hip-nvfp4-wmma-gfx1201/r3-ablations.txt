@@ -1,0 +1,48 @@
+Round 3 ablations of the wide NVFP4 WMMA kernels (gfx1201, Card 1, served code b8aba8784 plus compile-time switches,
+none committed). Microseconds, minimum over 3-4 interleaved runs per variant inside one GPU lock hold; other lanes'
+processes shared the card, so only same-hold comparisons are meaningful. TF = 2 M N K / time.
+
+1. Grid quantization (w128_pair, 6 waves/SIMD = 96 resident workgroups), gate|up K=6656, M=128 / 256:
+   N=24576 (96 WG, one round)    412.6 / 788.1   101.5 / 106.2 TF
+   N=39936 (156 WG, served)      675.5 / 1455.5  100.8 /  93.5 TF
+   N=49152 (192 WG)              806.7 / 1717.5  103.8 /  97.5 TF
+   N=98304 (384 WG)             1738.8 / 3217.0   96.3 / 104.1 TF
+   K=26624, N=39936             2744.6 / 5184.8   99.1 / 104.9 TF
+   -> no quantization loss; the per-wave rate is ~100 TF.
+
+2. Ingredient ablations, served w128_pair, rows: g96 gate|up N=24576 K=6656 M=128, M=256; down-like N=32768 K=19968 M=128, M=256
+   base (227 VGPR)                         418.6  786.1  1789.7  3223.2
+   weights prefetched 2 / 3 blocks ahead    730.5 1530.7 (w128_pair spills at 2); 671.0 1448.3 for D=3 on w128 -> no gain
+   no activation staging (190 VGPR)        349.8  628.5  1459.0  2591.7   (-17% / -20%)
+   no global activation loads only         385.5  692.0  1582.1  2857.1
+   no LDS activation stores only           372.0  696.2  1601.0  2876.1
+   weights from L2 (block 0 always)        411.2  781.7  1776.8  3214.8
+   no barrier                              422.8  807.4  1777.1  3223.1
+   no staging + no weights + no barrier    317.8  617.1  1404.3  2532.0   (132 / 136 TF at g96)
+   staging with LDS padded to 6 waves/SIMD 351.7  627.0  1444.6  2585.6   (occupancy is not the cause)
+   conflict-free LDS store addresses       415.1  793.9  1792.6  3241.6   (bank conflicts are not the cause)
+   branch-free activation loads            415.6  774.5  1771.8  3214.2
+   loads issued after the WMMAs            418.4  794.2  1776.7  3217.7   (scheduler hoists them back)
+   forced 8 waves/EU (192 VGPR, spills)    455.9  872.0  1889.4  3509.4
+   16 waves a workgroup (254 VGPR)         542.5  844.0  1808.9  3437.3
+   producer waves stage (1 / 2 / 4)        526.5  948.0 / 449.6 844.2 / 426.8 794.9   (compute loop batches 8 LDS reads, no gain)
+   producer waves + register lookahead (4) 429.3  806.6  1781.8  3278.0
+
+3. Loop instruction mix per unrolled block (256 WMMAs), w128_pair:
+   base  VALU 872  SALU 346  waits 198  memory 161
+   nox   VALU 782  SALU 152  waits 160  memory 131
+   (356 v_perm per block are the dequant; the ceiling ladder puts dequant at ~16%.)
+
+4. Activations from registers (no LDS, no barrier), exact and row-invariant (f64 bound ratio 0.746, 0 mismatched rows):
+   row-major activations, 64-row pair, gate|up M=64 / 128 / 256   1151 / 2326 / 4159   (16 rows a load = 32 cache lines)
+   same reading a fragment-ordered buffer (timing only):
+     64-row pair  gate|up 382.3 726.7 1575.7   down 238.3 438.4 823.1   qkvg 134.3 208.5 348.2   o 58.6 96.0 175.3
+     served       gate|up 396.2 679.2 1466.1   down 238.9 441.9 775.1   qkvg 115.8 202.7 358.6   o 55.5 99.7 172.9
+   (M = 64 / 128 / 256) -> level with the LDS kernels even with an ideal layout.
+
+5. 64 rows, gate|up 39936x6656 (34.0 GFLOP; weight bytes 141 MB = 222 us at 635 GB/s; 210 us at 162 TF):
+   r64 (served)   404.5 us   84 TF
+   w64_pair       394.0 us   86 TF   (exact, rows 1..128 invariant; single run, not adopted)
+   w128_pair      620 us;  w64 / NT=1 fails exactness on SwiGLU (cannot pair gate with up)
+   At 64 rows the shape sits at the ridge (228 FLOP/byte vs 255 for 162 TF / 635 GB/s): time is set by the WMMA rate
+   with dequant shared by only 4 row tiles, not by workgroup count (2496 tile waves) or occupancy.
