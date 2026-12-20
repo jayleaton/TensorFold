@@ -48,6 +48,7 @@ pub const Device = @import("device.zig").Device;
 pub const Upload = @import("upload.zig").Upload;
 pub const quant = @import("core").quant;
 pub const nvfp4 = @import("launches/nvfp4.zig");
+pub const mg_prefill = @import("launches/mg_prefill.zig");
 pub const fp8 = @import("launches/fp8.zig");
 pub const tfq6 = @import("launches/tfq6.zig");
 pub const registry = @import("core").registry;
@@ -88,6 +89,7 @@ test {
     _ = @import("ops/exl3.zig");
     _ = moe_nemotron;
     _ = reduce;
+    _ = mg_prefill;
     _ = @import("comm/rccl.zig");
     _ = @import("comm/link.zig");
     _ = @import("comm/link_test.zig");
