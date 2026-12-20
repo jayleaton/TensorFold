@@ -5,6 +5,7 @@ const serve = @import("hip_serve");
 const eng = @import("engine.zig");
 const vision = @import("muse_glimmer_hip_vision");
 const hip = @import("hip");
+const mdraft = @import("draft.zig");
 
 const Engine = eng.Engine;
 const glue = serve.backend;
@@ -37,6 +38,8 @@ pub const Hip = struct {
     max_shared: usize = 0,
     /// The image tower when served with --vision; a request with images is refused without it.
     tower: ?*vision.Tower = null,
+    /// The drafter's tap rings, when --drafter loaded one.
+    taps: ?*mdraft.Taps = null,
     const Shared = glue.Backend(Hip);
     pub const backend = Shared.backend;
 
@@ -186,6 +189,19 @@ pub const Hip = struct {
     }
 
     pub fn flush(_: *Hip) !void {}
+
+    /// The drafter's taps were set at load, before the streams were sized: only those are served.
+    pub fn prepareFeatures(h: *Hip, layers: []const u32) !void {
+        const t = h.taps orelse return error.NoTaps;
+        if (!std.mem.eql(u32, layers, t.spec.layers[0..t.spec.n])) return error.TapsMismatch;
+    }
+
+    /// Rows of `lane`'s tap ring: every position a forward wrote, its pending verify rows included.
+    pub fn features(h: *Hip, lane: *Lane, layers: []const u32, start: u64, count: u32) !be.Features {
+        const t = h.taps orelse return error.NoTaps;
+        const written = lane.len + if (lane.pending) |p| p.rows else 0;
+        return t.features(lane.slot, layers, start, count, written);
+    }
 
     pub fn draft(h: *Hip, requests: []const be.DraftRequest) !void {
         for (requests) |r| {
