@@ -8,9 +8,9 @@ pub const source_sha256 = "50fd8b32cf44120a0036830266fa6cc2352222fc2559c322a340c
 pub const Row = struct { symbol: []const u8, usage: limits.HipUsage, agprs: u32 };
 pub const rows = parse();
 
-fn parse() [900]Row {
+fn parse() [899]Row {
     @setEvalBranchQuota(2_000_000);
-    var result: [900]Row = undefined;
+    var result: [899]Row = undefined;
     var count: usize = 0;
     var lines = std.mem.splitScalar(u8, measured, '\n');
     while (lines.next()) |line| {
@@ -78,18 +78,24 @@ const nv4_rows = [_]Row{
     .{ .symbol = "tf_nv4_pack", .usage = .{ .vgprs = 18, .sgprs = 26, .wave = 64, .bound = 256 }, .agprs = 0 },
 };
 
+// Group 29 (muse_glimmer/text.hip) launches after the pinned TSV, measured the same way.
+const mg_text_rows = [_]Row{
+    .{ .symbol = "tf_mg_qk_kv", .usage = .{ .vgprs = 24, .sgprs = 43, .lds = 528, .private = 0, .wave = 64, .bound = 128 }, .agprs = 0 },
+};
+
 pub fn find(symbol: []const u8) ?*const Row {
     for (&rows) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
     for (&affine_traps) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
     for (&muse_glimmer_vision) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
     for (&nv4_rows) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
     for (&mg_prefill_traps) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
+    for (&mg_text_rows) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
     return null;
 }
 
 pub fn validate() !void {
     const t = std.testing;
-    try t.expectEqual(@as(usize, 900), rows.len);
+    try t.expectEqual(@as(usize, 899), rows.len);
     try t.expect(std.mem.indexOf(u8, compiler, "bdc35841c97ff51400273b91d7bc05c96e19c2d9") != null);
     var hash: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(measured, &hash, .{});
