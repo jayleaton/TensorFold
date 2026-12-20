@@ -59,9 +59,12 @@ const Pass = struct {
         try p.mlpDown(l, rows);
     }
 
-    /// x.o = down(x.y): TF_MG_DOWN4 takes prompt down after W4A16 or two-term gate|up (TF_MG_MLP4=off or two).
+    /// x.o = down(x.y): two-term W4A4 down runs on prompt and decode/verify (bit-identical); one-term prompt only.
     fn mlpDown(p: Pass, l: wts.Layer, rows: usize) !void {
         const x = p.m.s;
+        if (p.k.down4 == .two and p.k.w4a4 != null and l.mlp_down == .nvfp4 and kern.W4a4.eligible2(l.mlp_down.nvfp4)) {
+            return p.k.w4a4.?.rows2(p.s, l.mlp_down.nvfp4, x.y, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
+        }
         const ws = if (p.prompt and p.k.down4 != .off and p.k.w4a4 != null) mlpW4a4(l) else null;
         if (ws) |w| {
             try p.k.w4a4.?.downRows(p.s, w[2], p.k.down4, x.y, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
@@ -125,6 +128,7 @@ const Pass = struct {
             if (p.prompt) {
                 try p.k.prompt(p.s, qa, kc, vc, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pe);
             } else {
+                if (rows > mdl.attn_po_rows) return error.BadWindow;
                 const xa = x.xs + row0 * (qw / 64) * 4;
                 try p.k.attend(p.s, sg, qa, x.po, x.pm, x.pl, ya, xa, rows, m.w.q_heads, m.w.kv_heads, m.chunks(), m.chunkBlocks());
             }
@@ -380,7 +384,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
         try p.attnProject(l.o, false, x.y, x.o, rows);
         // TF_MG_MLP4=two: post-attention norm, add and pre-FFN norm hand gate|up its two-term rows in one launch
-        const two = if (prompt and k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
+        const two = if (k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
         if (two != null) {
             try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_attn_norm, cfg.post_norm_eps, x.h, l.pre_ffn_norm, x.h, null, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
         } else {
