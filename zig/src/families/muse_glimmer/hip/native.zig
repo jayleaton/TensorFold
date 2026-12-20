@@ -65,9 +65,12 @@ fn release(ptr: *anyopaque) void {
 pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.Device, dir: []const u8, o: serve.Options, problem: *[]const u8) !Loaded {
     if (o.world != 1 or o.rank != 0 or dev.group != null) return refuse(a, problem, "{s}", .{tp_refusal});
     if (o.cache_gib) |g| if (g > 0) std.log.info("muse_glimmer HIP: no prompt cache yet; --prompt-cache-gib is ignored", .{});
-    // the policy's prefill_step (--policy prefill_step=N) is the prompt chunk; the ring holds a chunk past the window
-    const chunk = @max(@as(usize, dev.policy.prefill_step), eng.round_rows);
-    const e = eng.Engine.load(gpa, io, dev, dir, .{ .window = o.window, .streams = o.streams, .chunk = chunk, .fixed = o.fixed }) catch |err| return refuse(a, problem, "cannot load Muse Glimmer on HIP: {s}", .{@import("sys").optional_libraries.explain(err) orelse @errorName(err)});
+    // Default 4096-row prompt chunks (narrows only to admit more streams); --policy prefill_step=N overrides.
+    const want_chunk = if (dev.policy.prefill_step_set)
+        @max(@as(usize, dev.policy.prefill_step), eng.round_rows)
+    else
+        @max(@as(usize, dev.policy.prefill_step), eng.default_chunk);
+    const e = eng.Engine.load(gpa, io, dev, dir, .{ .window = o.window, .streams = o.streams, .chunk = want_chunk, .fixed = o.fixed, .narrow = !dev.policy.prefill_step_set }) catch |err| return refuse(a, problem, "cannot load Muse Glimmer on HIP: {s}", .{@import("sys").optional_libraries.explain(err) orelse @errorName(err)});
     errdefer e.deinit();
     const h = try Hip.init(gpa, e);
     errdefer h.deinit();
@@ -90,7 +93,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
         e.streams(),
         e.window,
         @as(f64, @floatFromInt(e.kv.plan.streamBytes())) / (1 << 30),
-        chunk,
+        e.chunk,
         if (own.tower != null) "; image tower (packed MXFP8/NVFP4)" else "",
     });
     own.startup = startup;
