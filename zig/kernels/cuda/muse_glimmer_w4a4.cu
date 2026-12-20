@@ -117,11 +117,12 @@ __device__ __forceinline__ void bulk(uint32_t dst, const void* src, uint32_t byt
         : "memory");
 }
 
-// BM x BN outputs on WM x WN warps, STAGES stages of KS 64-input steps; PAIR 2 rows: hi + lo terms, 2 mma a fragment.
-template <int BM_, int BN_, int WM_, int WN_, int STAGES_, int KS_, int PAIR_ = 1>
+// BM x BN on WM x WN warps, STAGES x KS 64-input steps; PAIR 2: hi + lo terms; COPY: one more warp issues the copies.
+template <int BM_, int BN_, int WM_, int WN_, int STAGES_, int KS_, int PAIR_ = 1, bool COPY_ = false>
 struct Geo {
     static constexpr int BM = BM_, BN = BN_, WM = WM_, WN = WN_, STAGES = STAGES_, KS = KS_, PAIR = PAIR_;
-    static constexpr int THREADS = WM * WN * 32;
+    static constexpr bool COPY = COPY_;
+    static constexpr int THREADS = WM * WN * 32 + (COPY ? 32 : 0);
     static constexpr int WARPS = WM * WN, MT = BM / WM / 16, NT = BN / WN / 8, NB = BN / 64;
     struct Stage {
         uint4 a[KS * PAIR][BM][2];  // PAIR 2: a 64-input step's hi then lo rows
@@ -150,10 +151,10 @@ struct Operands {
     int M, N, K;
 };
 
-// acc = tile A x B^T, term 0 then 1 each 64-input step into one accumulator (contract order); lane K may swap it.
+// acc = tile A x B^T, term 0 then 1 each 64-input step into one accumulator (contract order); false: the copy warp.
 template <class G, int OUT>
 struct Mainloop {
-    __device__ __forceinline__ static void run(const Operands& o, int m0, int n0,
+    __device__ __forceinline__ static bool run(const Operands& o, int m0, int n0,
                                                float (&acc)[G::MT][G::NT][4]) {
         const uint8_t* __restrict__ codes = o.codes;
         const uint8_t* __restrict__ xs = o.xs;
@@ -183,13 +184,14 @@ struct Mainloop {
         }
         __syncthreads();
         tf_common::pdl_wait();
-        // warp 0 fills stages, lane c copying piece c: codes, row scales, NB weight tiles, NB weight scale tiles
+        // warp PROD fills stages, lane c copying piece c: codes, row scales, NB weight tiles, NB weight scale tiles
+        const int PROD = G::COPY ? G::WARPS : 0;
         constexpr int PIECES = 2 + 2 * NB;
         static_assert(PIECES <= 32, "a lane a piece");
         const uint8_t* src = nullptr;
         uint32_t dst = 0, stride = 0;
         uint64_t pol = 0;
-        if (warp == 0 && lane < PIECES) {
+        if (warp == PROD && lane < PIECES) {
             if (lane < 2) {
                 stride = (lane == 0 ? 4096 : 512) * PAIR;
                 src = (lane == 0 ? codes : xs) + static_cast<size_t>(rt) * KG * stride;
@@ -206,16 +208,28 @@ struct Mainloop {
                 pol = tf_common::l2_evict_first_policy();
             }
         }
-        auto issue = [&](int s, int step) {  // warp 0, converged
+        auto issue = [&](int s, int step) {  // warp PROD, converged
             const uint32_t bar = full + s * 8;
             if (lane == 0) mbar_expect(bar, BYTES);
             __syncwarp();
             if (lane < PIECES) bulk(base + s * BYTES + dst, src + static_cast<size_t>(step) * KS * stride, KS * stride, bar, pol);
         };
-        if (warp == 0)
+        if constexpr (G::COPY) {
+            if (warp == PROD) {  // every stage as the computing warps free it, then no exit with copies in flight
+                for (int step = 0; step < steps; ++step) {
+                    const int s = step % STAGES;
+                    if (step >= STAGES) mbar_wait(empty + s * 8, (step / STAGES - 1) & 1);
+                    issue(s, step);
+                }
+                for (int step = steps > STAGES ? steps - STAGES : 0; step < steps; ++step)
+                    mbar_wait(full + (step % STAGES) * 8, (step / STAGES) & 1);
+                return false;
+            }
+        } else if (warp == 0) {
 #pragma unroll
             for (int s = 0; s < STAGES - 1; ++s)
                 if (s < steps) issue(s, s);
+        }
 #pragma unroll
         for (int i = 0; i < MT; ++i)
 #pragma unroll
@@ -253,12 +267,13 @@ struct Mainloop {
             if (lane == 0) mbar_arrive(empty + s * 8);
             // refill the slot step - 1 used, for step + STAGES - 1: its warps are most likely done with it by now
             const int next = step + STAGES - 1;
-            if (warp == 0 && next < steps) {
+            if (!G::COPY && warp == 0 && next < steps) {
                 const int ns = next % STAGES;
                 if (step >= 1) mbar_wait(empty + ns * 8, ((step - 1) / STAGES) & 1);
                 issue(ns, next);
             }
         }
+        return true;
     }
 };
 
@@ -277,8 +292,9 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
     const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, BM, TN, group);
     const int m0 = at.x, n0 = at.y;
     float acc[MT][NT][4];
-    Mainloop<G, OUT>::run(Operands{codes, xs, w, ws, w2, ws2, M, N, K}, m0, n0, acc);
+    const bool computes = Mainloop<G, OUT>::run(Operands{codes, xs, w, ws, w2, ws2, M, N, K}, m0, n0, acc);
     tf_common::pdl_launch();
+    if (!computes) return;
 #pragma unroll
     for (int i = 0; i < MT; ++i)
 #pragma unroll
@@ -306,17 +322,20 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
         }
 }
 
-// GB10 cold M 512-4096: gate|up 232-234 TF; down 234-236 TF at 192 columns, 246-248 at 256 past 1024 rows.
-using Wide = Geo<128, 256, 1, 8, 3, 2>;    // SMEM 82992: muse_glimmer kernels.zig W4a4.smem
-using Narrow = Geo<128, 192, 1, 8, 4, 2>;  // SMEM 92224: kernels.zig W4a4.smem_narrow
+// Prompt tiles: 16 computing warps and a copy warp (544 threads); the stage layout, K order and bits are unchanged.
+using Wide = Geo<128, 256, 1, 16, 3, 2, 1, true>;     // SMEM 82992: muse_glimmer kernels.zig W4a4.smem (gate|up)
+using WideDown = Geo<128, 256, 2, 8, 3, 2, 1, true>;  // SMEM 82992: the same for down, 2 x 8 warps
+using Narrow = Geo<128, 192, 2, 8, 4, 2, 1, true>;    // SMEM 92224: kernels.zig W4a4.smem_narrow
 // Two-term rows (hi + lo): twice the mma per weight byte, the FP8 tensor rate, about FP4-squared row error.
-using Wide2 = Geo<128, 256, 1, 8, 4, 1, 2>;    // SMEM 73792: kernels.zig W4a4.smem2
-using Narrow2 = Geo<128, 192, 1, 8, 5, 1, 2>;  // SMEM 80720: kernels.zig W4a4.smem2_narrow
+using Wide2 = Geo<128, 256, 1, 16, 4, 1, 2, true>;   // SMEM 73792: kernels.zig W4a4.smem2
+using Narrow2 = Geo<128, 192, 2, 8, 5, 1, 2, true>;  // SMEM 80720: kernels.zig W4a4.smem2_narrow
+constexpr int PROMPT_THREADS = 544;                  // kernels.zig W4a4.prompt_threads
 // Decode gate|up (<= 128 rows): half Wide's columns a block, twice the blocks, same K order and bits (644-672 us).
 using Decode = Geo<128, 128, 1, 8, 3, 2>;  // SMEM 55344: kernels.zig W4a4.smem_decode
-static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Decode::SMEM == 55344 && Wide::THREADS == 256 &&
-              Narrow::THREADS == 256 && Decode::THREADS == 256);
-static_assert(Wide2::SMEM == 73792 && Narrow2::SMEM == 80720 && Wide2::THREADS == 256 && Narrow2::THREADS == 256);
+static_assert(Wide::SMEM == 82992 && WideDown::SMEM == 82992 && Narrow::SMEM == 92224 && Decode::SMEM == 55344);
+static_assert(Wide::THREADS == PROMPT_THREADS && WideDown::THREADS == PROMPT_THREADS && Narrow::THREADS == PROMPT_THREADS);
+static_assert(Wide2::SMEM == 73792 && Narrow2::SMEM == 80720 && Decode::THREADS == 256);
+static_assert(Wide2::THREADS == PROMPT_THREADS && Narrow2::THREADS == PROMPT_THREADS);
 constexpr int THREADS = 256;
 }  // namespace tf_mg4
 
@@ -406,22 +425,22 @@ extern "C" __global__ void __launch_bounds__(256)
         const uint8_t *__restrict__ ws2, float alpha2, __nv_bfloat16 *__restrict__ out, int M, int N, int K, int group
 #define TF_MG4_PASS codes, xs, inv, w, ws, alpha, w2, ws2, alpha2, out, M, N, K, group
 
-extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm(TF_MG4_ARGS) {
-    tf_mg4::gemm<tf_mg4::Wide, tf_mg4::BF16>(TF_MG4_PASS);
+extern "C" __global__ void __launch_bounds__(tf_mg4::PROMPT_THREADS, 1) tf_mg4_gemm(TF_MG4_ARGS) {
+    tf_mg4::gemm<tf_mg4::WideDown, tf_mg4::BF16>(TF_MG4_PASS);
 }
-extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm_narrow(TF_MG4_ARGS) {
+extern "C" __global__ void __launch_bounds__(tf_mg4::PROMPT_THREADS, 1) tf_mg4_gemm_narrow(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Narrow, tf_mg4::BF16>(TF_MG4_PASS);
 }
-extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm_swiglu(TF_MG4_ARGS) {
+extern "C" __global__ void __launch_bounds__(tf_mg4::PROMPT_THREADS, 1) tf_mg4_gemm_swiglu(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Wide, tf_mg4::SWIGLU>(TF_MG4_PASS);
 }
-extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm2(TF_MG4_ARGS) {
+extern "C" __global__ void __launch_bounds__(tf_mg4::PROMPT_THREADS, 1) tf_mg4_gemm2(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Wide2, tf_mg4::BF16>(TF_MG4_PASS);
 }
-extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm2_narrow(TF_MG4_ARGS) {
+extern "C" __global__ void __launch_bounds__(tf_mg4::PROMPT_THREADS, 1) tf_mg4_gemm2_narrow(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Narrow2, tf_mg4::BF16>(TF_MG4_PASS);
 }
-extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm2_swiglu(TF_MG4_ARGS) {
+extern "C" __global__ void __launch_bounds__(tf_mg4::PROMPT_THREADS, 1) tf_mg4_gemm2_swiglu(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Wide2, tf_mg4::SWIGLU>(TF_MG4_PASS);
 }
 extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm_swiglu_decode(TF_MG4_ARGS) {

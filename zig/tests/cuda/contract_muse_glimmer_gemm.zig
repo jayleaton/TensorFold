@@ -356,7 +356,7 @@ pub const Gemm = struct {
             a.add(self.dev[7]);
             for ([_]usize{ rows, n, x.k, @min(rows_t, band) }) |v| a.add(@as(c_int, @intCast(v)));
             const grid: u32 = @intCast(rows_t * ((n + w - 1) / w));
-            try cuda.launch.launch(self.f, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .shared = smem(self.kind) }, self.rig.s, &a);
+            try cuda.launch.launch(self.f, .{ .grid = .{ .x = grid }, .block = .{ .x = 544 }, .shared = smem(self.kind) }, self.rig.s, &a);
         }
         try self.rig.s.synchronize();
     }

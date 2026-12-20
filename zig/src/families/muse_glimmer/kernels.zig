@@ -222,6 +222,8 @@ pub const W4a4 = struct {
     pub const Scales = enum { static, token };
     const bm = 128;
     const threads = 256;
+    /// muse_glimmer_w4a4.cu PROMPT_THREADS: the prompt tiles' 16 computing warps and their copy warp.
+    pub const prompt_threads = 544;
     /// Row tiles a band of the raster, so a wave of tiles shares its weight and row loads in L2.
     const band = 8;
     /// Down takes 192-column tiles up to this many row tiles, where they fill the waves better than 256.
@@ -335,10 +337,10 @@ pub const W4a4 = struct {
 
     /// One GEMM launch over row tiles x column tiles of `cols` outputs (SwiGLU: gate and up features each).
     fn product(s: Stream, f: Function, shared_bytes: u32, cols: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize) !void {
-        return productDep(s, f, shared_bytes, cols, codes, sf, inv, w, alpha, w2, alpha2, out, rows, false);
+        return productDep(s, f, prompt_threads, shared_bytes, cols, codes, sf, inv, w, alpha, w2, alpha2, out, rows, false);
     }
 
-    fn productDep(s: Stream, f: Function, shared_bytes: u32, cols: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
+    fn productDep(s: Stream, f: Function, block: u32, shared_bytes: u32, cols: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
         const rows_t = (rows + bm - 1) / bm;
         var a: Args = .{};
         for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
@@ -348,7 +350,7 @@ pub const W4a4 = struct {
         a.add(alpha2);
         a.add(out);
         for ([_]usize{ rows, w.n, w.k, @min(rows_t, band) }) |v| a.add(int(v));
-        try goDep(f, s, .{ rows_t * ((w.n + cols - 1) / cols), 1, 1 }, threads, shared_bytes, &a, pdl);
+        try goDep(f, s, .{ rows_t * ((w.n + cols - 1) / cols), 1, 1 }, block, shared_bytes, &a, pdl);
     }
 
     /// y [rows, inter] = swiglu(gate x, up x) on static scales; one row's bits whatever the row count (decode too).
@@ -356,7 +358,7 @@ pub const W4a4 = struct {
         const dec = rows <= bm; // decode rows: the narrower tile, dependent launches (prompt rows: Wide, its bits too)
         try q.quantizeDep(s, .static, x, rows, gate.k, gate.act, codes, sf, 0, dec);
         const f = if (dec) q.gemm_swiglu_decode else q.gemm_swiglu;
-        try productDep(s, f, if (dec) smem_decode else smem, if (dec) 64 else 128, codes, sf, 0, gate, gate.scale * gate.act, up, up.scale * up.act, y, rows, dec);
+        try productDep(s, f, if (dec) threads else prompt_threads, if (dec) smem_decode else smem, if (dec) 64 else 128, codes, sf, 0, gate, gate.scale * gate.act, up, up.scale * up.act, y, rows, dec);
     }
 
     /// y = swiglu(gate x, up x) on `scales`, then out = down(y) unless `d` is null; codes, sf: rows to 128.
