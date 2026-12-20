@@ -167,7 +167,7 @@ const Ctx = struct {
         }
         const words = if (into) |d| d[0] else try x.w.alloc(x.d, cuda.modelopt.padded(n_loc) * (k_loc / 2));
         const tiles = if (into) |d| d[1] else try x.w.alloc(x.d, cuda.modelopt.padded(n_loc) * (k_loc / 16));
-        try x.k.pack.fp4Lane(x.s, stg.ptr, stg.ptr + codes_bytes, words, tiles, n_loc, k_loc);
+        try x.k.pack.fp4LaneIn(x.s, stg.ptr, stg.ptr + codes_bytes, words, tiles, n_loc, k_loc, x.k.frag);
         try x.s.synchronize();
         var q = cuda.nvfp4.weight(words, tiles, g, n_loc, k_loc);
         // W4A4 projections (the MLP) carry their activation scale; W4A16 ones have none and keep act 0.

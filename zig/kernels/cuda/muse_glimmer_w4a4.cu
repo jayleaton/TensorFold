@@ -67,11 +67,15 @@ __device__ __forceinline__ uint32_t frag_pairs(uint32_t w0, uint32_t w1, uint32_
     return (p & 0x000F000Fu) | ((p >> 4) & 0x00F000F0u);
 }
 __device__ __forceinline__ uint2 frag_b(const uint2* tile, int g, int t) {
+#if TF_QMM_FRAG
+    return tile[g * 4 + t];  // TF_MG_FRAG: the words already in fragment order
+#else
     const uint32_t h = t >> 1, sel = h | (2 + h) << 4 | (4 + h) << 8 | (6 + h) << 12, sh = 4 * (t & 1);
     const uint4 v0 = *reinterpret_cast<const uint4*>(tile + g * 4), v1 = *reinterpret_cast<const uint4*>(tile + g * 4 + 2);
     const uint32_t x01 = frag_pairs(v0.x, v0.z, sel, sh), x23 = frag_pairs(v1.x, v1.z, sel, sh);
     const uint32_t y01 = frag_pairs(v0.y, v0.w, sel, sh), y23 = frag_pairs(v1.y, v1.w, sel, sh);
     return make_uint2(prmt(x01, x23, 0x6420), prmt(y01, y23, 0x6420));
+#endif
 }
 
 // A shared address by a volatile cvta, as l2_policy.cuh cp16_l2 takes it (ptxas 13.0 sm_121a folds it otherwise).

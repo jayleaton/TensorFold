@@ -66,6 +66,7 @@ pub const Kernels = struct {
     down4: Down4 = .off, // TF_MG_DOWN4 at load: how prompt MLP down takes its rows
     mlp4: Mlp4 = .prompt, // TF_MG_MLP4 at load: which MLP rows take W4A4
     attn4: Attn4 = .off, // TF_MG_ATTN4 at load: whether prompt qkvg and o take two-term W4A4 rows
+    frag: bool = false, // TF_MG_FRAG at load: NVFP4 lane words in FP4 fragment order, the *_frag images
 
     pub fn load(ctx: *const cuda.Context) !Kernels {
         const d = ctx.d;
@@ -86,12 +87,13 @@ pub const Kernels = struct {
         k.chunk = try m[3].function("tf_nemo_attn_chunk_segs");
         k.merge = try m[3].function("tf_nemo_attn_merge_segs");
         k.embed_nvfp4 = try m[4].function("tf_mg_embed_nvfp4");
-        k.lane = try cuda.qmmf.Lane.load(d, (try ctx.capability()) / 10);
+        const frag = try @import("sys").environment.read(u32, "TF_MG_FRAG", 0) == 1;
+        k.lane = try cuda.qmmf.Lane.loadImage(d, (try ctx.capability()) / 10, if (frag) cuda.kernels.qmmf_frag else cuda.kernels.qmmf);
         k.lane.pdl = true;
         errdefer k.lane.unload();
         try cuda.qmmf.fix.enable(&k.lane, d);
         try cuda.qmmf.rows.enable(&k.lane);
-        k.prompt16 = try cuda.nvfp4.Prompt.load(d);
+        k.prompt16 = try cuda.nvfp4.Prompt.loadImage(d, if (frag) cuda.kernels.prompt16_frag else cuda.kernels.prompt16);
         errdefer k.prompt16.unload();
         k.pack = try cuda.modelopt.Packer.load(d);
         errdefer k.pack.unload();
@@ -108,7 +110,8 @@ pub const Kernels = struct {
         k.act.pdl = true;
         k.qk.pdl = true;
         errdefer k.win.unload();
-        k.w4a4 = if ((try ctx.capability()) / 10 == 12) try W4a4.load(d) else null;
+        k.w4a4 = if ((try ctx.capability()) / 10 == 12) try W4a4.load(d, frag) else null;
+        k.frag = frag;
         k.down4 = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_MG_DOWN4", 0)));
         k.mlp4 = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_MG_MLP4", 0)));
         k.attn4 = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_MG_ATTN4", 0)));
@@ -247,8 +250,8 @@ pub const W4a4 = struct {
     /// Decode gate|up: 128-column tiles (64 SwiGLU features), three stages.
     pub const smem_decode: u32 = shared(3, 2);
 
-    pub fn load(d: *const cuda.Driver) !W4a4 {
-        var mod = try cuda.Module.load(d, cuda.kernels.muse_glimmer_w4a4);
+    pub fn load(d: *const cuda.Driver, frag: bool) !W4a4 {
+        var mod = try cuda.Module.load(d, if (frag) cuda.kernels.muse_glimmer_w4a4_frag else cuda.kernels.muse_glimmer_w4a4);
         errdefer mod.unload();
         const q: W4a4 = .{
             .mod = mod,

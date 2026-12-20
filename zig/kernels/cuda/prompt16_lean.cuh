@@ -128,7 +128,7 @@ __global__ void __launch_bounds__(WM * WN * 32, 1) prompt_lean(
                 const int jj = PAIR ? (j >> 1) * 16 + 2 * wn + (j & 1) : wn * T::NT + j;
                 const int col = (jj & 7) * 8 + (lane >> 2);
                 if constexpr (MODE == FP4) {
-                    const uint2 u = reinterpret_cast<const uint2*>(pw)[jj * 32 + lane];
+                    const uint2 u = tf_common::qmm_word(pw + jj * 256, lane);
                     wq[j] = make_uint4(u.x, u.y, 0u, 0u);
                     const uint32_t b4 = *reinterpret_cast<const uint32_t*>(ps + (jj >> 3) * 256 + col * 4);
                     // fp8pair is lane-wise: two blocks a call, each half then copied to both (sv as prompt_kernel's)
