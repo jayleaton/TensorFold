@@ -327,15 +327,16 @@ using Wide = Geo<128, 256, 1, 16, 3, 2, 1, true>;     // SMEM 82992: muse_glimme
 using WideDown = Geo<128, 256, 2, 8, 3, 2, 1, true>;  // SMEM 82992: the same for down, 2 x 8 warps
 using Narrow = Geo<128, 192, 2, 8, 4, 2, 1, true>;    // SMEM 92224: kernels.zig W4a4.smem_narrow
 // Two-term rows (hi + lo): twice the mma per weight byte, the FP8 tensor rate, about FP4-squared row error.
-using Wide2 = Geo<128, 256, 1, 16, 4, 1, 2, true>;   // SMEM 73792: kernels.zig W4a4.smem2
+using Pair2 = Geo<128, 128, 1, 8, 3, 1, 2, true>;    // SMEM 41520: W4a4.smem2; gate|up, down, 2 blocks an SM
 using Narrow2 = Geo<128, 192, 2, 8, 5, 1, 2, true>;  // SMEM 80720: kernels.zig W4a4.smem2_narrow
 constexpr int PROMPT_THREADS = 544;                  // kernels.zig W4a4.prompt_threads
+constexpr int PAIR_THREADS = 288;                    // kernels.zig W4a4.pair_threads
 // Decode gate|up (<= 128 rows): half Wide's columns a block, twice the blocks, same K order and bits (644-672 us).
 using Decode = Geo<128, 128, 1, 8, 3, 2>;  // SMEM 55344: kernels.zig W4a4.smem_decode
 static_assert(Wide::SMEM == 82992 && WideDown::SMEM == 82992 && Narrow::SMEM == 92224 && Decode::SMEM == 55344);
 static_assert(Wide::THREADS == PROMPT_THREADS && WideDown::THREADS == PROMPT_THREADS && Narrow::THREADS == PROMPT_THREADS);
-static_assert(Wide2::SMEM == 73792 && Narrow2::SMEM == 80720 && Decode::THREADS == 256);
-static_assert(Wide2::THREADS == PROMPT_THREADS && Narrow2::THREADS == PROMPT_THREADS);
+static_assert(Pair2::SMEM == 41520 && Narrow2::SMEM == 80720 && Decode::THREADS == 256);
+static_assert(Pair2::THREADS == PAIR_THREADS && Narrow2::THREADS == PROMPT_THREADS);
 constexpr int THREADS = 256;
 }  // namespace tf_mg4
 
@@ -434,14 +435,14 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::PROMPT_THREADS, 1) tf_mg4_g
 extern "C" __global__ void __launch_bounds__(tf_mg4::PROMPT_THREADS, 1) tf_mg4_gemm_swiglu(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Wide, tf_mg4::SWIGLU>(TF_MG4_PASS);
 }
-extern "C" __global__ void __launch_bounds__(tf_mg4::PROMPT_THREADS, 1) tf_mg4_gemm2(TF_MG4_ARGS) {
-    tf_mg4::gemm<tf_mg4::Wide2, tf_mg4::BF16>(TF_MG4_PASS);
+extern "C" __global__ void __launch_bounds__(tf_mg4::PAIR_THREADS, 2) tf_mg4_gemm2(TF_MG4_ARGS) {
+    tf_mg4::gemm<tf_mg4::Pair2, tf_mg4::BF16>(TF_MG4_PASS);
 }
 extern "C" __global__ void __launch_bounds__(tf_mg4::PROMPT_THREADS, 1) tf_mg4_gemm2_narrow(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Narrow2, tf_mg4::BF16>(TF_MG4_PASS);
 }
-extern "C" __global__ void __launch_bounds__(tf_mg4::PROMPT_THREADS, 1) tf_mg4_gemm2_swiglu(TF_MG4_ARGS) {
-    tf_mg4::gemm<tf_mg4::Wide2, tf_mg4::SWIGLU>(TF_MG4_PASS);
+extern "C" __global__ void __launch_bounds__(tf_mg4::PAIR_THREADS, 2) tf_mg4_gemm2_swiglu(TF_MG4_ARGS) {
+    tf_mg4::gemm<tf_mg4::Pair2, tf_mg4::SWIGLU>(TF_MG4_PASS);
 }
 extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm_swiglu_decode(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Decode, tf_mg4::SWIGLU>(TF_MG4_PASS);

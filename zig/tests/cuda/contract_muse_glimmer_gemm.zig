@@ -15,7 +15,7 @@ const band = 8; // kernels.zig W4a4.band
 const eps = 0x1p-24;
 const fp4 = [16]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
 
-/// tf_mg4_gemm (Wide 128x256), _narrow (Narrow 128x192), _swiglu (Wide, 128 gate + 128 up), gemm2's two-term rows.
+/// tf_mg4_gemm (Wide 128x256), _narrow (128x192), _swiglu (128 + 128), gemm2 two-term rows (Pair2 128x128, 64 + 64).
 pub const Kind = enum { wide, narrow, swiglu, wide2, narrow2, swiglu2 };
 
 /// The gate/up pairs: two weights, bf16(silu(gate) * up) out.
@@ -25,9 +25,10 @@ fn paired(kind: Kind) bool {
 
 fn cols(kind: Kind) usize {
     return switch (kind) {
-        .wide, .wide2 => 256,
+        .wide => 256,
         .narrow, .narrow2 => 192,
-        .swiglu, .swiglu2 => 128,
+        .swiglu, .wide2 => 128,
+        .swiglu2 => 64,
     };
 }
 
@@ -36,14 +37,19 @@ fn rowTerms(kind: Kind) usize {
     return if (kind == .wide2 or kind == .narrow2 or kind == .swiglu2) 2 else 1;
 }
 
-/// kernels.zig W4a4.smem, smem_narrow, smem2 (Wide2, its SwiGLU too) and smem2_narrow.
+/// kernels.zig W4a4.smem, smem_narrow, smem2 (Pair2, its SwiGLU too) and smem2_narrow.
 fn smem(kind: Kind) u32 {
     return switch (kind) {
         .wide, .swiglu => 82992,
         .narrow => 92224,
-        .wide2, .swiglu2 => 73792,
+        .wide2, .swiglu2 => 41520,
         .narrow2 => 80720,
     };
+}
+
+/// kernels.zig W4a4.prompt_threads, and pair_threads for the Pair2 kernels.
+fn blockThreads(kind: Kind) u32 {
+    return if (kind == .wide2 or kind == .swiglu2) 288 else 544;
 }
 
 fn symbol(kind: Kind) [:0]const u8 {
@@ -75,20 +81,20 @@ const down = [_]c.Shape{ .{ .rows = 512, .n = 6656, .k = 19968 }, .{ .rows = 129
 // Wide takes down past 8 row tiles (W4a4.narrow_rows_t), so 1,152 rows is its least served call
 const wide = down ++ [_]c.Shape{.{ .rows = 1152, .n = 6656, .k = 19968 }};
 const gate_up = [_]c.Shape{ .{ .rows = 512, .n = 19968, .k = 6656 }, .{ .rows = 129, .n = 19968, .k = 6656 }, .{ .rows = 300, .n = 19968, .k = 6656 } };
-// TF_MG_ATTN4=two: qkvg (8,704 from 6,656) and o (6,656 from 4,096) on two-term rows, Narrow2 then Wide2 past 8 tiles
+// TF_MG_ATTN4=two: qkvg (8,704 from 6,656) and o (6,656 from 4,096) on two-term rows, all through Pair2 (gemm2)
 const attn = [_]c.Shape{ .{ .rows = 512, .n = 8704, .k = 6656 }, .{ .rows = 300, .n = 6656, .k = 4096 } };
 const attn_wide = [_]c.Shape{ .{ .rows = 1152, .n = 8704, .k = 6656 }, .{ .rows = 1152, .n = 6656, .k = 4096 } };
-const wide2 = wide ++ attn_wide;
+const wide2 = wide ++ attn ++ attn_wide;
 const narrow2 = down ++ attn;
 
 /// Down (hidden 6,656 from 19,968), gate|up (19,968 features each from 6,656) and attention, at served rows and edges.
 pub fn spec(kind: Kind, control: bool) c.Spec {
-    const n_tile: c.Tile = if (paired(kind)) .{ .size = 128, .step = 128, .min = 128 } else .{ .size = cols(kind), .step = 64, .min = 64 };
+    const n_tile: c.Tile = if (paired(kind)) .{ .size = cols(kind), .step = cols(kind), .min = cols(kind) } else .{ .size = cols(kind), .step = 64, .min = 64 };
     const names = [6][2][]const u8{
         .{ "cuda muse_glimmer tf_mg4_gemm (W4A4 128x256 tiles)", "control: muse_glimmer tf_mg4_gemm told whole column tiles only" },
         .{ "cuda muse_glimmer tf_mg4_gemm_narrow (W4A4 128x192 tiles)", "control: muse_glimmer tf_mg4_gemm_narrow told whole column tiles only" },
         .{ "cuda muse_glimmer tf_mg4_gemm_swiglu (W4A4 gate and up, SwiGLU)", "control: muse_glimmer tf_mg4_gemm_swiglu told whole row tiles only" },
-        .{ "cuda muse_glimmer tf_mg4_gemm2 (W4A4 two-term rows, 128x256 tiles)", "control: muse_glimmer tf_mg4_gemm2 told whole column tiles only" },
+        .{ "cuda muse_glimmer tf_mg4_gemm2 (W4A4 two-term rows, 128x128 tiles)", "control: muse_glimmer tf_mg4_gemm2 told whole column tiles only" },
         .{ "cuda muse_glimmer tf_mg4_gemm2_narrow (W4A4 two-term rows, 128x192 tiles)", "control: muse_glimmer tf_mg4_gemm2_narrow told whole column tiles only" },
         .{ "cuda muse_glimmer tf_mg4_gemm2_swiglu (W4A4 two-term rows, gate and up, SwiGLU)", "control: muse_glimmer tf_mg4_gemm2_swiglu told whole row tiles only" },
     };
@@ -356,7 +362,7 @@ pub const Gemm = struct {
             a.add(self.dev[7]);
             for ([_]usize{ rows, n, x.k, @min(rows_t, band) }) |v| a.add(@as(c_int, @intCast(v)));
             const grid: u32 = @intCast(rows_t * ((n + w - 1) / w));
-            try cuda.launch.launch(self.f, .{ .grid = .{ .x = grid }, .block = .{ .x = 544 }, .shared = smem(self.kind) }, self.rig.s, &a);
+            try cuda.launch.launch(self.f, .{ .grid = .{ .x = grid }, .block = .{ .x = blockThreads(self.kind) }, .shared = smem(self.kind) }, self.rig.s, &a);
         }
         try self.rig.s.synchronize();
     }

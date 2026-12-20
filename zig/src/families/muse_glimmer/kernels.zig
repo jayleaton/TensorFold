@@ -224,6 +224,8 @@ pub const W4a4 = struct {
     const threads = 256;
     /// muse_glimmer_w4a4.cu PROMPT_THREADS: the prompt tiles' 16 computing warps and their copy warp.
     pub const prompt_threads = 544;
+    /// muse_glimmer_w4a4.cu PAIR_THREADS: the two-term tiles' 8 computing warps and their copy warp, 2 blocks an SM.
+    pub const pair_threads = 288;
     /// Row tiles a band of the raster, so a wave of tiles shares its weight and row loads in L2.
     const band = 8;
     /// Down takes 192-column tiles up to this many row tiles, where they fill the waves better than 256.
@@ -240,7 +242,7 @@ pub const W4a4 = struct {
         return stages * (2 * (bm * 32 + bm * 4) + tiles * (2048 + 256)) + stages * 16;
     }
     /// Wide2 (and its gate|up SwiGLU) and Narrow2: projections on two-term rows.
-    pub const smem2: u32 = shared2(4, 4);
+    pub const smem2: u32 = shared2(3, 2);
     pub const smem2_narrow: u32 = shared2(5, 3);
     /// Decode gate|up: 128-column tiles (64 SwiGLU features), three stages.
     pub const smem_decode: u32 = shared(3, 2);
@@ -296,15 +298,14 @@ pub const W4a4 = struct {
     /// out [rows, w.n] = x w^T on two-term rows: two mma a weight fragment, term 0 then 1; ~100x less row error.
     pub fn rows2(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
         try q.quantize2(s, x, w.k, w.k, rows, codes, sf, inv);
-        if ((rows + bm - 1) / bm <= narrow_rows_t) {
-            try product(s, q.gemm2_narrow, smem2_narrow, 192, codes, sf, inv, w, w.scale, null, 0, out, rows);
-        } else try product(s, q.gemm2, smem2, 256, codes, sf, inv, w, w.scale, null, 0, out, rows);
+        // Pair2 at every row count: 60-175 TF from 129 to 4096 rows, at or above Narrow2's 57-150
+        try productDep(s, q.gemm2, pair_threads, smem2, 128, codes, sf, inv, w, w.scale, null, 0, out, rows, false);
     }
 
     /// y [rows, inter] = swiglu(gate x, up x) on two-term rows, tf_swiglu_rows' epilogue; codes, sf: rows to 128 x k.
     pub fn gateUp2(q: *const W4a4, s: Stream, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
         try q.quantize2(s, x, gate.k, gate.k, rows, codes, sf, inv);
-        try product(s, q.gemm2_swiglu, smem2, 128, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows);
+        try productDep(s, q.gemm2_swiglu, pair_threads, smem2, 64, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, false);
     }
 
     /// x [rows, k] bf16 to NVFP4 codes and e4m3 scales in the GEMMs' 128-row tiles, and (token) fp32 inv [rows].
@@ -387,7 +388,7 @@ pub const W4a4 = struct {
 test "W4A4 prompt tile shared bytes match muse_glimmer_w4a4.cu" {
     try std.testing.expectEqual(@as(u32, 82992), W4a4.smem);
     try std.testing.expectEqual(@as(u32, 92224), W4a4.smem_narrow);
-    try std.testing.expectEqual(@as(u32, 73792), W4a4.smem2);
+    try std.testing.expectEqual(@as(u32, 41520), W4a4.smem2);
     try std.testing.expectEqual(@as(u32, 80720), W4a4.smem2_narrow);
     try std.testing.expectEqual(@as(u32, 55344), W4a4.smem_decode);
 }
