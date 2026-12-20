@@ -1,5 +1,5 @@
-//! Muse Glimmer 1.5 CUDA kernel records: NVFP4 embedding lookup and global-layer prompt attention (sm_80..sm_121), W4A4
-//! prompt MLP (sm_12xa), nvcc 13.0.
+//! Muse Glimmer 1.5 CUDA kernel records: NVFP4 embedding lookup, global- and sliding-layer prompt attention, fused
+//! residual norms (sm_80..sm_121), W4A4 prompt MLP (sm_12xa), nvcc 13.0.
 const std = @import("std");
 const registry = @import("registry.zig");
 const R = registry.CudaRecord;
@@ -28,6 +28,26 @@ pub const cuda = [_]R{
             .{ .regs = 219, .static = 0, .bound = 128 },
             .{ .regs = 252, .static = 0, .bound = 128 },
             .{ .regs = 252, .static = 0, .bound = 128 },
+        },
+    },
+    .{
+        .launch = .{ .name = "muse_glimmer norms tf_rms_add_rms_rows_bf16h_f32w", .image = "norms", .symbol = "tf_rms_add_rms_rows_bf16h_f32w", .threads = 256 },
+        .usage = .{
+            .{ .regs = 140, .static = 64, .bound = 256 },
+            .{ .regs = 140, .static = 64, .bound = 256 },
+            .{ .regs = 140, .static = 64, .bound = 256 },
+            .{ .regs = 124, .static = 64, .bound = 256 },
+            .{ .regs = 124, .static = 64, .bound = 256 },
+        },
+    },
+    .{
+        .launch = .{ .name = "muse_glimmer tf_wattn_gqa_128", .image = "window_attention", .symbol = "tf_wattn_gqa_128", .threads = 128, .dynamic = 32768 },
+        .usage = .{
+            .{ .regs = 255, .static = 0, .bound = 128 },
+            .{ .regs = 255, .static = 0, .bound = 128 },
+            .{ .regs = 255, .static = 0, .bound = 128 },
+            .{ .regs = 245, .static = 0, .bound = 128 },
+            .{ .regs = 245, .static = 0, .bound = 128 },
         },
     },
 };
