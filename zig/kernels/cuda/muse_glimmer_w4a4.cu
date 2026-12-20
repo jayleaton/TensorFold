@@ -61,18 +61,17 @@ __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t s) {
     return r;
 }
 
-// Lane (g, t)'s B fragment (inputs 8t..8t+7, +32) from qmm.pack quad lanes holding 2q + {0,8,16,24,1,9,17,25}.
+// Lane (g, t)'s B fragment from qmm.pack quad lanes: one prmt a word pair picks bytes t/2, 2+t/2, nibble half t&1.
+__device__ __forceinline__ uint32_t frag_pairs(uint32_t w0, uint32_t w1, uint32_t sel, uint32_t sh) {
+    const uint32_t p = prmt(w0, w1, sel) >> sh;
+    return (p & 0x000F000Fu) | ((p >> 4) & 0x00F000F0u);
+}
 __device__ __forceinline__ uint2 frag_b(const uint2* tile, int g, int t) {
-    uint32_t x[4], y[4];
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        const uint2 w = tile[g * 4 + q];
-        const uint32_t a = (w.x >> (4 * t)) & 0x000F000Fu, b = (w.y >> (4 * t)) & 0x000F000Fu;
-        x[q] = a | (a >> 12);
-        y[q] = b | (b >> 12);
-    }
-    return make_uint2(prmt(prmt(x[0], x[1], 0x0040), prmt(x[2], x[3], 0x0040), 0x5410),
-                      prmt(prmt(y[0], y[1], 0x0040), prmt(y[2], y[3], 0x0040), 0x5410));
+    const uint32_t h = t >> 1, sel = h | (2 + h) << 4 | (4 + h) << 8 | (6 + h) << 12, sh = 4 * (t & 1);
+    const uint4 v0 = *reinterpret_cast<const uint4*>(tile + g * 4), v1 = *reinterpret_cast<const uint4*>(tile + g * 4 + 2);
+    const uint32_t x01 = frag_pairs(v0.x, v0.z, sel, sh), x23 = frag_pairs(v1.x, v1.z, sel, sh);
+    const uint32_t y01 = frag_pairs(v0.y, v0.w, sel, sh), y23 = frag_pairs(v1.y, v1.w, sel, sh);
+    return make_uint2(prmt(x01, x23, 0x6420), prmt(y01, y23, 0x6420));
 }
 
 // A shared address by a volatile cvta, as l2_policy.cuh cp16_l2 takes it (ptxas 13.0 sm_121a folds it otherwise).
