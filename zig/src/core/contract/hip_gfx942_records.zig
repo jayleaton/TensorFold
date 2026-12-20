@@ -44,11 +44,13 @@ fn affineTrap(symbol: []const u8, bound: u32) Row {
 
 // NVFP4 W4A16 WMMA (group 7) postdates the pinned TSV too; measured with the same compiler: traps, then the repack.
 const nv4_rows = [_]Row{
-    affineTrap("tf_nv4_r16", 256),
+    affineTrap("tf_nv4_r16", 128),
     affineTrap("tf_nv4_r32", 256),
     affineTrap("tf_nv4_r32_pair", 256),
     affineTrap("tf_nv4_r64", 256),
-    affineTrap("tf_nv4_r128", 256),
+    affineTrap("tf_nv4_w64", 256),
+    affineTrap("tf_nv4_w128", 256),
+    affineTrap("tf_nv4_w128_pair", 256),
     .{ .symbol = "tf_nv4_pack", .usage = .{ .vgprs = 18, .sgprs = 26, .wave = 64, .bound = 256 }, .agprs = 0 },
 };
 
@@ -108,6 +110,8 @@ pub const unserved = [_][]const u8{
     nv4_rows[2].symbol,
     nv4_rows[3].symbol,
     nv4_rows[4].symbol,
+    nv4_rows[5].symbol,
+    nv4_rows[6].symbol,
 };
 
 pub const Architecture = struct { name: []const u8, wave: u32, vector_total: u32, lds: u32, threads: u32 };
