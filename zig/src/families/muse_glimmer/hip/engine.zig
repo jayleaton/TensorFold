@@ -148,7 +148,8 @@ pub const Engine = struct {
     window: usize,
     taps: ?TapSink = null,
 
-    pub const Options = struct { window: usize, streams: usize, chunk: usize = 2048, fixed: bool = false };
+    /// `spare`: device bytes left for a drafter past the reserve; `stream_spare`: a stream's bytes it takes past its cache.
+    pub const Options = struct { window: usize, streams: usize, chunk: usize = 2048, fixed: bool = false, spare: usize = 0, stream_spare: usize = 0 };
 
     pub fn load(a: Allocator, io: std.Io, dev: hip.Device, dir: []const u8, o: Options) !*Engine {
         if (o.window == 0 or o.streams == 0 or o.chunk < round_rows) return error.Invalid;
@@ -189,8 +190,8 @@ pub const Engine = struct {
         e.meta = try hip.HostBuffer.alloc(&e.driver, metaBytes(o.chunk));
         errdefer e.meta.free();
         const one = kv.Plan.of(o.window, o.chunk, 1);
-        const free = (try e.ctx.memInfo()).free -| reserve;
-        const fit = @min(o.streams, free / one.streamBytes());
+        const free = (try e.ctx.memInfo()).free -| reserve -| o.spare;
+        const fit = @min(o.streams, free / (one.streamBytes() + o.stream_spare));
         if (fit == 0 or (o.fixed and fit != o.streams)) return error.MuseGlimmerCachesDoNotFit;
         e.kv = try kv.Kv.init(a, &e.driver, kv.Plan.of(o.window, o.chunk, fit));
         e.round = .{};
