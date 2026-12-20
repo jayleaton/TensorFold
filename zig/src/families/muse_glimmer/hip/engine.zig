@@ -143,7 +143,7 @@ pub const Engine = struct {
     window: usize,
     taps: ?TapSink = null,
 
-    /// `spare`: device bytes left for a drafter past the reserve; `stream_spare`: a stream's bytes it takes past its cache.
+    /// `spare`: device bytes kept for a drafter past the reserve; `stream_spare`: its bytes a stream past the cache.
     pub const Options = struct { window: usize, streams: usize, chunk: usize = 2048, fixed: bool = false, spare: usize = 0, stream_spare: usize = 0 };
 
     pub fn load(a: Allocator, io: std.Io, dev: hip.Device, dir: []const u8, o: Options) !*Engine {
