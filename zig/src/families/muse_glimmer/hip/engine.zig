@@ -231,7 +231,7 @@ pub const Engine = struct {
         return .{ .l = &e.launcher, .bf16 = true, .stream = e.stream.handle, .arena = &e.arena };
     }
 
-    /// out = x (rows, k) times each projection's records in one launch; decode/verify stays on exact WMMA, prompt > `gemm_rows` uses prefill GEMM.
+    /// out = x (rows, k) times each projection's records; decode/verify uses exact WMMA, wide prompts use prefill GEMM.
     fn project(e: *Engine, x: u64, parts: []const hip.nvfp4_wmma.Part, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi, prompt: bool) !void {
         if (!prompt or rows <= gemm_rows) return e.launcher.nvfp4_wmma.go(&e.driver, x, k, rows, k, parts, epi, e.stream.handle);
         const a = try gemmArgs(x, parts, k, rows, epi);
@@ -239,7 +239,7 @@ pub const Engine = struct {
         try e.pre.gemm(&e.driver, a, e.stream.handle);
     }
 
-    /// o = x . p, then the sublayer tail h += rms(o) * pw, x = rms(h) * nw: 4-wave fused tail for 1-2 decode rows, parallel postAddRms wider.
+    /// o = x . p then h += rms(o)*pw, x = rms(h)*nw: 4-wave fused tail for 1-2 decode rows, postAddRms wider.
     fn projectAdd(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64, prompt: bool) !void {
         const d = e.scratch;
         const cfg = &e.w.config;
