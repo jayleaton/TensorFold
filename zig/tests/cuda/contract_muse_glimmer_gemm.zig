@@ -87,19 +87,27 @@ const attn_wide = [_]c.Shape{ .{ .rows = 1152, .n = 8704, .k = 6656 }, .{ .rows 
 const wide2 = wide ++ attn ++ attn_wide;
 const narrow2 = down ++ attn;
 
+const names = [6][2][]const u8{
+    .{ "cuda muse_glimmer tf_mg4_gemm (W4A4 128x256 tiles)", "control: muse_glimmer tf_mg4_gemm told whole column tiles only" },
+    .{ "cuda muse_glimmer tf_mg4_gemm_narrow (W4A4 128x192 tiles)", "control: muse_glimmer tf_mg4_gemm_narrow told whole column tiles only" },
+    .{ "cuda muse_glimmer tf_mg4_gemm_swiglu (W4A4 gate and up, SwiGLU)", "control: muse_glimmer tf_mg4_gemm_swiglu told whole row tiles only" },
+    .{ "cuda muse_glimmer tf_mg4_gemm2 (W4A4 two-term rows, 128x128 tiles)", "control: muse_glimmer tf_mg4_gemm2 told whole column tiles only" },
+    .{ "cuda muse_glimmer tf_mg4_gemm2_narrow (W4A4 two-term rows, 128x192 tiles)", "control: muse_glimmer tf_mg4_gemm2_narrow told whole column tiles only" },
+    .{ "cuda muse_glimmer tf_mg4_gemm2_swiglu (W4A4 two-term rows, gate and up, SwiGLU)", "control: muse_glimmer tf_mg4_gemm2_swiglu told whole row tiles only" },
+};
+
+/// The same kernels from muse_glimmer_w4a4_frag on TF_MG_FRAG=on's FP4 fragment-order weights.
+const frag_names = blk: {
+    var t: [6][2][]const u8 = undefined;
+    for (names, 0..) |pair, i| t[i] = .{ pair[0] ++ " frag", pair[1] ++ " (frag)" };
+    break :blk t;
+};
+
 /// Down (hidden 6,656 from 19,968), gate|up (19,968 features each from 6,656) and attention, at served rows and edges.
-pub fn spec(kind: Kind, control: bool) c.Spec {
+pub fn spec(kind: Kind, control: bool, frag: bool) c.Spec {
     const n_tile: c.Tile = if (paired(kind)) .{ .size = cols(kind), .step = cols(kind), .min = cols(kind) } else .{ .size = cols(kind), .step = 64, .min = 64 };
-    const names = [6][2][]const u8{
-        .{ "cuda muse_glimmer tf_mg4_gemm (W4A4 128x256 tiles)", "control: muse_glimmer tf_mg4_gemm told whole column tiles only" },
-        .{ "cuda muse_glimmer tf_mg4_gemm_narrow (W4A4 128x192 tiles)", "control: muse_glimmer tf_mg4_gemm_narrow told whole column tiles only" },
-        .{ "cuda muse_glimmer tf_mg4_gemm_swiglu (W4A4 gate and up, SwiGLU)", "control: muse_glimmer tf_mg4_gemm_swiglu told whole row tiles only" },
-        .{ "cuda muse_glimmer tf_mg4_gemm2 (W4A4 two-term rows, 128x128 tiles)", "control: muse_glimmer tf_mg4_gemm2 told whole column tiles only" },
-        .{ "cuda muse_glimmer tf_mg4_gemm2_narrow (W4A4 two-term rows, 128x192 tiles)", "control: muse_glimmer tf_mg4_gemm2_narrow told whole column tiles only" },
-        .{ "cuda muse_glimmer tf_mg4_gemm2_swiglu (W4A4 two-term rows, gate and up, SwiGLU)", "control: muse_glimmer tf_mg4_gemm2_swiglu told whole row tiles only" },
-    };
     return .{
-        .name = names[@backingInt(kind)][@intFromBool(control)],
+        .name = (if (frag) frag_names else names)[@backingInt(kind)][@intFromBool(control)],
         .accum = .f32,
         .depth = if (rowTerms(kind) == 2) stepDepth2 else stepDepth,
         .ops = if (paired(kind)) 0 else 2,
@@ -166,6 +174,7 @@ pub const Gemm = struct {
     pack: *const cuda.modelopt.Packer,
     kind: Kind,
     control: bool = false,
+    frag: bool = false, // muse_glimmer_w4a4_frag on fragment-order weights
     shape: c.Shape = undefined,
     exact: bool = false, // gate 4's stress inputs: every sum exact in fp32
     token: bool = false, // inv bound: the QAT recipe's per-token rows; else the served static rows (inv null)
@@ -185,7 +194,7 @@ pub const Gemm = struct {
     const vt = g.hooks(Gemm);
 
     pub fn kernel(self: *Gemm) g.Kernel {
-        return .{ .spec = spec(self.kind, self.control), .ctx = self, .vt = &vt, .control = if (self.control) .shapes else null };
+        return .{ .spec = spec(self.kind, self.control, self.frag), .ctx = self, .vt = &vt, .control = if (self.control) .shapes else null };
     }
 
     pub fn deinit(self: *Gemm) void {
@@ -307,7 +316,7 @@ pub const Gemm = struct {
             self.dev[4 + 2 * s] = try self.rig.input(zeros[0..tiles]);
             const src = [2]u64{ try self.rig.scratch(self.wc[s].len), try self.rig.scratch(self.ws[s].len) };
             for (src, [2][]const u8{ self.wc[s], self.ws[s] }) |ptr, h| try (cuda.DeviceBuffer{ .d = self.rig.gpu.d, .ptr = ptr, .len = h.len }).upload(0, h);
-            try self.pack.fp4Lane(self.rig.s, src[0], src[1], self.dev[3 + 2 * s], self.dev[4 + 2 * s], x.n, x.k);
+            try self.pack.fp4LaneIn(self.rig.s, src[0], src[1], self.dev[3 + 2 * s], self.dev[4 + 2 * s], x.n, x.k, self.frag);
         }
         try self.rig.s.synchronize();
         self.dev[7] = try self.rig.output(x.rows * x.n * 2);
@@ -502,17 +511,19 @@ pub const Gemm = struct {
     }
 };
 
-/// The nine kernels' registrations with their planted controls; on GPUs other than sm_12x the image does not load.
+/// The kernels' registrations (the GEMMs also from the frag image) with their planted controls; sm_12x only.
 pub const Set = struct {
     mod: ?cuda.Module = null,
+    frag: ?cuda.Module = null,
     pack: ?cuda.modelopt.Packer = null,
     quants: [6]quant.Quant = undefined,
-    gemms: [12]Gemm = undefined,
+    gemms: [24]Gemm = undefined,
     used: bool = false,
 
     pub fn add(self: *Set, gpu: tc.Gpu, s: cuda.Stream, kernels: *std.ArrayList(g.Kernel)) !void {
         if ((try gpu.ctx.capability()) / 10 != 12) return;
         self.mod = try cuda.Module.load(gpu.d, cuda.kernels.muse_glimmer_w4a4);
+        self.frag = try cuda.Module.load(gpu.d, cuda.kernels.muse_glimmer_w4a4_frag);
         self.pack = try cuda.modelopt.Packer.load(gpu.d);
         const m = &self.mod.?;
         for (&self.quants, 0..) |*q, i| {
@@ -520,10 +531,11 @@ pub const Set = struct {
             q.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = try m.function(quant.symbol(mode)), .mode = mode, .control = i % 2 == 1 };
         }
         for (&self.gemms, 0..) |*x, i| {
-            const kind: Kind = @fromBackingInt(@intCast(i / 2));
-            const f = try m.function(symbol(kind));
+            const kind: Kind = @fromBackingInt(@intCast(i / 2 % 6));
+            const frag = i >= 12;
+            const f = try (if (frag) &self.frag.? else m).function(symbol(kind));
             try f.allowDynamicShared(smem(kind));
-            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .pack = &self.pack.?, .kind = kind, .control = i % 2 == 1 };
+            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .pack = &self.pack.?, .kind = kind, .control = i % 2 == 1, .frag = frag };
         }
         self.used = true;
         for (&self.quants) |*q| try kernels.append(gpu.gpa, q.kernel());
@@ -537,5 +549,6 @@ pub const Set = struct {
         }
         if (self.pack) |*p| p.unload();
         if (self.mod) |*m| m.unload();
+        if (self.frag) |*m| m.unload();
     }
 };
