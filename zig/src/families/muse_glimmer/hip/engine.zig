@@ -13,7 +13,7 @@ const attn = hip.mg_attention;
 const pre = hip.mg_prefill;
 
 /// Rows a decode or verify forward takes at most (all streams' windows together).
-pub const round_rows = 32;
+pub const round_rows = 256;
 /// Device bytes kept free past the planned buffers.
 const reserve: usize = 768 << 20;
 /// Rows past which a projection runs as the prompt GEMM on the same records; at or below, the WMMA GEMV.
@@ -231,23 +231,23 @@ pub const Engine = struct {
         return .{ .l = &e.launcher, .bf16 = true, .stream = e.stream.handle, .arena = &e.arena };
     }
 
-    /// out = x (rows, k) times each projection's records in one launch; past `gemm_rows` the prompt GEMM reads them.
-    fn project(e: *Engine, x: u64, parts: []const hip.nvfp4_wmma.Part, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !void {
-        if (rows <= gemm_rows) return e.launcher.nvfp4_wmma.go(&e.driver, x, k, rows, k, parts, epi, e.stream.handle);
+    /// out = x (rows, k) times each projection's records in one launch; decode/verify stays on exact WMMA, prompt > `gemm_rows` uses prefill GEMM.
+    fn project(e: *Engine, x: u64, parts: []const hip.nvfp4_wmma.Part, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi, prompt: bool) !void {
+        if (!prompt or rows <= gemm_rows) return e.launcher.nvfp4_wmma.go(&e.driver, x, k, rows, k, parts, epi, e.stream.handle);
         const a = try gemmArgs(x, parts, k, rows, epi);
         if (epi == .swiglu) return e.pre.swiglu(&e.driver, a, e.stream.handle);
         try e.pre.gemm(&e.driver, a, e.stream.handle);
     }
 
-    /// o = x . p, then the sublayer tail h += rms(o) * pw, x = rms(h) * nw: one launch for decode and verify rows.
-    fn projectAdd(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64) !void {
+    /// o = x . p, then the sublayer tail h += rms(o) * pw, x = rms(h) * nw: 4-wave fused tail for 1-2 decode rows, parallel postAddRms wider.
+    fn projectAdd(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64, prompt: bool) !void {
         const d = e.scratch;
         const cfg = &e.w.config;
-        if (rows <= round_rows and e.launcher.nvfp4_wmma.wmma12) {
+        if (!prompt and rows <= 2 and e.launcher.nvfp4_wmma.wmma12) {
             const t: ops.TailArgs = .{ .h = d.h, .pw = pw, .nw = nw, .x = d.x, .ticket = d.ticket, .peps = cfg.post_norm_eps, .neps = cfg.rms_norm_eps };
             return e.ops.projectTail(e.stream, x, k, rows, p.part(d.o), t);
         }
-        try e.project(x, &.{p.part(d.o)}, k, rows, .bf16);
+        try e.project(x, &.{p.part(d.o)}, k, rows, .bf16, prompt);
         try e.ops.postAddRms(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, rows, c.hidden);
     }
 
@@ -365,18 +365,18 @@ pub const Engine = struct {
         }
         try e.ops.rms(s, d.h, e.w.layers[0].input_norm, d.x, rows, hidden, cfg.rms_norm_eps);
         for (e.w.layers, 0..) |l, li| {
-            try e.project(d.x, &.{ l.q.part(d.q), l.k.part(d.k), l.v.part(d.v), l.gate.part(d.g) }, hidden, rows, .bf16);
+            try e.project(d.x, &.{ l.q.part(d.q), l.k.part(d.k), l.v.part(d.v), l.gate.part(d.g) }, hidden, rows, .bf16, prompt);
             try e.qkKv(li, if (l.sliding) e.w.inv else 0, rows);
             try e.attend(li, segments, rows, prompt);
-            try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm);
-            try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu);
+            try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, prompt);
+            try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu, prompt);
             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
-            try e.projectAdd(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next);
+            try e.projectAdd(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, prompt);
             if (e.taps) |t| if (std.mem.indexOfScalar(u32, t.layers, @intCast(li)) != null) try t.take(t.ctx, @intCast(li), d.h, segments, s);
         }
         if (heads == 0) return null;
         const hx = d.x + (rows - heads) * hidden * 2;
-        try e.project(hx, &.{e.w.head.part(d.logits)}, hidden, heads, .bf16);
+        try e.project(hx, &.{e.w.head.part(d.logits)}, hidden, heads, .bf16, prompt);
         try e.ops.softcap(s, d.logits, heads * c.vocab, cfg.final_logit_softcapping);
         return d.logits;
     }
