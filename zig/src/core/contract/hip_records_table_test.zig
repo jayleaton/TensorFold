@@ -4,11 +4,12 @@ const mgv = @import("hip_records_muse_glimmer_vision.zig").records;
 const mgt = @import("hip_records_muse_glimmer.zig").records;
 const mgp = @import("hip_records_mg_prefill.zig").records;
 const mg = @import("hip_records_mg_attention.zig").records;
+const ne = @import("hip_records_embed.zig").nvfp4_records;
 
 test "table rows: HIP base records retain all original values and order" {
     try std.testing.expectEqual(@as(usize, 41), hip.own_count);
     try std.testing.expectEqual(@as(usize, 446), hip.base_records.len);
-    try std.testing.expectEqual(@as(usize, 454 + @import("hip_records_flashnext_decode.zig").records.len + mgv.len + mgt.len + mg.len + mgp.len + @import("hip_records_nvfp4.zig").wmma_records.len), hip.records.len);
+    try std.testing.expectEqual(@as(usize, 454 + @import("hip_records_flashnext_decode.zig").records.len + mgv.len + mgt.len + mg.len + mgp.len + @import("hip_records_nvfp4.zig").wmma_records.len + ne.len), hip.records.len);
     const bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, hip.records[0..hip.base_records.len], .{});
     defer std.testing.allocator.free(bytes);
     var digest: [32]u8 = undefined;
@@ -25,7 +26,7 @@ test "table rows: EXL3 extensions follow the frozen base exactly once in symbol 
     };
     try std.testing.expectEqual(symbols.len, extensions.len);
     const fnd = @import("hip_records_flashnext_decode.zig").records;
-    try std.testing.expectEqual(hip.base_records.len + extensions.len + fnd.len + mgv.len + mgt.len + mg.len + mgp.len + @import("hip_records_nvfp4.zig").wmma_records.len, hip.records.len);
+    try std.testing.expectEqual(hip.base_records.len + extensions.len + fnd.len + mgv.len + mgt.len + mg.len + mgp.len + @import("hip_records_nvfp4.zig").wmma_records.len + ne.len, hip.records.len);
     for (symbols, extensions, hip.records[hip.base_records.len..][0..extensions.len]) |symbol, expected, actual| {
         try std.testing.expectEqualStrings(symbol, actual.launch.symbol);
         try std.testing.expect(std.meta.eql(expected, actual));
@@ -41,7 +42,7 @@ test "table rows: flashnext decode fusion extensions follow EXL3 routed records 
     const routed = @import("hip_records_exl3.zig").routed_records;
     const fnd = @import("hip_records_flashnext_decode.zig").records;
     const start = hip.base_records.len + routed.len;
-    try std.testing.expectEqual(start + fnd.len + mgv.len + mgt.len + mg.len + mgp.len + @import("hip_records_nvfp4.zig").wmma_records.len, hip.records.len);
+    try std.testing.expectEqual(start + fnd.len + mgv.len + mgt.len + mg.len + mgp.len + @import("hip_records_nvfp4.zig").wmma_records.len + ne.len, hip.records.len);
     for (fnd, hip.records[start..][0..fnd.len]) |expected, actual| {
         try std.testing.expect(std.meta.eql(expected, actual));
         var count: usize = 0;
@@ -53,7 +54,7 @@ test "table rows: flashnext decode fusion extensions follow EXL3 routed records 
 }
 
 test "table rows: Muse Glimmer vision records follow the flashnext decode records uniquely" {
-    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mgp.len - mg.len - mgt.len - mgv.len;
+    const start = hip.records.len - ne.len - @import("hip_records_nvfp4.zig").wmma_records.len - mgp.len - mg.len - mgt.len - mgv.len;
     for (mgv, hip.records[start..][0..mgv.len]) |expected, actual| {
         try std.testing.expect(std.meta.eql(expected, actual));
         var count: usize = 0;
@@ -65,7 +66,7 @@ test "table rows: Muse Glimmer vision records follow the flashnext decode record
 }
 
 test "table rows: Muse Glimmer text records follow its vision records uniquely" {
-    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mgp.len - mg.len - mgt.len;
+    const start = hip.records.len - ne.len - @import("hip_records_nvfp4.zig").wmma_records.len - mgp.len - mg.len - mgt.len;
     for (mgt, hip.records[start..][0..mgt.len]) |expected, actual| {
         try std.testing.expect(std.meta.eql(expected, actual));
         var count: usize = 0;
@@ -77,7 +78,7 @@ test "table rows: Muse Glimmer text records follow its vision records uniquely" 
 }
 
 test "table rows: Muse Glimmer attention records follow its text records uniquely" {
-    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mgp.len - mg.len;
+    const start = hip.records.len - ne.len - @import("hip_records_nvfp4.zig").wmma_records.len - mgp.len - mg.len;
     for (mg, hip.records[start..][0..mg.len]) |expected, actual| {
         try std.testing.expect(std.meta.eql(expected, actual));
         var count: usize = 0;
@@ -89,7 +90,7 @@ test "table rows: Muse Glimmer attention records follow its text records uniquel
 }
 
 test "table rows: Muse Glimmer prompt products follow its attention records uniquely" {
-    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mgp.len;
+    const start = hip.records.len - ne.len - @import("hip_records_nvfp4.zig").wmma_records.len - mgp.len;
     for (mgp, hip.records[start..][0..mgp.len]) |expected, actual| {
         try std.testing.expect(std.meta.eql(expected, actual));
         var count: usize = 0;
@@ -100,10 +101,21 @@ test "table rows: Muse Glimmer prompt products follow its attention records uniq
     }
 }
 
-test "table rows: gfx12 NVFP4 WMMA records close the table uniquely" {
+test "table rows: gfx12 NVFP4 WMMA records follow Muse Glimmer's uniquely" {
     const wmma = @import("hip_records_nvfp4.zig").wmma_records;
-    const start = hip.records.len - wmma.len;
-    for (wmma, hip.records[start..]) |expected, actual| {
+    const start = hip.records.len - ne.len - wmma.len;
+    for (wmma, hip.records[start..][0..wmma.len]) |expected, actual| {
+        try std.testing.expect(std.meta.eql(expected, actual));
+        var count: usize = 0;
+        for (hip.records) |r| if (std.mem.eql(u8, r.launch.symbol, expected.launch.symbol)) {
+            count += 1;
+        };
+        try std.testing.expectEqual(@as(usize, 1), count);
+    }
+}
+
+test "table rows: the NVFP4 embedding gather closes the table uniquely" {
+    for (ne, hip.records[hip.records.len - ne.len ..]) |expected, actual| {
         try std.testing.expect(std.meta.eql(expected, actual));
         var count: usize = 0;
         for (hip.records) |r| if (std.mem.eql(u8, r.launch.symbol, expected.launch.symbol)) {

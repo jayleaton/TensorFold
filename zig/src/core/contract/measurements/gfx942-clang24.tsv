@@ -503,6 +503,7 @@ tf_dsv41_route_select_drafter	40	34	0	0	0	64	256
 tf_dsv41_topk512	47	106	0	8584	0	64	1024
 tf_embed_bf16	13	26	0	0	0	64	256
 tf_embed_dense	13	25	0	0	0	64	1024
+tf_embed_nvfp4	13	25	0	0	0	64	1024
 tf_embed_rows	18	27	0	0	0	64	1024
 tf_exl3_linear_k10_w4	312	68	56	5120	0	64	128
 tf_exl3_linear_k10_w8	318	66	62	10240	0	64	256
