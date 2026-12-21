@@ -227,3 +227,23 @@ test "muse_glimmer hip draft: a ring holds the drafter's window and a chunk; fea
     try std.testing.expectEqual(@as(u64, 6), f.offset);
     try std.testing.expectEqual(@as(u32, 2 * 6656 * 2), f.row_bytes);
 }
+
+test "muse_glimmer hip draft: a long prompt's absorb asks only the drafter's reach, which the ring holds" {
+    var t: Taps = undefined;
+    t.spec = .{ .n = 2, .rows = ringRows(1024) };
+    t.spec.layers[0..2].* = .{ 1, 13 };
+    var ring: [1]hip.DeviceBuffer = undefined;
+    ring[0] = .{ .r = undefined, .ptr = @ptrFromInt(0x4000), .len = 1 };
+    t.rings = &ring;
+    var cfg: dcfg.Config = undefined;
+    cfg.window = dcfg.tap_window; // the assistant's sliding_window, the most a config takes
+    const reach = cfg.promptReach();
+    // lanes' absorbPrompt asks rows [len - 1 - reach, len - 1): lane E's 5,744-token repro, OpenCode's 10K, 128K
+    for ([_]u64{ 3073, 5744, 10240, 131072 }) |len| {
+        const from = (len - 1) - reach;
+        const f = try t.features(0, &.{ 1, 13 }, from, reach, len);
+        try std.testing.expectEqual(from, f.offset);
+        try std.testing.expectEqual(reach, f.rows);
+        try std.testing.expectError(error.RowsNotHeld, t.features(0, &.{ 1, 13 }, 0, @intCast(len - 1), len));
+    }
+}
