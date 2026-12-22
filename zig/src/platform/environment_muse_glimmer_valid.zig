@@ -9,6 +9,8 @@ fn Cases(comptime Case: type) type {
             .{ .name = "TF_MG_HIP_KV", .raw = "bf16", .n = 0 },
             .{ .name = "TF_MG_HIP_KV", .raw = "fp8", .n = 1 },
             .{ .name = "TF_MG_HIP_KV", .raw = "i8_wht", .n = 2 },
+            .{ .name = "TF_MG_CUDA_KV", .raw = "bf16", .n = 0 },
+            .{ .name = "TF_MG_CUDA_KV", .raw = "i8_wht", .n = 1 },
             .{ .name = "TF_MG_DOWN4", .raw = "off", .n = 0 },
             .{ .name = "TF_MG_DOWN4", .raw = "one", .n = 1 },
             .{ .name = "TF_MG_DOWN4", .raw = "two", .n = 2 },
