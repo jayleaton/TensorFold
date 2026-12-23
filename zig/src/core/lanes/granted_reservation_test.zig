@@ -343,3 +343,62 @@ fn zeroThenPositive(seed: ?u64) !void {
 test "granted depths over a zero-row interval: no hold or proposal while none fits, then a bounded one, tokens as plain" {
     for ([_]?u64{ null, 1234 }) |seed| try zeroThenPositive(seed);
 }
+
+test "a single low-confidence round clears stale chances on a depth-0 draft so later rounds resume" {
+    var costs: [16]Cost = undefined;
+    for (&costs, 1..) |*c, w| c.* = .{ .width = @intCast(w), .ms = 9 + @as(f64, @floatFromInt(w)) };
+    const holds = [_]lanes.depth.HoldCost{.{ .streams = 1, .depth = 1, .ms = 12 }};
+    var target: lanes.fake.Fake = .{ .gpa = a };
+    defer target.deinit();
+    const Dip = struct {
+        head: dt.FakeDrafter,
+        vtable: lanes.drafter.Drafter.VTable = undefined,
+        dip: bool = true,
+        fn of(ptr: *anyopaque) *@This() {
+            return @fieldParentPtr("head", @as(*dt.FakeDrafter, @ptrCast(@alignCast(ptr))));
+        }
+        fn chances(ptr: *anyopaque, _: *lanes.Stream, out: []f64) anyerror!bool {
+            const p: f64 = if (of(ptr).dip) 0.05 else 0.95;
+            var reach: f64 = 1;
+            for (out) |*o| {
+                reach *= p;
+                o.* = reach;
+            }
+            return true;
+        }
+        fn drafter(x: *@This()) lanes.drafter.Drafter {
+            const inner = x.head.drafter();
+            x.vtable = inner.vtable.*;
+            x.vtable.chances = chances;
+            return .{ .ptr = &x.head, .vtable = &x.vtable };
+        }
+    };
+    var head: Dip = .{ .head = .{ .facts_ = .{ .depth = 4, .step_ms = 0, .plain_guard = false, .batched = true, .chances = true, .hold_costs = &holds } } };
+    defer head.head.deinit();
+    var wrapped = try lanes.drafted.Drafted.init(a, target.backend(), head.drafter());
+    defer wrapped.deinit();
+    const m = wrapped.facts(.{ .exact_width = 16, .window_costs = &costs, .shared_costs = &costs, .hidden_rows = true, .batch_rows = 16, .max_streams = 2, .lone_copies = false });
+    var cfg = try lanes.Config.init(a, m, 16, 15);
+    defer cfg.deinit(a);
+    cfg.timed = false;
+    var clock: lanes.fake.FixedClock = .{};
+    var e = lanes.Engine.init(a, &cfg, wrapped.backend(), clock.clock());
+    defer e.deinit();
+    var s1 = try lanes.Stream.init(a, .{ .id = "s1", .prompt = &.{ 7, 13, 29 }, .max_new = 32 });
+    defer s1.deinit(a);
+    var s2 = try lanes.Stream.init(a, .{ .id = "s2", .prompt = &.{ 7, 13, 29 }, .max_new = 32 });
+    defer s2.deinit(a);
+    try e.addStream(&s1);
+    try e.addStream(&s2);
+    @memset(try e.rule.rates(win.who(&s1)), 0.95);
+    @memset(try e.rule.rates(win.who(&s2)), 0.95);
+    // Round 1 sees a single-token dip (p=0.05): budgets drop to 0 and draft() clears stale chances.
+    const holds_before = head.head.holds;
+    try e.step();
+    try t.expectEqual(holds_before, head.head.holds);
+    try t.expectEqual(@as(usize, 0), s1.draft_chances.items.len);
+    // Round 2 runs plain (kind == .none), prices from observed rates (0.95), and resumes holding drafts.
+    head.dip = false;
+    try e.step();
+    try t.expect(head.head.holds > holds_before);
+}

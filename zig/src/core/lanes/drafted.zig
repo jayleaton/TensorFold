@@ -78,6 +78,7 @@ pub const Drafted = struct {
             .prefill_many = if (many) prefillMany else null,
             .many_rows = if (many) tv.many_rows else 0,
             .many_streams = if (many) tv.many_streams else 0,
+            .many_resumed = if (many) tv.many_resumed else false,
             .first = first,
             .first_masked = if (tv.first_masked != null) firstMasked else null,
             .first_row = if (x.first_rows) firstRow else null,
@@ -433,6 +434,11 @@ pub const Drafted = struct {
             if (r.lanes != null and !d.trees) return error.TreesNotBuilt;
             const lane = x.lanes.getPtr(r.stream) orelse return error.NotDrafting;
             lane.filler = 0; // a new request supersedes fillers a copy round left unused
+            if (r.depth == 0) {
+                // clear stale single-position head chances on a plain round so one low dip cannot freeze later rounds
+                r.stream.draft_chances.clearRetainingCapacity();
+                r.stream.draft_chances_cut = null;
+            }
             if (x.restored(r.stream)) { // no absorb or hold: fillers until a rebuilt state; the first token still read
                 if (r.rows == null) tok.* = try x.firstToken(r);
                 lane.filler = r.depth;

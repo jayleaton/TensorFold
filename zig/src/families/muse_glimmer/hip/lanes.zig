@@ -65,9 +65,10 @@ pub const Hip = struct {
     pub const backend = Shared.backend;
     /// Prompt products and attention give a row the same bits wherever its chunk was cut.
     pub const chunk_invariant = true;
-    /// Short fresh text prompts packed into one prompt pass (prefill_many).
+    /// Short fresh or resumed text prompts packed into one prompt pass (prefill_many).
     pub const many_streams: u32 = 16;
     pub const many_rows: u32 = 512;
+    pub const many_resumed = true;
 
     pub fn init(a: std.mem.Allocator, e: *Engine) !*Hip {
         const h = try a.create(Hip);
@@ -275,14 +276,24 @@ pub const Hip = struct {
         return token[0];
     }
 
-    /// Fresh text prompts up to the sliding window, packed into prompt passes of up to `e.chunk` rows.
+    /// Fresh or resumed text prompts packed into prompt passes of up to `e.chunk` uncached rows.
     pub fn prefillMany(h: *Hip, ss: []const *lanes.Stream) !bool {
         if (ss.len == 0 or ss.len > many_streams or ss.len > h.e.streams()) return false;
-        const max_prompt = @min(h.e.chunk, @as(usize, @import("muse_glimmer_config").sliding_window));
+        const win = @as(usize, @import("muse_glimmer_config").sliding_window);
+        const max_prompt = @min(h.e.chunk, win);
         for (ss) |s| {
-            const n = s.prompt().len;
-            if (n == 0 or n > max_prompt or n > h.e.window or s.max_new > h.e.window - n) return false;
-            if (s.images.len != 0 or s.reuse.saved != null or h.streams.map.contains(s)) return false;
+            const prompt = s.prompt();
+            const n = prompt.len;
+            if (n == 0 or n > h.e.window or s.max_new > h.e.window - n) return false;
+            if (s.images.len != 0 or h.streams.map.contains(s)) return false;
+            const from: usize = if (s.reuse.saved != null) s.reuse.at else 0;
+            if (s.reuse.saved != null and (from == 0 or from >= n)) return false;
+            const uncached = n - from;
+            if (uncached == 0 or uncached > max_prompt) return false;
+            if (!h.e.fitsRing(.{ .slot = 0, .tokens = prompt[from..], .p0 = from })) return false;
+            if (s.reuse.hook != null and n > win) {
+                for (s.reuse.marks) |mk| if (mk > from and mk < n) return false;
+            }
         }
         var opened: usize = 0;
         errdefer for (ss[0..opened]) |s| {
@@ -293,12 +304,23 @@ pub const Hip = struct {
         for (ss, 0..) |s, i| {
             lane_ptrs[i] = try h.begin(s);
             opened = i + 1;
+            const prompt = s.prompt();
+            const from = lane_ptrs[i].len;
+            if (from >= prompt.len or prompt.len - from > max_prompt or !h.e.fitsRing(.{ .slot = lane_ptrs[i].slot, .tokens = prompt[from..], .p0 = from })) {
+                for (ss[0..opened]) |prev| {
+                    if (h.streams.forget(prev)) |lane| h.release(lane);
+                    prev.fill_at.store(0, .monotonic);
+                }
+                return false;
+            }
         }
         var at: usize = 0;
         while (at < ss.len) {
             var rows: usize = 0;
             var n: usize = 0;
-            while (at + n < ss.len and rows + ss[at + n].prompt().len <= h.e.chunk) : (n += 1) rows += ss[at + n].prompt().len;
+            while (at + n < ss.len and rows + (ss[at + n].prompt().len - lane_ptrs[at + n].len) <= h.e.chunk) : (n += 1) {
+                rows += ss[at + n].prompt().len - lane_ptrs[at + n].len;
+            }
             try h.prefillBatch(ss[at..][0..n], lane_ptrs[at..][0..n]);
             at += n;
         }
@@ -312,7 +334,7 @@ pub const Hip = struct {
         for (ss, lane_ptrs, 0..) |s, lane, i| {
             if (s.isCancelled()) return error.Cancelled;
             const prompt = s.prompt();
-            segments[i] = .{ .slot = lane.slot, .tokens = prompt, .p0 = 0 };
+            segments[i] = .{ .slot = lane.slot, .tokens = prompt[lane.len..], .p0 = lane.len };
             if (s.grammar != null and lane.first_row == null) lane.first_row = try h.gpa.alloc(u16, h.drawer().vocab);
             reqs[i] = .{ .sampling = glue.sampling(s), .position = prompt.len, .keep = if (s.grammar != null) lane.first_row else null };
         }
@@ -321,9 +343,10 @@ pub const Hip = struct {
         try h.e.drawer.draw(h.e.drawOps(), h.e.stream, .{ .ptr = logits, .kind = .bf16 }, reqs[0..ss.len], drawn[0..ss.len], false);
         for (ss, lane_ptrs, 0..) |s, lane, i| {
             const prompt = s.prompt();
+            const from = lane.len;
             lane.first_handle = h.streams.drawn.take(drawn[i]);
-            // Every row in [0, prompt.len) stays in its rings, so any cut in (0, prompt.len] matches a stepped pass.
-            if (s.reuse.hook != null) for (s.reuse.marks) |mk| if (mk > 0 and mk <= prompt.len) {
+            // Rows in [from, prompt.len) stay in the rings, so cuts in (from, prompt.len] match stepped prefill.
+            if (s.reuse.hook != null) for (s.reuse.marks) |mk| if (mk > from and mk <= prompt.len) {
                 lane.len = mk;
                 h.keepCut(lane, prompt, mk) catch |err| std.log.warn("prefix not kept: {s}", .{@errorName(err)});
             };

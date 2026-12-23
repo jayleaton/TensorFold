@@ -221,8 +221,8 @@ const Rig = struct {
 
 /// Milliseconds of verify rounds run before the first timing.
 const warm_ms = 1500;
-/// Shared-round totals timed across up to `streams` lanes so the DTVB1 cost curve is measured through 256 rows.
-const shared_anchors = [_]u32{ 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256 };
+/// Shared-round totals timed across up to `streams` lanes, including 64-row WMMA tile-step edges through 256 rows.
+const shared_anchors = [_]u32{ 2, 4, 8, 12, 16, 24, 32, 48, 64, 65, 96, 128, 129, 192, 193, 256 };
 
 /// Time lone verify windows to `widest` and shared anchor totals up to `eng.round_rows` over `streams` lanes.
 pub fn measureShared(r: anytype, widest: usize, streams: usize, out: *serve.costs.Costs) !void {

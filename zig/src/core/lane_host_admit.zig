@@ -215,8 +215,8 @@ pub fn many(h: *LaneHost) bool {
         };
         took = true;
         const at = h.setup(job) orelse continue;
-        // a prompt-only job ends through `launch`: after `addStreams` nothing would complete it
-        if (h.startsAlone(job) or job.stream.promptOnly() or (h.core.fills() and !h.core.batchable(&job.stream))) { // long, image, resumed: filled
+        // a prompt-only or scoped handover job ends through `launch`: after `addStreams` nothing would enforce handover
+        if (h.startsAlone(job) or job.stream.promptOnly() or job.request.scope != 0 or (h.core.fills() and !h.core.batchable(&job.stream))) {
             _ = h.launch(job, at);
             continue;
         }
