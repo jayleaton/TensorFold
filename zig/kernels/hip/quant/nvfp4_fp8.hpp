@@ -77,6 +77,28 @@ __device__ __forceinline__ uint32_t nv4f_swap16(uint32_t x) {
         __builtin_amdgcn_permlanex16(static_cast<int>(x), static_cast<int>(x), 0x76543210, 0xfedcba98, false, false));
 }
 
+struct Nv4Lut {
+    unsigned t0;
+    unsigned t1;
+};
+
+__device__ __forceinline__ Nv4Lut nv4f_make_lut(float s) {
+    unsigned t0 = __builtin_amdgcn_cvt_pk_fp8_f32(0.0f, 0.5f * s, 0, false);
+    t0 = __builtin_amdgcn_cvt_pk_fp8_f32(s, 1.5f * s, t0, true);
+    unsigned t1 = __builtin_amdgcn_cvt_pk_fp8_f32(2.0f * s, 3.0f * s, 0, false);
+    t1 = __builtin_amdgcn_cvt_pk_fp8_f32(4.0f * s, 6.0f * s, t1, true);
+    return Nv4Lut{t0, t1};
+}
+
+// 8 e2m1 codes times s via shared v_perm LUT (bit-exact with nv4f_dq8_fp8 including -0.0).
+__device__ __forceinline__ nv4f_u32x2 nv4f_dq8_lut(unsigned v, const Nv4Lut& lut) {
+    const unsigned eb = __builtin_amdgcn_perm(lut.t1, lut.t0, v & 0x07070707u) | ((v << 4) & 0x80808080u);
+    const unsigned ob = __builtin_amdgcn_perm(lut.t1, lut.t0, (v >> 4) & 0x07070707u) | (v & 0x80808080u);
+    const unsigned lo = __builtin_amdgcn_perm(ob, eb, 0x05010400u);
+    const unsigned hi = __builtin_amdgcn_perm(ob, eb, 0x07030602u);
+    return nv4f_u32x2{lo, hi};
+}
+
 // 8 e2m1 codes of one word times s, rounded to 8 e4m3 bytes (2 u32 words) in K order.
 __device__ __forceinline__ nv4f_u32x2 nv4f_dq8_fp8(unsigned v, float s) {
     constexpr unsigned L0 = 0x3C383000u, L1 = 0x4C484440u;  // e2m1 magnitudes 0..7 as e4m3 bytes
@@ -248,12 +270,10 @@ __device__ __forceinline__ void nv4_quant_x_blk256(const uint16_t* x, int ldx, i
     *reinterpret_cast<uint32_t*>(q + static_cast<long long>(r) * k + off) = p;
 }
 
-// 4-step 16-K WMMA on one 64-K record piece q: (0..15, 16..31, 128..143, 144..159), matching nv4_fp8_dtvb256.
-template <int MT, int QSTRIDE>
+// 4-step 16-K WMMA on one 64-K record piece q: (0..15, 16..31, 128..143, 144..159), matching nv4_fp8_dtvb.
+template <int MT, int QSTRIDE, bool USE_LUT = false>
 __device__ __forceinline__ void nv4f_step_q(const nv4f_u32x4& w, float s0, float s1, int h, int c16, int q_idx,
                                             const nv4f_u32x2* xs_buf, nv4f_f32x8 (&acc)[MT]) {
-    const float s0o = __uint_as_float(nv4f_swap16(__float_as_uint(s0)));
-    const float s1o = __uint_as_float(nv4f_swap16(__float_as_uint(s1)));
     const unsigned sw0 = nv4f_swap16(w[0]);
     const unsigned sw1 = nv4f_swap16(w[1]);
     const unsigned sw2 = nv4f_swap16(w[2]);
@@ -264,15 +284,35 @@ __device__ __forceinline__ void nv4f_step_q(const nv4f_u32x4& w, float s0, float
         h ? w[1] : sw0,
         h ? w[3] : sw2,
     };
-    const float ss[4] = {h ? s0o : s0, h ? s1o : s1, h ? s0 : s0o, h ? s1 : s1o};
+    if constexpr (USE_LUT) {
+        const Nv4Lut l0 = nv4f_make_lut(s0);
+        const Nv4Lut l1 = nv4f_make_lut(s1);
+        const Nv4Lut l0o{nv4f_swap16(l0.t0), nv4f_swap16(l0.t1)};
+        const Nv4Lut l1o{nv4f_swap16(l1.t0), nv4f_swap16(l1.t1)};
+        const Nv4Lut ls[4] = {h ? l0o : l0, h ? l1o : l1, h ? l0 : l0o, h ? l1 : l1o};
 #pragma unroll
-    for (int kk = 0; kk < 4; ++kk) {
-        const nv4f_i32x2 bf = __builtin_bit_cast(nv4f_i32x2, nv4f_dq8_fp8(ws[kk], ss[kk]));
-        const int slot = h * 16 + (c16 ^ (q_idx * 4 + kk));
+        for (int kk = 0; kk < 4; ++kk) {
+            const nv4f_i32x2 bf = __builtin_bit_cast(nv4f_i32x2, nv4f_dq8_lut(ws[kk], ls[kk]));
+            const int slot = h * 16 + (c16 ^ (q_idx * 4 + kk));
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            const nv4f_i32x2 xa = __builtin_bit_cast(nv4f_i32x2, xs_buf[((mt * QSTRIDE + q_idx) * 4 + kk) * 32 + slot]);
-            acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(xa, bf, acc[mt]);
+            for (int mt = 0; mt < MT; ++mt) {
+                const nv4f_i32x2 xa = __builtin_bit_cast(nv4f_i32x2, xs_buf[((mt * QSTRIDE + q_idx) * 4 + kk) * 32 + slot]);
+                acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(xa, bf, acc[mt]);
+            }
+        }
+    } else {
+        const float s0o = __uint_as_float(nv4f_swap16(__float_as_uint(s0)));
+        const float s1o = __uint_as_float(nv4f_swap16(__float_as_uint(s1)));
+        const float ss[4] = {h ? s0o : s0, h ? s1o : s1, h ? s0 : s0o, h ? s1 : s1o};
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const nv4f_i32x2 bf = __builtin_bit_cast(nv4f_i32x2, nv4f_dq8_fp8(ws[kk], ss[kk]));
+            const int slot = h * 16 + (c16 ^ (q_idx * 4 + kk));
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const nv4f_i32x2 xa = __builtin_bit_cast(nv4f_i32x2, xs_buf[((mt * QSTRIDE + q_idx) * 4 + kk) * 32 + slot]);
+                acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(xa, bf, acc[mt]);
+            }
         }
     }
 }
@@ -334,7 +374,7 @@ __device__ __forceinline__ void nv4f_epilogue(const Nv4Fp8Args& a, const Nv4Fp8T
 
 // 128-K double-buffered coalesced A-in-LDS (split load/store to overlap X global loads with WMMA) + nontemporal B.
 // (MT=1,2,6, W=8): M<=16 (4 KiB LDS), M<=32 (8 KiB LDS), M<=96 (24 KiB LDS).
-template <int MT, bool PAIR, int W = 8, bool BLK256 = false>
+template <int MT, bool PAIR, int W = 8, bool BLK256 = false, bool USE_LUT = false>
 __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
     constexpr int BM = MT * 16;
     constexpr int ROWS_STEP = (W * 32) / 8;  // W=8 -> 32 rows/step
@@ -451,7 +491,7 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
                 const int sh0 = ql_i * 16;
                 const float s0 = nv4f_e4m3f((sw >> sh0) & 0xffu) * inv_cfold;
                 const float s1 = nv4f_e4m3f((sw >> (sh0 + 8)) & 0xffu) * inv_cfold;
-                nv4f_step_q<MT, 2>(w_cur[ql_i], s0, s1, h, c16, ql_i, xs[0], acc);
+                nv4f_step_q<MT, 2, USE_LUT>(w_cur[ql_i], s0, s1, h, c16, ql_i, xs[0], acc);
             }
         }
         store_x(1);
@@ -471,7 +511,7 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
                 const int sh0 = ql_i * 16;
                 const float s0 = nv4f_e4m3f((sw >> sh0) & 0xffu) * inv_cfold;
                 const float s1 = nv4f_e4m3f((sw >> (sh0 + 8)) & 0xffu) * inv_cfold;
-                nv4f_step_q<MT, 2>(w_nxt[ql_i], s0, s1, h, c16, ql_i, xs[1], acc);
+                nv4f_step_q<MT, 2, USE_LUT>(w_nxt[ql_i], s0, s1, h, c16, ql_i, xs[1], acc);
             }
             if constexpr (BLK256) {
 #pragma unroll
