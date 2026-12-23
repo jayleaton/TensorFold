@@ -40,6 +40,80 @@ pub fn project(o: Ops, x: Tensor, proj: Projection, h: Matrix, m: usize, f32_out
 /// Row threshold above which W4A8 FP8 WMMA beats exact BF16 r16/r32 (M <= 32 is already ~95% DRAM roof in BF16).
 const fp8_min_m: usize = 33;
 
+/// Whether a single NVFP4 projection uses the pre-quantized E4M3 FP8 WMMA path for `m` rows.
+pub fn canFp8(o: Ops, proj: Projection, m: usize) bool {
+    const h = proj.nvfp4 orelse return false;
+    const f8 = @import("../launches/nvfp4_fp8.zig");
+    return m >= fp8_min_m and o.bf16 and h.records != 0 and h.globals == 0 and h.col_fold != 0 and
+        o.l.nvfp4_fp8.wmma12 and f8.fits(proj.n, proj.k);
+}
+
+/// Whether a group of NVFP4 projections uses the pre-quantized E4M3 FP8 WMMA path for `m` rows.
+pub fn canGroupFp8(o: Ops, ps: []const Projection, m: usize) bool {
+    const f8 = @import("../launches/nvfp4_fp8.zig");
+    if (ps.len < 2 or ps.len > f8.most_parts or m < fp8_min_m or !o.bf16 or o.prefill or !o.fused() or !o.l.nvfp4_fp8.wmma12)
+        return false;
+    const k = ps[0].k;
+    for (ps) |pr| {
+        const h = pr.nvfp4 orelse return false;
+        if (h.records == 0 or h.globals != 0 or h.col_fold == 0 or pr.k != k or !f8.fits(pr.n, k)) return false;
+    }
+    return true;
+}
+
+/// Whether a SwiGLU pair uses the pre-quantized E4M3 FP8 WMMA path for `m` rows.
+pub fn canSwigluFp8(o: Ops, gate: Projection, up: Projection, m: usize) bool {
+    const f8 = @import("../launches/nvfp4_fp8.zig");
+    if (m < fp8_min_m or !o.bf16 or o.prefill or !o.fused() or !o.l.nvfp4_fp8.wmma12) return false;
+    const hg = gate.nvfp4 orelse return false;
+    const hu = up.nvfp4 orelse return false;
+    return hg.records != 0 and hu.records != 0 and hg.globals == 0 and hu.globals == 0 and
+        hg.col_fold != 0 and hu.col_fold != 0 and gate.n == up.n and gate.k == up.k and f8.fits(gate.n, gate.k);
+}
+
+/// Single NVFP4 projection from pre-quantized E4M3 activations `(xq, xsc)` (row-scaled).
+pub fn projectQ(o: Ops, xq: u64, xsc: u64, proj: Projection, m: usize, f32_out: bool) Error!Tensor {
+    if (!canFp8(o, proj, m)) return error.BadShape;
+    const h = proj.nvfp4.?;
+    const f8 = @import("../launches/nvfp4_fp8.zig");
+    const kind: t.Kind = if (f32_out) .f32 else .bf16;
+    const out: Tensor = .{ .ptr = try o.arena.take(m * proj.n * kind.size()), .kind = kind };
+    const part: f8.Part = .{ .pack = h.records, .cfold = h.col_fold, .out = out.ptr, .global = h.global, .n = proj.n, .ldo = proj.n };
+    o.l.nvfp4_fp8.go(o.l.r, xq, xsc, m, proj.k, &.{part}, if (f32_out) .f32 else .bf16, o.stream) catch |err|
+        return if (err == error.Invalid) error.BadShape else error.HipFailed;
+    return out;
+}
+
+/// Grouped NVFP4 projections from pre-quantized E4M3 activations `(xq, xsc)` (row-scaled), BF16 out.
+pub fn groupQ(o: Ops, xq: u64, xsc: u64, ps: []const Projection, m: usize, outs: []Tensor) Error!void {
+    const f8 = @import("../launches/nvfp4_fp8.zig");
+    if (!canGroupFp8(o, ps, m) or outs.len < ps.len) return error.BadShape;
+    var parts: [f8.most_parts]f8.Part = undefined;
+    for (ps, outs[0..ps.len], parts[0..ps.len]) |pr, *out, *part| {
+        const h = pr.nvfp4.?;
+        out.* = .{ .ptr = try o.arena.take(m * pr.n * 2), .kind = .bf16 };
+        part.* = .{ .pack = h.records, .cfold = h.col_fold, .out = out.ptr, .global = h.global, .n = pr.n, .ldo = pr.n };
+    }
+    o.l.nvfp4_fp8.go(o.l.r, xq, xsc, m, ps[0].k, parts[0..ps.len], .bf16, o.stream) catch |err|
+        return if (err == error.Invalid) error.BadShape else error.HipFailed;
+}
+
+/// Fused NVFP4 SwiGLU from pre-quantized E4M3 activations `(xq, xsc)` (row-scaled), BF16 out.
+pub fn swigluQ(o: Ops, xq: u64, xsc: u64, gate: Projection, up: Projection, m: usize) Error!Tensor {
+    if (!canSwigluFp8(o, gate, up, m)) return error.BadShape;
+    const f8 = @import("../launches/nvfp4_fp8.zig");
+    const hg = gate.nvfp4.?;
+    const hu = up.nvfp4.?;
+    const out: Tensor = .{ .ptr = try o.arena.take(m * gate.n * 2), .kind = .bf16 };
+    const parts = [_]f8.Part{
+        .{ .pack = hg.records, .cfold = hg.col_fold, .out = out.ptr, .global = hg.global, .n = gate.n, .ldo = gate.n },
+        .{ .pack = hu.records, .cfold = hu.col_fold, .out = out.ptr, .global = hu.global, .n = up.n, .ldo = up.n },
+    };
+    o.l.nvfp4_fp8.go(o.l.r, xq, xsc, m, gate.k, &parts, .swiglu, o.stream) catch |err|
+        return if (err == error.Invalid) error.BadShape else error.HipFailed;
+    return out;
+}
+
 /// A records projection through hip.nvfp4_wmma (or hip.nvfp4_fp8 past 32 rows when col_fold is present).
 fn records(o: Ops, x: Tensor, proj: Projection, h: Matrix, m: usize, f32_out: bool) Error!Tensor {
     const kind: t.Kind = if (f32_out) .f32 else .bf16;

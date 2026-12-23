@@ -102,6 +102,12 @@ pub fn projectGroup(o: Ops, x: Tensor, ps: []const Projection, m: usize, outs: [
 
 /// Fused NVFP4 gate and up with silu(gate) * up in the WMMA epilogue, BF16 out; null when unsupported.
 pub const projectSwiglu = nvfp4.swiglu;
+pub const nvfp4CanFp8 = nvfp4.canFp8;
+pub const nvfp4CanGroupFp8 = nvfp4.canGroupFp8;
+pub const nvfp4CanSwigluFp8 = nvfp4.canSwigluFp8;
+pub const projectQ = nvfp4.projectQ;
+pub const projectGroupQ = nvfp4.groupQ;
+pub const projectSwigluQ = nvfp4.swigluQ;
 
 /// The routed gate and up with the activation as the epilogue; null when the format or the tile does not take it.
 pub fn projectRoutedAct(o: Ops, x: Tensor, proj: Projection, items: u64, count: usize, members: u64, pairs: usize, x_div: usize, rows: usize, limit: f32) Error!?Tensor {

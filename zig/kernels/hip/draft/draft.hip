@@ -1,5 +1,6 @@
 // The DFlash2 drafter's kernels (cuda_draft*.zig's design): tap gathers, key ring, dynamic conv, block attention.
 
+#include "common/arch.hpp"
 #include "ops/common.hpp"
 
 // Rows of a window to gather, by value (a tree's kept path); n 0: rows 0, 1, 2, ... in order.
@@ -454,7 +455,16 @@ tf_draft_dyn_conv(const void* X, const void* DYN, const float* BASE, const void*
 __global__ void __launch_bounds__(256) tf_draft_mask_rows(const uint16_t* X, uint16_t* OUT, int D, int block_rows) {
     const long long row = blockIdx.x;
     const long long source = row / (block_rows - 1) * block_rows + 1 + row % (block_rows - 1);
-    for (int c = threadIdx.x; c < D; c += blockDim.x) OUT[row * D + c] = X[source * D + c];
+    const uint16_t* src = X + source * D;
+    uint16_t* dst = OUT + row * D;
+    if ((D & 7) == 0 && ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u) {
+        const uint4* s4 = reinterpret_cast<const uint4*>(src);
+        uint4* d4 = reinterpret_cast<uint4*>(dst);
+        const int n4 = D >> 3;
+        for (int c = threadIdx.x; c < n4; c += blockDim.x) d4[c] = s4[c];
+    } else {
+        for (int c = threadIdx.x; c < D; c += blockDim.x) dst[c] = src[c];
+    }
 }
 
 // 256 shared keys for up to 16 (row, head) queries of one (stream, kv_head); grid (streams * q_tiles, kv_heads, 9).
@@ -495,3 +505,5 @@ tf_draft_attn_merge(const float* PM, const float* PL, const float* PO, int heads
 }
 
 }  // extern "C"
+
+#include "draft/fused.hpp"

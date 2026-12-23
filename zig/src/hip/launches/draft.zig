@@ -65,6 +65,12 @@ pub const Fns = struct {
     ring_put_batch: Function,
     dyn_conv: Function,
     mask_rows: Function,
+    rms: Function,
+    dyn_conv_q8: Function,
+    dyn_conv_rms: Function,
+    dyn_conv_mask_rms_q8: Function,
+    qk_rope: Function,
+    attn_merge_q8: Function,
     attn_partial: Function,
     attn_partial_wmma: Function,
     attn_merge: Function,
@@ -77,6 +83,12 @@ pub const Fns = struct {
             .ring_put_batch = try m.function("tf_draft_ring_put_batch"),
             .dyn_conv = try m.function("tf_draft_dyn_conv"),
             .mask_rows = try m.function("tf_draft_mask_rows"),
+            .rms = try m.function("tf_draft_rms"),
+            .dyn_conv_q8 = try m.function("tf_draft_dyn_conv_q8"),
+            .dyn_conv_rms = try m.function("tf_draft_dyn_conv_rms"),
+            .dyn_conv_mask_rms_q8 = try m.function("tf_draft_dyn_conv_mask_rms_q8"),
+            .qk_rope = try m.function("tf_draft_qk_rope"),
+            .attn_merge_q8 = try m.function("tf_draft_attn_merge_q8"),
             .attn_partial = try m.function("tf_draft_attn_partial"),
             .attn_partial_wmma = try wmma.function("tf_draft_attn_partial_wmma"),
             .attn_merge = try m.function("tf_draft_attn_merge"),
@@ -191,6 +203,108 @@ pub fn maskRows(l: *const Launcher, x: u64, out: u64, streams: usize, d: usize, 
     try l.go(l.draft.mask_rows, dim(streams * (block_rows - 1), 1, 1), dim(256, 1, 1), 0, s, &a);
 }
 
+/// Whether BF16 width `d` fits the 8-wave vectorized drafter norm / fused dyn-conv kernels.
+pub fn fastBf16Fits(d: usize) bool {
+    return d != 0 and d <= 8192 and d % 8 == 0;
+}
+
+/// 8-wave vectorized BF16 RMSNorm for drafter rows (`d <= 8192, d % 8 == 0`, 16-byte aligned).
+pub fn rms(l: *const Launcher, x: u64, w: u64, out: u64, rows: usize, d: usize, eps: f32, s: S) Error!void {
+    if (rows == 0) return;
+    if (!fastBf16Fits(d) or (x | w | out) % 16 != 0) return invalid("draft rms");
+    var a: Args = .{};
+    try a.add(x);
+    try a.add(w);
+    try a.add(out);
+    try a.add(@as(c_int, @intCast(d)));
+    try a.add(eps);
+    try l.go(l.draft.rms, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &a);
+}
+
+/// Fused branch-0 BF16 dyn_conv (no residual) + per-row E4M3 quantization into `(q, sc)`.
+pub fn dynConvQ8(l: *const Launcher, x: u64, dyn: u64, base: u64, q: u64, sc: u64, rows: usize, d: usize, group: usize, block_rows: usize, s: S) Error!void {
+    if (rows == 0) return;
+    if (!l.nvfp4_fp8.wmma12 or !fastBf16Fits(d) or !dynConvFits(d, group, 0, block_rows) or group % 8 != 0) return invalid("draft dyn conv q8");
+    if ((x | base | q) % 16 != 0 or sc % 4 != 0) return invalid("draft dyn conv q8 align");
+    var a: Args = .{};
+    try a.add(x);
+    try a.add(dyn);
+    try a.add(base);
+    try a.add(q);
+    try a.add(sc);
+    try a.add(@as(c_int, @intCast(d)));
+    try a.add(@as(c_int, @intCast(group)));
+    try a.add(@as(c_int, @intCast(block_rows)));
+    try l.go(l.draft.dyn_conv_q8, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &a);
+}
+
+/// Fused branch-1 BF16 dyn_conv (+ res -> h_out) + 8-wave RMSNorm (w -> x_out).
+pub fn dynConvRms(l: *const Launcher, x: u64, dyn: u64, base: u64, res: u64, w: u64, h_out: u64, x_out: u64, rows: usize, d: usize, group: usize, block_rows: usize, eps: f32, s: S) Error!void {
+    if (rows == 0) return;
+    if (!fastBf16Fits(d) or !dynConvFits(d, group, 1, block_rows) or group % 8 != 0) return invalid("draft dyn conv rms");
+    if ((x | base | res | w | h_out | x_out) % 16 != 0) return invalid("draft dyn conv rms align");
+    var a: Args = .{};
+    try a.add(x);
+    try a.add(dyn);
+    try a.add(base);
+    try a.add(res);
+    try a.add(w);
+    try a.add(h_out);
+    try a.add(x_out);
+    try a.add(@as(c_int, @intCast(d)));
+    try a.add(@as(c_int, @intCast(group)));
+    try a.add(@as(c_int, @intCast(block_rows)));
+    try a.add(eps);
+    try l.go(l.draft.dyn_conv_rms, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &a);
+}
+
+/// Fused last-layer branch-1 dyn_conv + mask_rows + final RMSNorm (-> x_out) + optional E4M3 `(q_out, sc_out)`.
+pub fn dynConvMaskRmsQ8(l: *const Launcher, x: u64, dyn: u64, base: u64, res: u64, w: u64, x_out: u64, q_out: u64, sc_out: u64, streams: usize, d: usize, group: usize, block_rows: usize, eps: f32, s: S) Error!void {
+    if (streams == 0) return;
+    if (!fastBf16Fits(d) or !dynConvFits(d, group, 1, block_rows) or !maskRowsFits(d, block_rows) or group % 8 != 0) return invalid("draft dyn conv mask rms");
+    if (q_out != 0 and (!l.nvfp4_fp8.wmma12 or q_out % 16 != 0 or sc_out == 0 or sc_out % 4 != 0)) return invalid("draft dyn conv mask rms q8");
+    if ((x | base | res | w | x_out) % 16 != 0) return invalid("draft dyn conv mask rms align");
+    var a: Args = .{};
+    try a.add(x);
+    try a.add(dyn);
+    try a.add(base);
+    try a.add(res);
+    try a.add(w);
+    try a.add(x_out);
+    try a.add(q_out);
+    try a.add(sc_out);
+    try a.add(@as(c_int, @intCast(d)));
+    try a.add(@as(c_int, @intCast(group)));
+    try a.add(@as(c_int, @intCast(block_rows)));
+    try a.add(eps);
+    try l.go(l.draft.dyn_conv_mask_rms_q8, dim(streams * (block_rows - 1), 1, 1), dim(256, 1, 1), 0, s, &a);
+}
+
+/// Fused Q + K head-128 RMSNorm + RoPE (BF16 -> FP32) in one launch.
+pub fn qkRope(l: *const Launcher, q: u64, k: u64, qw: u64, kw: u64, eps: f32, rows: usize, q_heads: usize, kv_heads: usize, theta: f32, pos: u64, q_out: u64, k_out: u64, s: S) Error!void {
+    if (rows == 0) return;
+    if (q_heads == 0 or kv_heads == 0 or theta <= 0) return invalid("draft qk rope");
+    var a: Args = .{};
+    try a.add(q);
+    try a.add(k);
+    try a.add(qw);
+    try a.add(kw);
+    try a.add(eps);
+    try a.add(@as(c_int, @intCast(rows)));
+    try a.add(@as(c_int, @intCast(q_heads)));
+    try a.add(@as(c_int, @intCast(kv_heads)));
+    try a.add(theta);
+    try a.add(pos);
+    try a.add(q_out);
+    try a.add(k_out);
+    try l.go(l.draft.qk_rope, dim(cdiv(rows * (q_heads + kv_heads), 8), 1, 1), dim(256, 1, 1), 0, s, &a);
+}
+
+/// Whether `heads` is supported by `tf_draft_attn_merge_q8`.
+pub fn mergeQ8Fits(heads: usize) bool {
+    return heads == 8 or heads == 16 or heads == 32 or heads == 64;
+}
+
 /// The block attention's shape: rows grouped by `block_rows` a stream, GQA heads, a ring of `ring_rows`, `window`.
 pub const Attention = struct {
     rows: usize,
@@ -245,6 +359,43 @@ pub fn attention(l: *const Launcher, q: u64, kb: u64, vb: u64, mask: u64, segmen
     try b.add(kind);
     try b.add(out);
     try l.go(l.draft.attn_merge, dim(at.rows, at.heads, 1), dim(32, 1, 1), 0, s, &b);
+}
+
+/// Block attention partials followed by fused merge + per-row E4M3 quantization into `(q_out, sc_out)` (BF16 only).
+pub fn attentionQ8(l: *const Launcher, q: u64, kb: u64, vb: u64, mask: u64, segments: u64, at: Attention, p: Partials, q_out: u64, sc_out: u64, s: S) Error!void {
+    if (!l.nvfp4_fp8.wmma12 or !at.check(mask != 0) or !mergeQ8Fits(at.heads) or q_out % 16 != 0 or sc_out % 4 != 0) return invalid("draft attention q8");
+    var a: Args = .{};
+    try a.add(q);
+    try a.add(kb);
+    try a.add(vb);
+    try a.add(mask);
+    try a.add(segments);
+    try a.add(@as(c_int, 2));
+    try a.add(@as(c_int, @intCast(at.block_rows)));
+    try a.add(@as(c_int, @intCast(at.heads)));
+    try a.add(@as(c_int, @intCast(at.kv_heads)));
+    try a.add(@as(c_int, @intCast(at.ring_rows)));
+    try a.add(@as(c_int, @intCast(at.window)));
+    try a.add(@as(c_int, @intCast(at.layer)));
+    try a.add(p.m);
+    try a.add(p.l);
+    try a.add(p.o);
+    const streams = at.rows / at.block_rows;
+    const gqa = at.heads / at.kv_heads;
+    if (l.nvfp4_wmma.wmma12 and at.block_rows == 16 and gqa == 4) {
+        try l.go(l.draft.attn_partial_wmma, dim(streams, at.kv_heads, chunks), dim(128, 1, 1), 0, s, &a);
+    } else {
+        const q_tiles = cdiv(at.block_rows * gqa, q_tile);
+        try l.go(l.draft.attn_partial, dim(streams * q_tiles, at.kv_heads, chunks), dim(128, 1, 1), 0, s, &a);
+    }
+    var b: Args = .{};
+    try b.add(p.m);
+    try b.add(p.l);
+    try b.add(p.o);
+    try b.add(@as(c_int, @intCast(at.heads)));
+    try b.add(q_out);
+    try b.add(sc_out);
+    try l.go(l.draft.attn_merge_q8, dim(at.rows, 1, 1), dim(256, 1, 1), 0, s, &b);
 }
 
 test "the ring put refuses more rows than ring slots, a zero width and a first position past i64" {

@@ -65,10 +65,52 @@ pub fn maskRows(o: Ops, x: Tensor, out: Tensor, streams: usize, hidden: usize, b
     try launches.maskRows(o.l, x.ptr, out.ptr, streams, hidden, block_rows, o.stream);
 }
 
+/// Whether `hidden` fits the 8-wave vectorized BF16 drafter norm and fused dyn-conv kernels.
+pub const fastBf16Fits = launches.fastBf16Fits;
+
+/// Whether `heads` fits the fused attention merge + E4M3 quant kernel.
+pub const mergeQ8Fits = launches.mergeQ8Fits;
+
+/// 8-wave vectorized BF16 RMSNorm for drafter rows (`hidden <= 8192, hidden % 8 == 0`).
+pub fn rms(o: Ops, x: Tensor, w: u64, out: Tensor, rows: usize, hidden: usize, eps: f32) Error!void {
+    if (x.kind != .bf16 or out.kind != .bf16) return error.BadShape;
+    try launches.rms(o.l, x.ptr, w, out.ptr, rows, hidden, eps, o.stream);
+}
+
+/// Fused branch-0 BF16 dyn_conv (no residual) + per-row E4M3 quantization into `(q, sc)`.
+pub fn dynConvQ8(o: Ops, x: Tensor, dyn: Tensor, base: u64, q: u64, sc: u64, rows: usize, hidden: usize, group: usize, block_rows: usize) Error!void {
+    if (x.kind != .bf16 or dyn.kind != .bf16) return error.BadShape;
+    try launches.dynConvQ8(o.l, x.ptr, dyn.ptr, base, q, sc, rows, hidden, group, block_rows, o.stream);
+}
+
+/// Fused branch-1 BF16 dyn_conv (+ res -> h_out) + 8-wave RMSNorm (w -> x_out).
+pub fn dynConvRms(o: Ops, x: Tensor, dyn: Tensor, base: u64, res: Tensor, w: u64, h_out: Tensor, x_out: Tensor, rows: usize, hidden: usize, group: usize, block_rows: usize, eps: f32) Error!void {
+    if (x.kind != .bf16 or dyn.kind != .bf16 or res.kind != .bf16 or h_out.kind != .bf16 or x_out.kind != .bf16) return error.BadShape;
+    try launches.dynConvRms(o.l, x.ptr, dyn.ptr, base, res.ptr, w, h_out.ptr, x_out.ptr, rows, hidden, group, block_rows, eps, o.stream);
+}
+
+/// Fused last-layer branch-1 dyn_conv + mask_rows + final RMSNorm (-> x_out) + optional E4M3 `(q_out, sc_out)`.
+pub fn dynConvMaskRmsQ8(o: Ops, x: Tensor, dyn: Tensor, base: u64, res: Tensor, w: u64, x_out: Tensor, q_out: u64, sc_out: u64, streams: usize, hidden: usize, group: usize, block_rows: usize, eps: f32) Error!void {
+    if (x.kind != .bf16 or dyn.kind != .bf16 or res.kind != .bf16 or x_out.kind != .bf16) return error.BadShape;
+    try launches.dynConvMaskRmsQ8(o.l, x.ptr, dyn.ptr, base, res.ptr, w, x_out.ptr, q_out, sc_out, streams, hidden, group, block_rows, eps, o.stream);
+}
+
+/// Fused Q + K head-128 RMSNorm + RoPE (BF16 -> FP32) in one launch.
+pub fn qkRope(o: Ops, q: Tensor, k: Tensor, qw: u64, kw: u64, eps: f32, rows: usize, q_heads: usize, kv_heads: usize, theta: f32, pos: u64, q_out: u64, k_out: u64) Error!void {
+    if (q.kind != .bf16 or k.kind != .bf16) return error.BadShape;
+    try launches.qkRope(o.l, q.ptr, k.ptr, qw, kw, eps, rows, q_heads, kv_heads, theta, pos, q_out, k_out, o.stream);
+}
+
 /// out (rows, heads, 128) = q (fp32) over each row's ring window and block (kb fp32, vb); `mask` bits: block rows seen.
 pub fn attention(o: Ops, q: u64, kb: u64, vb: Tensor, mask: ?u64, segments: u64, at: Attention, p: Partials, out: Tensor) Error!void {
     try half(vb);
     if (out.kind != vb.kind or !at.check(mask != null)) return error.BadShape;
     const kind = @backingInt(vb.kind);
     try launches.attention(o.l, q, kb, vb.ptr, mask orelse 0, segments, kind, at, p, out.ptr, o.stream);
+}
+
+/// Block attention partials followed by fused merge + per-row E4M3 quantization into `(q_out, sc_out)` (BF16 only).
+pub fn attentionQ8(o: Ops, q: u64, kb: u64, vb: Tensor, mask: ?u64, segments: u64, at: Attention, p: Partials, q_out: u64, sc_out: u64) Error!void {
+    if (vb.kind != .bf16 or !at.check(mask != null)) return error.BadShape;
+    try launches.attentionQ8(o.l, q, kb, vb.ptr, mask orelse 0, segments, at, p, q_out, sc_out, o.stream);
 }

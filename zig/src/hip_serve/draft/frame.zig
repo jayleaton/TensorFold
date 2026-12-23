@@ -138,7 +138,11 @@ pub fn absorb(o: Ops, net: Net, parts: []const Part, pos: u64) !void {
     }
     const th = try o.project(taps, net.w.fc, n, false);
     const thn = try take(o, net.act, n * c.hidden);
-    try o.rms(th, net.w.hidden_norm, thn, n, c.hidden, c.eps);
+    if (o.fused() and net.act == .bf16 and dops.fastBf16Fits(c.hidden) and (th.ptr | net.w.hidden_norm | thn.ptr) % 16 == 0) {
+        try dops.rms(o, th, net.w.hidden_norm, thn, n, c.hidden, c.eps);
+    } else {
+        try o.rms(th, net.w.hidden_norm, thn, n, c.hidden, c.eps);
+    }
     const kvw = c.kvWidth();
     for (net.w.layers, 0..) |l, i| {
         const mark = o.arena.mark();
@@ -246,11 +250,17 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
     const c = net.c;
     if (block < 2 or block > c.block) return error.BadDraftFrame;
     const B = streams * block;
+    const rows = streams * (block - 1);
     const hd = c.hidden;
     const h = try take(o, net.act, B * hd);
     try o.embedRows(net.m.embed, dev + l.ids, B, h);
     const x = try take(o, net.act, B * hd);
     const h2 = try take(o, net.act, B * hd);
+    const sl = if (narrow) shortlist.headSlices(net.m.head) else null;
+    const fast_bf16 = o.fused() and net.act == .bf16 and net.w.layers.len > 0 and dops.fastBf16Fits(hd) and c.group % 8 == 0;
+    const head_q8 = fast_bf16 and (if (sl) |s| o.nvfp4CanGroupFp8(&.{ s.head, s.tail }, rows) else o.nvfp4CanFp8(net.m.head, rows));
+    const hxq: u64 = if (head_q8) try o.arena.take(rows * hd) else 0;
+    const hxsc: u64 = if (head_q8) try o.arena.of(f32, rows) else 0;
     const at: dops.Attention = .{
         .rows = B,
         .block_rows = block,
@@ -260,39 +270,70 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
         .window = c.window,
         .layer = 0,
     };
+    if (fast_bf16) try dops.rms(o, h, net.w.layers[0].input_norm, x, B, hd, c.eps);
     for (net.w.layers, 0..) |w, i| {
         const mark = o.arena.mark();
         defer o.arena.release(mark);
-        try o.rms(h, w.input_norm, x, B, hd, c.eps);
+        if (!fast_bf16) try o.rms(h, w.input_norm, x, B, hd, c.eps);
         const dyn = try o.project(x, w.attn_conv, B, false);
-        const xin = try take(o, net.act, B * hd);
-        try dops.dynConv(o, x, dyn, w.attn_base, null, xin, B, hd, c.group, 0, block);
         var outs: [4]Tensor = undefined;
-        const q, const k, const v = if (try o.projectGroup(xin, &.{ w.q, w.k, w.v }, B, &outs))
-            .{ outs[0], outs[1], outs[2] }
-        else
-            .{
-                try o.project(xin, w.q, B, false),
-                try o.project(xin, w.k, B, false),
-                try o.project(xin, w.v, B, false),
-            };
+        const q, const k, const v = if (fast_bf16 and o.nvfp4CanGroupFp8(&.{ w.q, w.k, w.v }, B)) blk: {
+            const xq = try o.arena.take(B * hd);
+            const xsc = try o.arena.of(f32, B);
+            try dops.dynConvQ8(o, x, dyn, w.attn_base, xq, xsc, B, hd, c.group, block);
+            try o.projectGroupQ(xq, xsc, &.{ w.q, w.k, w.v }, B, &outs);
+            break :blk .{ outs[0], outs[1], outs[2] };
+        } else blk: {
+            const xin = try take(o, net.act, B * hd);
+            try dops.dynConv(o, x, dyn, w.attn_base, null, xin, B, hd, c.group, 0, block);
+            break :blk if (try o.projectGroup(xin, &.{ w.q, w.k, w.v }, B, &outs))
+                .{ outs[0], outs[1], outs[2] }
+            else
+                .{
+                    try o.project(xin, w.q, B, false),
+                    try o.project(xin, w.k, B, false),
+                    try o.project(xin, w.v, B, false),
+                };
+        };
         const q32 = try o.arena.of(f32, B * c.qWidth());
-        const pos = dev + l.pos;
-        try o.qkRope(q, c.qWidth(), head, w.q_norm, c.eps, B, c.heads, head, head, c.theta, pos, q32, null, 0);
         const k32 = try o.arena.of(f32, B * c.kvWidth());
-        try o.qkRope(k, c.kvWidth(), head, w.k_norm, c.eps, B, c.kv_heads, head, head, c.theta, pos, k32, null, 0);
-        const att = try take(o, net.act, B * c.qWidth());
+        const pos = dev + l.pos;
+        if (fast_bf16 and head == 128) {
+            try dops.qkRope(o, q, k, w.q_norm, w.k_norm, c.eps, B, c.heads, c.kv_heads, c.theta, pos, q32, k32);
+        } else {
+            try o.qkRope(q, c.qWidth(), head, w.q_norm, c.eps, B, c.heads, head, head, c.theta, pos, q32, null, 0);
+            try o.qkRope(k, c.kvWidth(), head, w.k_norm, c.eps, B, c.kv_heads, head, head, c.theta, pos, k32, null, 0);
+        }
         const parts = dops.Partials.at(try o.arena.take(dops.Partials.bytes(B, c.heads)), B, c.heads);
         var shape = at;
         shape.layer = i;
         // the ring holds absorbed rows only (block keys come from k32 and v); causal masks block rows past local
-        try dops.attention(o, q32, k32, v, attentionMask(c.causal, dev, l), dev + l.segs, shape, parts, att);
-        const attn = try o.project(att, w.o, B, false);
-        try dops.dynConv(o, attn, dyn, w.attn_base, h, h2, B, hd, c.group, 1, block);
-        try o.rms(h2, w.post_norm, x, B, hd, c.eps);
+        const attn = if (fast_bf16 and dops.mergeQ8Fits(c.heads) and o.nvfp4CanFp8(w.o, B)) blk: {
+            const aq = try o.arena.take(B * c.qWidth());
+            const asc = try o.arena.of(f32, B);
+            try dops.attentionQ8(o, q32, k32, v, attentionMask(c.causal, dev, l), dev + l.segs, shape, parts, aq, asc);
+            break :blk try o.projectQ(aq, asc, w.o, B, false);
+        } else blk: {
+            const att = try take(o, net.act, B * c.qWidth());
+            try dops.attention(o, q32, k32, v, attentionMask(c.causal, dev, l), dev + l.segs, shape, parts, att);
+            break :blk try o.project(att, w.o, B, false);
+        };
+        if (fast_bf16) {
+            try dops.dynConvRms(o, attn, dyn, w.attn_base, h, w.post_norm, h2, x, B, hd, c.group, block, c.eps);
+        } else {
+            try dops.dynConv(o, attn, dyn, w.attn_base, h, h2, B, hd, c.group, 1, block);
+            try o.rms(h2, w.post_norm, x, B, hd, c.eps);
+        }
         const mdyn = try o.project(x, w.mlp_conv, B, false);
-        try dops.dynConv(o, x, mdyn, w.mlp_base, null, xin, B, hd, c.group, 0, block);
-        const act = if (try o.projectSwiglu(xin, w.gate, w.up, B)) |fused| fused else blk: {
+        const act = if (fast_bf16 and o.nvfp4CanSwigluFp8(w.gate, w.up, B)) blk: {
+            const xq = try o.arena.take(B * hd);
+            const xsc = try o.arena.of(f32, B);
+            try dops.dynConvQ8(o, x, mdyn, w.mlp_base, xq, xsc, B, hd, c.group, block);
+            break :blk try o.projectSwigluQ(xq, xsc, w.gate, w.up, B);
+        } else blk: {
+            const xin = try take(o, net.act, B * hd);
+            try dops.dynConv(o, x, mdyn, w.mlp_base, null, xin, B, hd, c.group, 0, block);
+            if (try o.projectSwiglu(xin, w.gate, w.up, B)) |fused| break :blk fused;
             const gate, const up = if (try o.projectGroup(xin, &.{ w.gate, w.up }, B, &outs))
                 .{ outs[0], outs[1] }
             else
@@ -302,30 +343,37 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
             break :blk a;
         };
         const down = try o.project(act, w.down, B, false);
-        try dops.dynConv(o, down, mdyn, w.mlp_base, h2, h, B, hd, c.group, 1, block);
+        if (fast_bf16) {
+            if (i + 1 < net.w.layers.len) {
+                try dops.dynConvRms(o, down, mdyn, w.mlp_base, h2, net.w.layers[i + 1].input_norm, h, x, B, hd, c.group, block, c.eps);
+            } else {
+                try dops.dynConvMaskRmsQ8(o, down, mdyn, w.mlp_base, h2, net.w.final_norm, x, hxq, hxsc, streams, hd, c.group, block, c.eps);
+            }
+        } else {
+            try dops.dynConv(o, down, mdyn, w.mlp_base, h2, h, B, hd, c.group, 1, block);
+        }
     }
     // the draft rows: every stream's block but its pending row, final-normed, through the target's head
-    const rows = streams * (block - 1);
-    const masked = try take(o, net.act, rows * hd);
-    try dops.maskRows(o, h, masked, streams, hd, block);
-    try o.rms(masked, net.w.final_norm, x, rows, hd, c.eps);
+    if (!fast_bf16) {
+        const masked = try take(o, net.act, rows * hd);
+        try dops.maskRows(o, h, masked, streams, hd, block);
+        try o.rms(masked, net.w.final_norm, x, rows, hd, c.eps);
+    }
     const top_ids = try o.arena.of(i32, rows * c.topk);
     const top_vals = try o.arena.of(u16, rows * c.topk);
-    if (narrow) {
-        if (shortlist.headSlices(net.m.head)) |sl| {
-            var outs: [4]Tensor = undefined;
-            const head_logits, const tail_logits = if (try o.projectGroup(x, &.{ sl.head, sl.tail }, rows, &outs))
-                .{ outs[0], outs[1] }
-            else
-                .{ try o.project(x, sl.head, rows, false), try o.project(x, sl.tail, rows, false) };
-            try o.topkRows(head_logits, rows, sl.head.n, dev + l.ks, c.topk, top_ids, top_vals);
-            try o.topkMergeTail(tail_logits, rows, sl.tail.n, sl.tail_lo, dev + l.ks, c.topk, top_ids, top_vals);
-        } else {
-            const logits = try o.project(x, net.m.head, rows, false);
-            try o.topkRows(logits, rows, net.m.head.n, dev + l.ks, c.topk, top_ids, top_vals);
-        }
+    if (sl) |s| {
+        var outs: [4]Tensor = undefined;
+        const head_logits, const tail_logits = if (head_q8) blk: {
+            try o.projectGroupQ(hxq, hxsc, &.{ s.head, s.tail }, rows, &outs);
+            break :blk .{ outs[0], outs[1] };
+        } else if (try o.projectGroup(x, &.{ s.head, s.tail }, rows, &outs))
+            .{ outs[0], outs[1] }
+        else
+            .{ try o.project(x, s.head, rows, false), try o.project(x, s.tail, rows, false) };
+        try o.topkRows(head_logits, rows, s.head.n, dev + l.ks, c.topk, top_ids, top_vals);
+        try o.topkMergeTail(tail_logits, rows, s.tail.n, s.tail_lo, dev + l.ks, c.topk, top_ids, top_vals);
     } else {
-        const logits = try o.project(x, net.m.head, rows, false);
+        const logits = if (head_q8) try o.projectQ(hxq, hxsc, net.m.head, rows, false) else try o.project(x, net.m.head, rows, false);
         try o.topkRows(logits, rows, net.m.head.n, dev + l.ks, c.topk, top_ids, top_vals);
     }
     const hp = try o.project(x, net.w.selector, rows, false);
