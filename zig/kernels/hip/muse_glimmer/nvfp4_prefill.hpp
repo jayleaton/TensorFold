@@ -219,6 +219,7 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
         const int r = m0 + wm * (TM * 16) + 16 * i + (lane & 15);
         xrow[i] = a.x + static_cast<long long>(r < a.m ? r : a.m - 1) * a.ldx * E + (KK / 2) * (lane >> 4);
     }
+    const bool any_live = (m0 + wm * (TM * 16)) < a.m;
 
     using RW = typename Codes<WHOLE>::type;
     RW rw;
@@ -267,132 +268,174 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
         lds_sync<Fault>();
         if (1 < steps) wfetch_rel(1);
 
-        XV rx[DBLX ? 2 : 1][TM];
-        auto xload_rel = [&](int slot, int byte_off) {
+        if (any_live) {
+            XV rx[DBLX ? 2 : 1][TM];
+            auto xload_rel = [&](int slot, int byte_off) {
 #pragma unroll
-            for (int i = 0; i < TM; ++i) rx[slot][i] = *reinterpret_cast<const XV*>(xrow[i] + byte_off);
-        };
-        xload_rel(0, 0);
-        if constexpr (DBLX) xload_rel(1, KK);
+                for (int i = 0; i < TM; ++i) rx[slot][i] = *reinterpret_cast<const XV*>(xrow[i] + byte_off);
+            };
+            xload_rel(0, 0);
+            if constexpr (DBLX) xload_rel(1, KK);
 
-        auto round_acc = [&]() {
-            if constexpr (!Fault::fp32_sums) {
+            auto round_acc = [&]() {
+                if constexpr (!Fault::fp32_sums) {
 #pragma unroll
-                for (int i = 0; i < TM; ++i)
+                    for (int i = 0; i < TM; ++i)
 #pragma unroll
-                    for (int j = 0; j < TN; ++j)
+                        for (int j = 0; j < TN; ++j)
 #pragma unroll
-                        for (int e = 0; e < 8; ++e) acc[i][j][e] = bf2f(f2bf(acc[i][j][e]));
+                            for (int e = 0; e < 8; ++e) acc[i][j][e] = bf2f(f2bf(acc[i][j][e]));
+                }
+            };
+
+            auto run_step = [&](int rel, int buf, bool has_next, bool has_w2) {
+                float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+                for (int kk = 0; kk < NK; ++kk) {
+                    const int cur = DBLX ? (kk & 1) : 0;
+                    if (kk == 1 && has_next) {
+                        s0 = scale0();
+                        s1 = scale1();
+                    }
+                    BV bv[2];
+#pragma unroll
+                    for (int jb = 0; jb < TN; jb += 2) {
+                        bv[0] = __builtin_bit_cast(BV, ws[buf][kk * 256 + nb_of(jb) * 32 + lane]);
+                        bv[1] = __builtin_bit_cast(BV, ws[buf][kk * 256 + nb_of(jb + 1) * 32 + lane]);
+                        if (jb == 0 && has_next) {
+                            if (kk == 1) stash_w(buf ^ 1, w_lds0, rw[0], s0);
+                            else if (kk == 2) stash_hi(buf ^ 1, 0, s1);
+                        } else if (jb == 2 && has_next) {
+                            if (kk == 1) stash_w(buf ^ 1, w_lds0 + 16, rw[1], s0);
+                            else if (kk == 2) stash_hi(buf ^ 1, 1, s1);
+                        }
+#pragma unroll
+                        for (int i = 0; i < TM; ++i) {
+                            if constexpr (F8) {
+                                acc[i][jb] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[cur][i], bv[0], acc[i][jb]);
+                                acc[i][jb + 1] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[cur][i], bv[1], acc[i][jb + 1]);
+                            } else {
+                                const bf16x8 av = __builtin_bit_cast(bf16x8, rx[cur][i]);
+                                acc[i][jb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, bv[0], acc[i][jb]);
+                                acc[i][jb + 1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, bv[1], acc[i][jb + 1]);
+                            }
+                        }
+                    }
+                    if constexpr (DBLX) {
+                        if (kk + 2 < NK) xload_rel(cur, rel * RB + (kk + 2) * KK);
+                        else if (has_next) xload_rel(cur, (rel + 1) * RB + (kk - 2) * KK);
+                    } else {
+                        if (kk + 1 < NK) xload_rel(0, rel * RB + (kk + 1) * KK);
+                        else if (has_next) xload_rel(0, (rel + 1) * RB);
+                    }
+                    if (kk == 2 && has_w2) wfetch_rel(rel + 2);
+                }
+                round_acc();
+                if (has_next) lds_sync<Fault>();
+            };
+
+            int s = 0;
+            for (; s + 4 <= steps - 2; s += 4) {
+                run_step(0, 0, true, true);
+                run_step(1, 1, true, true);
+                run_step(2, 0, true, true);
+                run_step(3, 1, true, true);
+#pragma unroll
+                for (int i = 0; i < TM; ++i) xrow[i] += 4 * RB;
+                if constexpr (REC) {
+                    wptr += 2304;
+                } else {
+                    wptr += 128;
+                    sptr += 16;
+                }
             }
-        };
-
-        auto run_step = [&](int rel, int buf, bool has_next, bool has_w2) {
-            float s0 = 0.f, s1 = 0.f;
-#pragma unroll
-            for (int kk = 0; kk < NK; ++kk) {
-                const int cur = DBLX ? (kk & 1) : 0;
-                if (kk == 1 && has_next) {
+#pragma nounroll
+            for (int t = 0; s + t < steps; ++t) {
+                const int buf = (s + t) & 1;
+                const bool hn = (s + t + 1 < steps);
+                const bool hw2 = (s + t + 2 < steps);
+                float s0 = 0.f, s1 = 0.f;
+                if (hn) {
                     s0 = scale0();
                     s1 = scale1();
                 }
-                BV bv[2];
+                for (int kk = 0; kk < NK; ++kk) {
+                    const int cur = DBLX ? (kk & 1) : 0;
+                    for (int jb = 0; jb < TN; jb += 2) {
+                        const BV b0 = __builtin_bit_cast(BV, ws[buf][kk * 256 + nb_of(jb) * 32 + lane]);
+                        const BV b1 = __builtin_bit_cast(BV, ws[buf][kk * 256 + nb_of(jb + 1) * 32 + lane]);
 #pragma unroll
-                for (int jb = 0; jb < TN; jb += 2) {
-                    bv[0] = __builtin_bit_cast(BV, ws[buf][kk * 256 + nb_of(jb) * 32 + lane]);
-                    bv[1] = __builtin_bit_cast(BV, ws[buf][kk * 256 + nb_of(jb + 1) * 32 + lane]);
-                    if (jb == 0 && has_next) {
-                        if (kk == 1) stash_w(buf ^ 1, w_lds0, rw[0], s0);
-                        else if (kk == 2) stash_hi(buf ^ 1, 0, s1);
-                    } else if (jb == 2 && has_next) {
-                        if (kk == 1) stash_w(buf ^ 1, w_lds0 + 16, rw[1], s0);
-                        else if (kk == 2) stash_hi(buf ^ 1, 1, s1);
-                    }
-#pragma unroll
-                    for (int i = 0; i < TM; ++i) {
-                        if constexpr (F8) {
-                            acc[i][jb] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[cur][i], bv[0], acc[i][jb]);
-                            acc[i][jb + 1] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[cur][i], bv[1], acc[i][jb + 1]);
-                        } else {
-                            const bf16x8 av = __builtin_bit_cast(bf16x8, rx[cur][i]);
-                            acc[i][jb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, bv[0], acc[i][jb]);
-                            acc[i][jb + 1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, bv[1], acc[i][jb + 1]);
+                        for (int i = 0; i < TM; ++i) {
+                            if constexpr (F8) {
+                                acc[i][jb] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[cur][i], b0, acc[i][jb]);
+                                acc[i][jb + 1] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[cur][i], b1, acc[i][jb + 1]);
+                            } else {
+                                const bf16x8 av = __builtin_bit_cast(bf16x8, rx[cur][i]);
+                                acc[i][jb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, b0, acc[i][jb]);
+                                acc[i][jb + 1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, b1, acc[i][jb + 1]);
+                            }
                         }
                     }
+                    if constexpr (DBLX) {
+                        if (kk + 2 < NK) xload_rel(cur, t * RB + (kk + 2) * KK);
+                        else if (hn) xload_rel(cur, (t + 1) * RB + (kk - 2) * KK);
+                    } else {
+                        if (kk + 1 < NK) xload_rel(0, t * RB + (kk + 1) * KK);
+                        else if (hn) xload_rel(0, (t + 1) * RB);
+                    }
                 }
-                if constexpr (DBLX) {
-                    if (kk + 2 < NK) xload_rel(cur, rel * RB + (kk + 2) * KK);
-                    else if (has_next) xload_rel(cur, (rel + 1) * RB + (kk - 2) * KK);
-                } else {
-                    if (kk + 1 < NK) xload_rel(0, rel * RB + (kk + 1) * KK);
-                    else if (has_next) xload_rel(0, (rel + 1) * RB);
+                round_acc();
+                if (hn) {
+                    stash_w(buf ^ 1, w_lds0, rw[0], s0);
+                    stash_w(buf ^ 1, w_lds0 + 16, rw[1], s0);
+                    stash_hi(buf ^ 1, 0, s1);
+                    stash_hi(buf ^ 1, 1, s1);
+                    if (hw2) wfetch_rel(t + 2);
+                    lds_sync<Fault>();
                 }
-                if (kk == 2 && has_w2) wfetch_rel(rel + 2);
             }
-            round_acc();
-            if (has_next) lds_sync<Fault>();
-        };
-
-        int s = 0;
-        for (; s + 4 <= steps - 2; s += 4) {
-            run_step(0, 0, true, true);
-            run_step(1, 1, true, true);
-            run_step(2, 0, true, true);
-            run_step(3, 1, true, true);
+        } else {
+            int s = 0;
+            for (; s + 4 <= steps - 2; s += 4) {
 #pragma unroll
-            for (int i = 0; i < TM; ++i) xrow[i] += 4 * RB;
-            if constexpr (REC) {
-                wptr += 2304;
-            } else {
-                wptr += 128;
-                sptr += 16;
+                for (int u = 0; u < 4; ++u) {
+                    const float s0 = scale0();
+                    const float s1 = scale1();
+                    stash_w((u & 1) ^ 1, w_lds0, rw[0], s0);
+                    stash_w((u & 1) ^ 1, w_lds0 + 16, rw[1], s0);
+                    stash_hi((u & 1) ^ 1, 0, s1);
+                    stash_hi((u & 1) ^ 1, 1, s1);
+                    wfetch_rel(u + 2);
+                    lds_sync<Fault>();
+                }
+                if constexpr (REC) {
+                    wptr += 2304;
+                } else {
+                    wptr += 128;
+                    sptr += 16;
+                }
             }
-        }
 #pragma nounroll
-        for (int t = 0; s + t < steps; ++t) {
-            const int buf = (s + t) & 1;
-            const bool hn = (s + t + 1 < steps);
-            const bool hw2 = (s + t + 2 < steps);
-            float s0 = 0.f, s1 = 0.f;
-            if (hn) {
-                s0 = scale0();
-                s1 = scale1();
-            }
-            for (int kk = 0; kk < NK; ++kk) {
-                const int cur = DBLX ? (kk & 1) : 0;
-                for (int jb = 0; jb < TN; jb += 2) {
-                    const BV b0 = __builtin_bit_cast(BV, ws[buf][kk * 256 + nb_of(jb) * 32 + lane]);
-                    const BV b1 = __builtin_bit_cast(BV, ws[buf][kk * 256 + nb_of(jb + 1) * 32 + lane]);
-#pragma unroll
-                    for (int i = 0; i < TM; ++i) {
-                        if constexpr (F8) {
-                            acc[i][jb] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[cur][i], b0, acc[i][jb]);
-                            acc[i][jb + 1] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[cur][i], b1, acc[i][jb + 1]);
-                        } else {
-                            const bf16x8 av = __builtin_bit_cast(bf16x8, rx[cur][i]);
-                            acc[i][jb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, b0, acc[i][jb]);
-                            acc[i][jb + 1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, b1, acc[i][jb + 1]);
-                        }
-                    }
-                }
-                if constexpr (DBLX) {
-                    if (kk + 2 < NK) xload_rel(cur, t * RB + (kk + 2) * KK);
-                    else if (hn) xload_rel(cur, (t + 1) * RB + (kk - 2) * KK);
-                } else {
-                    if (kk + 1 < NK) xload_rel(0, t * RB + (kk + 1) * KK);
-                    else if (hn) xload_rel(0, (t + 1) * RB);
+            for (int t = 0; s + t < steps; ++t) {
+                const int buf = (s + t) & 1;
+                const bool hn = (s + t + 1 < steps);
+                const bool hw2 = (s + t + 2 < steps);
+                if (hn) {
+                    const float s0 = scale0();
+                    const float s1 = scale1();
+                    stash_w(buf ^ 1, w_lds0, rw[0], s0);
+                    stash_w(buf ^ 1, w_lds0 + 16, rw[1], s0);
+                    stash_hi(buf ^ 1, 0, s1);
+                    stash_hi(buf ^ 1, 1, s1);
+                    if (hw2) wfetch_rel(t + 2);
+                    lds_sync<Fault>();
                 }
             }
-            round_acc();
-            if (hn) {
-                stash_w(buf ^ 1, w_lds0, rw[0], s0);
-                stash_w(buf ^ 1, w_lds0 + 16, rw[1], s0);
-                stash_hi(buf ^ 1, 0, s1);
-                stash_hi(buf ^ 1, 1, s1);
-                if (hw2) wfetch_rel(t + 2);
-                lds_sync<Fault>();
-            }
+            return;
         }
     }
+
+    if (!any_live) return;
 
     const int rbase = m0 + wm * (TM * 16) + 8 * (lane >> 4);
     if constexpr (PAIR) {
