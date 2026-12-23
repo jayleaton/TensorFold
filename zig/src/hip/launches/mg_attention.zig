@@ -88,17 +88,10 @@ pub const DecodeArgs = extern struct {
 };
 
 /// attention_abi.hpp's MergeArgs: each row's chunks in order, then out = o / l (x sigmoid(gate)).
-pub const MergeArgs = extern struct {
-    part_o: u64,
-    part_ml: u64,
-    meta: u64,
-    gate: u64 = 0,
-    out: u64,
-    g_ld: c_int,
-    o_ld: c_int,
-    window: c_int,
-    max_chunks: c_int,
-};
+pub const MergeArgs = extern struct { part_o: u64, part_ml: u64, meta: u64, gate: u64 = 0, out: u64, g_ld: c_int, o_ld: c_int, window: c_int, max_chunks: c_int };
+
+/// attention_abi.hpp's MergeQ8Args: fused merge + per-256-K E4M3 quantization into xq [rows][4096], xsc [rows][16].
+pub const MergeQ8Args = extern struct { part_o: u64, part_ml: u64, meta: u64, gate: u64 = 0, xq: u64, xsc: u64, g_ld: c_int, window: c_int, max_chunks: c_int, pad: c_int = 0 };
 
 /// attention_abi.hpp's KvWriteArgs: row r's K and V at meta[r].pos into its sequence's pages (kAt, vAt).
 pub const KvWriteArgs = extern struct {
@@ -122,6 +115,7 @@ comptime {
     std.debug.assert(@sizeOf(PrefillArgs) == 104);
     std.debug.assert(@sizeOf(DecodeArgs) == 112);
     std.debug.assert(@sizeOf(MergeArgs) == 56);
+    std.debug.assert(@sizeOf(MergeQ8Args) == 64);
     std.debug.assert(@sizeOf(KvWriteArgs) == 88);
     std.debug.assert(@sizeOf(RowMeta) == 8 and @sizeOf(Group) == 8);
     std.debug.assert(@offsetOf(PrefillArgs, "q_ld") == 64 and @offsetOf(PrefillArgs, "scale_log2") == 96);
@@ -138,6 +132,8 @@ pub const Kernels = struct {
     merge_wht: Function,
     merge128: Function,
     merge128_wht: Function,
+    merge256_q8: Function,
+    merge256_q8_wht: Function,
     kv_write: Function,
     prefill8: Function,
     decode8: Function,
@@ -158,6 +154,8 @@ pub const Kernels = struct {
             .merge_wht = try m.function("tf_mg_attn_merge_wht"),
             .merge128 = try m.function("tf_mg_attn_merge128"),
             .merge128_wht = try m.function("tf_mg_attn_merge128_wht"),
+            .merge256_q8 = try m.function("tf_mg_attn_merge256_q8"),
+            .merge256_q8_wht = try m.function("tf_mg_attn_merge256_q8_wht"),
             .kv_write = try m.function("tf_mg_kv_write_bf16"),
             .prefill8 = try m.function("tf_mg_attn_prefill_fp8"),
             .decode8 = try m.function("tf_mg_attn_decode_fp8"),
@@ -474,27 +472,32 @@ pub fn mergeFor(l: *const Launcher, cache: Cache, r: Rows, m: Merge, s: S) Error
     try mergeWithBlock(l, f, 128, r, m, s);
 }
 
+/// Fused merge + per-256-K E4M3 quantization for `o_proj`: xq [rows][4096] u8, xsc [rows][16] f32.
+pub const MergeQ8 = struct { gate: u64 = 0, g_ld: u32 = q_width, xq: u64, xsc: u64 };
+
+fn mergeRowsOk(r: Rows) bool {
+    return r.rows > 0 and r.rows <= 65535 and r.max_chunks > 0 and r.max_chunks <= std.math.maxInt(c_int) and
+        aligned(r.part_o, 32) and aligned(r.part_ml, 8) and aligned(r.meta, 8) and r.window <= std.math.maxInt(c_int);
+}
+
+pub fn mergeQ8For(l: *const Launcher, cache: Cache, r: Rows, m: MergeQ8, s: S) Error!void {
+    if (!l.mg_attention.served or !mergeRowsOk(r)) return invalid("mg_attention merge_q8");
+    if (!aligned(m.xq, 16) or !aligned(m.xsc, 4) or (m.gate != 0 and !rowsOk(m.gate, m.g_ld, q_width))) return invalid("mg_attention merge_q8");
+    const f = if (cache == .i8_wht) l.mg_attention.merge256_q8_wht else l.mg_attention.merge256_q8;
+    var a: Args = .{};
+    try a.add(MergeQ8Args{ .part_o = r.part_o, .part_ml = r.part_ml, .meta = r.meta, .gate = m.gate, .xq = m.xq, .xsc = m.xsc, .g_ld = @intCast(m.g_ld), .window = @intCast(r.window), .max_chunks = @intCast(r.max_chunks) });
+    try l.go(f, dim(heads / 2, r.rows, 1), dim(256, 1, 1), 0, s, &a);
+}
+
 /// `merge` on another kernel of the same ABI (512-thread contract kernels).
 pub fn mergeWith(l: *const Launcher, f: Function, r: Rows, m: Merge, s: S) Error!void {
     try mergeWithBlock(l, f, 512, r, m, s);
 }
 
 fn mergeWithBlock(l: *const Launcher, f: Function, blk: u32, r: Rows, m: Merge, s: S) Error!void {
-    if (r.rows == 0 or r.rows > 65535 or r.max_chunks == 0 or r.max_chunks > std.math.maxInt(c_int)) return invalid("mg_attention merge");
-    if (!aligned(r.part_o, 32) or !aligned(r.part_ml, 8) or !aligned(r.meta, 8) or r.window > std.math.maxInt(c_int)) return invalid("mg_attention merge");
-    if (!rowsOk(m.out, m.o_ld, q_width) or (m.gate != 0 and !rowsOk(m.gate, m.g_ld, q_width))) return invalid("mg_attention merge");
+    if (!mergeRowsOk(r) or !rowsOk(m.out, m.o_ld, q_width) or (m.gate != 0 and !rowsOk(m.gate, m.g_ld, q_width))) return invalid("mg_attention merge");
     var a: Args = .{};
-    try a.add(MergeArgs{
-        .part_o = r.part_o,
-        .part_ml = r.part_ml,
-        .meta = r.meta,
-        .gate = m.gate,
-        .out = m.out,
-        .g_ld = @intCast(m.g_ld),
-        .o_ld = @intCast(m.o_ld),
-        .window = @intCast(r.window),
-        .max_chunks = @intCast(r.max_chunks),
-    });
+    try a.add(MergeArgs{ .part_o = r.part_o, .part_ml = r.part_ml, .meta = r.meta, .gate = m.gate, .out = m.out, .g_ld = @intCast(m.g_ld), .o_ld = @intCast(m.o_ld), .window = @intCast(r.window), .max_chunks = @intCast(r.max_chunks) });
     try l.go(f, dim(heads, r.rows, 1), dim(blk, 1, 1), 0, s, &a);
 }
 

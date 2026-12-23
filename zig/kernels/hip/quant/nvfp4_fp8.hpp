@@ -222,6 +222,32 @@ __device__ __forceinline__ void nv4_quant_x(const uint16_t* x, int ldx, int k, u
     }
 }
 
+// Single-pass per-256-K block BF16 -> E4M3 quantization: grid (k / 256, m), 64 threads (4 elems/thread).
+__device__ __forceinline__ void nv4_quant_x_blk256(const uint16_t* x, int ldx, int k, uint8_t* q, float* sc) {
+    const int blk = static_cast<int>(blockIdx.x);
+    const int r = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int off = blk * kNv4Fp8Block + tid * 4;
+    const uint2 raw = *reinterpret_cast<const uint2*>(x + static_cast<long long>(r) * ldx + off);
+    const float v0 = nv4f_bf2f(static_cast<uint16_t>(raw.x & 0xffffu));
+    const float v1 = nv4f_bf2f(static_cast<uint16_t>(raw.x >> 16));
+    const float v2 = nv4f_bf2f(static_cast<uint16_t>(raw.y & 0xffffu));
+    const float v3 = nv4f_bf2f(static_cast<uint16_t>(raw.y >> 16));
+    float m = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
+    __shared__ float red[2];
+    if ((tid & 31) == 0) red[tid >> 5] = m;
+    __syncthreads();
+    m = fmaxf(red[0], red[1]);
+    const float s = m > 0.f ? m / 448.f : 1.f;
+    const float inv = 1.f / s;
+    if (tid == 0) sc[static_cast<long long>(blk) * gridDim.y + r] = s;
+    unsigned p = __builtin_amdgcn_cvt_pk_fp8_f32(v0 * inv, v1 * inv, 0, false);
+    p = __builtin_amdgcn_cvt_pk_fp8_f32(v2 * inv, v3 * inv, p, true);
+    *reinterpret_cast<uint32_t*>(q + static_cast<long long>(r) * k + off) = p;
+}
+
 // 4-step 16-K WMMA on one 64-K record piece q: (0..15, 16..31, 128..143, 144..159), matching nv4_fp8_dtvb256.
 template <int MT, int QSTRIDE>
 __device__ __forceinline__ void nv4f_step_q(const nv4f_u32x4& w, float s0, float s1, int h, int c16, int q_idx,
@@ -251,7 +277,7 @@ __device__ __forceinline__ void nv4f_step_q(const nv4f_u32x4& w, float s0, float
     }
 }
 
-template <int MT, bool PAIR>
+template <int MT, bool PAIR, bool BLK256 = false>
 __device__ __forceinline__ void nv4f_epilogue(const Nv4Fp8Args& a, const Nv4Fp8Tile& tile, nv4f_u32x2* xs_base,
                                               const nv4f_f32x8 (&acc)[MT], int row0, int t, int g, int part, int lane,
                                               int c16, int h, bool active) {
@@ -292,7 +318,7 @@ __device__ __forceinline__ void nv4f_epilogue(const Nv4Fp8Args& a, const Nv4Fp8T
             for (int i = 0; i < 8; ++i) {
                 const int r = row0 + mt * 16 + h * 8 + i;
                 if (r >= a.m) continue;
-                const float v = acc[mt][i] * a.xsc[r] * fc;
+                const float v = BLK256 ? (acc[mt][i] * fc) : (acc[mt][i] * a.xsc[r] * fc);
                 const long long at = static_cast<long long>(r) * tile.ldo + col;
                 if (a.epi == 0) {
                     static_cast<float*>(tile.out)[at] = v;
@@ -308,7 +334,7 @@ __device__ __forceinline__ void nv4f_epilogue(const Nv4Fp8Args& a, const Nv4Fp8T
 
 // 128-K double-buffered coalesced A-in-LDS (split load/store to overlap X global loads with WMMA) + nontemporal B.
 // (MT=1,2,6, W=8): M<=16 (4 KiB LDS), M<=32 (8 KiB LDS), M<=96 (24 KiB LDS).
-template <int MT, bool PAIR, int W = 8>
+template <int MT, bool PAIR, int W = 8, bool BLK256 = false>
 __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
     constexpr int BM = MT * 16;
     constexpr int ROWS_STEP = (W * 32) / 8;  // W=8 -> 32 rows/step
@@ -395,8 +421,13 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
     const nv4f_u32x2* sp = reinterpret_cast<const nv4f_u32x2*>(rec + 2048) + lane;
 
     nv4f_f32x8 acc[MT];
+    nv4f_f32x8 tot[BLK256 ? MT : 1];
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) acc[mt] = nv4f_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+    if constexpr (BLK256) {
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) tot[mt] = nv4f_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+    }
 
     load_x(0, 0);
     store_x(0);
@@ -442,6 +473,18 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
                 const float s1 = nv4f_e4m3f((sw >> (sh0 + 8)) & 0xffu) * inv_cfold;
                 nv4f_step_q<MT, 2>(w_nxt[ql_i], s0, s1, h, c16, ql_i, xs[1], acc);
             }
+            if constexpr (BLK256) {
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int r = row0 + mt * 16 + h * 8 + i;
+                        const int rr = r < a.m ? r : a.m - 1;
+                        tot[mt][i] = fmaf(acc[mt][i], a.xsc[static_cast<long long>(b) * a.m + rr], tot[mt][i]);
+                    }
+                    acc[mt] = nv4f_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+                }
+            }
             if (has_next) sc_cur = sc_nxt;
         }
         if (has_next) {
@@ -449,7 +492,11 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
             nv4f_lds_sync();
         }
     }
-    nv4f_epilogue<MT, PAIR>(a, tile, &xs[0][0], acc, row0, t, g, part, lane, c16, h, active);
+    if constexpr (BLK256) {
+        nv4f_epilogue<MT, PAIR, true>(a, tile, &xs[0][0], tot, row0, t, g, part, lane, c16, h, active);
+    } else {
+        nv4f_epilogue<MT, PAIR, false>(a, tile, &xs[0][0], acc, row0, t, g, part, lane, c16, h, active);
+    }
 }
 
 #endif

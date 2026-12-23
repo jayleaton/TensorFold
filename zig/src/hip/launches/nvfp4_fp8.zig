@@ -55,7 +55,24 @@ pub const Part = struct {
     ldo: usize,
 };
 
-pub const Kind = enum { f16, f16_pair, f32, f32_pair, f64, f64_pair, f96, f96_pair, f128, f128_pair, f256, f256_pair };
+pub const Kind = enum {
+    f16,
+    f16_pair,
+    f32,
+    f32_pair,
+    f64,
+    f64_pair,
+    f96,
+    f96_pair,
+    f128,
+    f128_pair,
+    f256,
+    f256_pair,
+    f16_b256,
+    f32_b256,
+    f64_b256,
+    f128_b256,
+};
 
 /// Picks pipelined 128-K A-in-LDS for M<=32 and 65..96, and 128-K/sync BN=64 DTVB for 33..64, 97..128, and >128.
 pub fn choose(m: usize, epi: Epi) Kind {
@@ -68,10 +85,19 @@ pub fn choose(m: usize, epi: Epi) Kind {
     return if (pair) .f256_pair else .f256;
 }
 
+/// Picks block-256 activation-scaled FP8 WMMA kernel (zero-spill DTVB for M > 32).
+pub fn chooseBlk256(m: usize) Kind {
+    if (m <= 16) return .f16_b256;
+    if (m <= 32) return .f32_b256;
+    if (m <= 64) return .f64_b256;
+    return .f128_b256;
+}
+
 pub const Kernels = struct {
     fns: std.EnumArray(Kind, Function),
     col_fold_fn: Function,
     quant_x_fn: Function,
+    quant_x_blk256_fn: Function,
     /// Only gfx12 builds carry the FP8 WMMA bodies; elsewhere every launch is refused.
     wmma12: bool,
 
@@ -91,9 +117,14 @@ pub const Kernels = struct {
                 .f128_pair = try mod.function("tf_nv4_f128_pair"),
                 .f256 = try mod.function("tf_nv4_f256"),
                 .f256_pair = try mod.function("tf_nv4_f256_pair"),
+                .f16_b256 = try mod.function("tf_nv4_f16_b256"),
+                .f32_b256 = try mod.function("tf_nv4_f32_b256"),
+                .f64_b256 = try mod.function("tf_nv4_f64_b256"),
+                .f128_b256 = try mod.function("tf_nv4_f128_b256"),
             }),
             .col_fold_fn = try mod.function("tf_nv4_col_fold"),
             .quant_x_fn = try mod.function("tf_nv4_quant_x"),
+            .quant_x_blk256_fn = try mod.function("tf_nv4_quant_x_blk256"),
             .wmma12 = wmma12,
         };
     }
@@ -123,9 +154,40 @@ pub const Kernels = struct {
         try go_(r, k.quant_x_fn, .{ .x = @intCast(m) }, .{ .x = 256 }, s, &la);
     }
 
+    /// Quantizes BF16 `x` (m, ldx) into E4M3 `q` (m, kdim) with per-256-K block scales `sc` (m, kdim / 256).
+    pub fn quantXBlk256(k: *const Kernels, r: *const runtime.Runtime, x: u64, ldx: usize, m: usize, kdim: usize, q: u64, sc: u64, s: abi.Stream) Error!void {
+        if (!k.wmma12 or m == 0 or m > 65535 or kdim == 0 or kdim % block != 0 or ldx < kdim or ldx % 4 != 0) return error.Invalid;
+        if (x % 8 != 0 or q % 16 != 0 or sc % 4 != 0) return error.Invalid;
+        var la: hl.Args = .{};
+        try la.add(x);
+        try la.add(@as(c_int, @intCast(ldx)));
+        try la.add(@as(c_int, @intCast(kdim)));
+        try la.add(q);
+        try la.add(sc);
+        try go_(r, k.quant_x_blk256_fn, .{ .x = @intCast(kdim / block), .y = @intCast(m) }, .{ .x = 64 }, s, &la);
+    }
+
     /// FP8 WMMA product over quantized E4M3 `x` (m, kdim) and packed NVFP4 records with column folds.
     pub fn go(k: *const Kernels, r: *const runtime.Runtime, x: u64, xsc: u64, m: usize, kdim: usize, parts: []const Part, epi: Epi, s: abi.Stream) Error!void {
         return k.goSoftcap(r, x, xsc, m, kdim, parts, epi, 0, s);
+    }
+
+    /// Block-256 activation-scaled FP8 WMMA product (`xsc` has shape `[m, kdim / 256]`, `epi != .swiglu`).
+    pub fn goBlk256(k: *const Kernels, r: *const runtime.Runtime, x: u64, xsc: u64, m: usize, kdim: usize, parts: []const Part, epi: Epi, s: abi.Stream) Error!void {
+        if (!k.wmma12 or epi == .swiglu) return error.Invalid;
+        const a = try args(x, xsc, m, kdim, parts, epi);
+        const tiles: u32 = @intCast(a.tiles);
+        const kind = chooseBlk256(m);
+        var la: hl.Args = .{};
+        try la.add(a);
+        const g: hl.Dim3 = switch (kind) {
+            .f16_b256 => .{ .x = ceilDiv(tiles, 8) * ceilDiv(@intCast(m), 16) },
+            .f32_b256 => .{ .x = ceilDiv(tiles, 8) * ceilDiv(@intCast(m), 32) },
+            .f64_b256 => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 64) },
+            .f128_b256 => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 128) },
+            else => unreachable,
+        };
+        try go_(r, k.fns.get(kind), g, .{ .x = 256 }, s, &la);
     }
 
     /// FP8 WMMA product with optional BF16 tanh softcap (`softcap > 0`) fused into the epilogue.
@@ -150,6 +212,7 @@ pub const Kernels = struct {
             .f128_pair => .{ .x = ceilDiv(tiles, 2), .y = ceilDiv(@intCast(m), 128) },
             .f256 => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 256) },
             .f256_pair => .{ .x = ceilDiv(tiles, 2), .y = ceilDiv(@intCast(m), 256) },
+            else => unreachable,
         };
         try go_(r, k.fns.get(kind), g, .{ .x = 256 }, s, &la);
     }
@@ -218,6 +281,13 @@ test "nvfp4_fp8 chooses pipelined A-in-LDS and BN=64 DTVB across all row counts"
     try std.testing.expectEqual(Kind.f256_pair, choose(192, .swiglu));
     try std.testing.expectEqual(Kind.f128, choose(240, .bf16));
     try std.testing.expectEqual(Kind.f128_pair, choose(256, .swiglu));
+    try std.testing.expectEqual(Kind.f16_b256, chooseBlk256(16));
+    try std.testing.expectEqual(Kind.f32_b256, chooseBlk256(32));
+    try std.testing.expectEqual(Kind.f64_b256, chooseBlk256(64));
+    try std.testing.expectEqual(Kind.f128_b256, chooseBlk256(96));
+    try std.testing.expectEqual(Kind.f128_b256, chooseBlk256(128));
+    try std.testing.expectEqual(Kind.f128_b256, chooseBlk256(192));
+    try std.testing.expectEqual(Kind.f128_b256, chooseBlk256(256));
 }
 
 test "nvfp4_fp8 refuses missing column folds and invalid shapes" {

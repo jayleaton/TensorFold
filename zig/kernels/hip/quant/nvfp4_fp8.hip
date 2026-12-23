@@ -14,6 +14,36 @@ extern "C" __global__ __launch_bounds__(256) void tf_nv4_quant_x(const uint16_t*
 #endif
 }
 
+extern "C" __global__ __launch_bounds__(64) void tf_nv4_quant_x_blk256(const uint16_t* x, int ldx, int k, uint8_t* q, float* sc) {
+#if TF_DEVICE_WMMA_GFX12
+    tf::rocm::nv4_quant_x_blk256(x, ldx, k, q, sc);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f16_b256(tf::rocm::Nv4Fp8Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf::rocm::nv4_fp8_lds128<1, false, 8, true>(a);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f32_b256(tf::rocm::Nv4Fp8Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf::rocm::nv4_fp8_lds128<2, false, 8, true>(a);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f64_b256(tf::rocm::Nv4Fp8Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf::rocm::nv4_fp8_dtvb<4, 4, 2, 1, 2, false, true>(a);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f128_b256(tf::rocm::Nv4Fp8Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf::rocm::nv4_fp8_dtvb<4, 8, 1, 1, 4, false, true>(a);
+#endif
+}
+
 extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f16(tf::rocm::Nv4Fp8Args a) {
 #if TF_DEVICE_WMMA_GFX12
     tf::rocm::nv4_fp8_lds128<1, false, 8>(a);

@@ -68,7 +68,7 @@ pub const Scratch = struct {
             Take.f(&at, r * c.kv_width * 2),
             Take.f(&at, r * c.intermediate * 2),
             Take.f(&at, round_rows * c.intermediate),
-            Take.f(&at, round_rows * @sizeOf(f32)),
+            Take.f(&at, round_rows * (c.intermediate / 256) * @sizeOf(f32)),
             Take.f(&at, attn.partOBytes(units(window), 1)),
             Take.f(&at, attn.partMlBytes(units(window), 1)),
             Take.f(&at, round_rows * c.vocab * 2),

@@ -70,6 +70,16 @@ struct MergeArgs {
     int g_ld, o_ld, window, max_chunks;
 };
 
+struct MergeQ8Args {
+    const float* part_o;
+    const float* part_ml;
+    const RowMeta* meta;
+    const __bf16* gate;  // optional [rows][g_ld]
+    uint8_t* xq;         // [rows][4096] e4m3
+    float* xsc;          // [rows][16] f32 block-256 scales
+    int g_ld, window, max_chunks, pad;
+};
+
 struct KvWriteArgs {
     const __bf16* k;  // [rows][ld], KV head h at h * 128
     const __bf16* v;

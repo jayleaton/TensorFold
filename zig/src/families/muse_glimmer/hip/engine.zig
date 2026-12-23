@@ -235,12 +235,17 @@ pub const Engine = struct {
         try e.pre.gemm(&e.driver, a, e.stream.handle);
     }
 
-    /// o = x . p then h += rms(o)*pw; decode/verify fuses next-sublayer E4M3 quantization into (xq, xsc).
-    fn projectAdd(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64, gemm: bool) !void {
+    /// o = x . p then h += rms(o)*pw; decode/verify uses blk256 activation scales and fuses next E4M3 quant.
+    fn projectAdd(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64, gemm: bool, prequant: bool) !void {
         const d = e.scratch;
         const cfg = &e.w.config;
-        try e.project(x, &.{p}, &.{d.o}, k, rows, .bf16, gemm, false);
-        if (!gemm) return e.ops.postAddRmsQ8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.xq, d.xsc, rows, c.hidden);
+        if (!gemm) {
+            const fp = [_]hip.nvfp4_fp8.Part{p.partFp8(d.o)};
+            if (!prequant) try e.launcher.nvfp4_fp8.quantXBlk256(&e.driver, x, k, rows, k, d.xq, d.xsc, e.stream.handle);
+            try e.launcher.nvfp4_fp8.goBlk256(&e.driver, d.xq, d.xsc, rows, k, &fp, .bf16, e.stream.handle);
+            return e.ops.postAddRmsQ8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.xq, d.xsc, rows, c.hidden);
+        }
+        try e.project(x, &.{p}, &.{d.o}, k, rows, .bf16, true, false);
         try e.ops.postAddRms(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, rows, c.hidden);
     }
 
@@ -289,40 +294,8 @@ pub const Engine = struct {
         const tables = if (at) |slot| e.kv.promptRow(kind, slot) else e.kv.table(kind);
         const table_ld: c_int = @intCast(if (at != null and kind == .ring) e.kv.plan.wide else e.kv.plan.ld(kind));
         switch (pool.cache) {
-            .bf16 => return e.ops.qkKv(e.stream, .{
-                .q = d.q,
-                .k = d.k,
-                .v = d.v,
-                .meta = d.meta,
-                .inv = inv,
-                .q_out = d.qn,
-                .tables = tables,
-                .kpool = pool.k,
-                .vpool = pool.v,
-                .qk_scale = cfg.qk_scale_factor,
-                .eps = cfg.rms_norm_eps,
-                .table_ld = table_ld,
-                .wrap = @intCast(pool.wrap),
-                .count = pool.count,
-            }, rows),
-            .i8_wht => return e.ops.qkKvI8Wht(e.stream, .{
-                .q = d.q,
-                .k = d.k,
-                .v = d.v,
-                .meta = d.meta,
-                .inv = inv,
-                .q_out = d.qn,
-                .tables = tables,
-                .kpool = pool.k,
-                .vpool = pool.v,
-                .kscale = pool.kscale,
-                .vscale = pool.vscale,
-                .qk_scale = cfg.qk_scale_factor,
-                .eps = cfg.rms_norm_eps,
-                .table_ld = table_ld,
-                .wrap = @intCast(pool.wrap),
-                .count = pool.count,
-            }, rows),
+            .bf16 => return e.ops.qkKv(e.stream, .{ .q = d.q, .k = d.k, .v = d.v, .meta = d.meta, .inv = inv, .q_out = d.qn, .tables = tables, .kpool = pool.k, .vpool = pool.v, .qk_scale = cfg.qk_scale_factor, .eps = cfg.rms_norm_eps, .table_ld = table_ld, .wrap = @intCast(pool.wrap), .count = pool.count }, rows),
+            .i8_wht => return e.ops.qkKvI8Wht(e.stream, .{ .q = d.q, .k = d.k, .v = d.v, .meta = d.meta, .inv = inv, .q_out = d.qn, .tables = tables, .kpool = pool.k, .vpool = pool.v, .kscale = pool.kscale, .vscale = pool.vscale, .qk_scale = cfg.qk_scale_factor, .eps = cfg.rms_norm_eps, .table_ld = table_ld, .wrap = @intCast(pool.wrap), .count = pool.count }, rows),
             .fp8 => {
                 try e.ops.qk(e.stream, d.q, d.k, d.pos, inv, cfg.qk_scale_factor, cfg.rms_norm_eps, d.qn, d.k, rows);
                 const w: attn.Write = .{ .k = d.k, .v = d.v, .meta = d.meta, .tables = tables, .table_ld = @intCast(e.kv.plan.ld(kind)), .rows = @intCast(rows) };
@@ -361,7 +334,7 @@ pub const Engine = struct {
             if (p.g1 - p.g0 < p.r1 - p.r0) {
                 try attn.verify(&e.launcher, pool, r, d.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, p.supers[k], softmax_scale, s);
             } else try attn.decode(&e.launcher, pool, r, softmax_scale, s);
-            try attn.mergeFor(&e.launcher, pool.cache, r, .{ .gate = d.g + q, .out = d.att + q }, s);
+            try attn.mergeQ8For(&e.launcher, pool.cache, r, .{ .gate = d.g + q, .xq = d.xq + @as(u64, p.r0) * c.q_width, .xsc = d.xsc + @as(u64, p.r0) * (c.q_width / 256) * 4 }, s);
         }
     }
 
@@ -429,10 +402,10 @@ pub const Engine = struct {
             const inv = if (l.sliding) e.w.inv else 0;
             try e.qkKv(li, inv, rows, if (use_wide) segments[0].slot else null);
             try e.attend(li, segments, rows, prompt, use_wide);
-            try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, prompt);
+            try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, prompt, !prompt);
             try e.project(d.x, &.{ l.mlp_gate, l.mlp_up }, &.{ d.act, d.act }, hidden, rows, .swiglu, prompt, !prompt);
             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
-            try e.projectAdd(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, prompt);
+            try e.projectAdd(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, prompt, false);
             if (e.taps) |t| if (std.mem.indexOfScalar(u32, t.layers, @intCast(li)) != null) {
                 if (!prompt and t.takePlan != null) {
                     try t.takePlan.?(t.ctx, @intCast(li), d.h, d.pos, d.slot, rows, s);
