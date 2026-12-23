@@ -465,11 +465,11 @@ pub fn merge(l: *const Launcher, r: Rows, m: Merge, s: S) Error!void {
     try mergeWith(l, l.mg_attention.merge, r, m, s);
 }
 
-/// `merge` for `cache`: applies inverse WHT-128 before gating when `cache == .i8_wht` (128-thread bit-exact kernel).
+/// `merge` for `cache`: inverse WHT-128 before gating when `cache == .i8_wht` (32-thread 0-LDS kernel).
 pub fn mergeFor(l: *const Launcher, cache: Cache, r: Rows, m: Merge, s: S) Error!void {
     if (!l.mg_attention.served) return invalid("mg_attention merge");
     const f = if (cache == .i8_wht) l.mg_attention.merge128_wht else l.mg_attention.merge128;
-    try mergeWithBlock(l, f, 128, r, m, s);
+    try mergeWithBlock(l, f, 32, r, m, s);
 }
 
 /// Fused merge + per-256-K E4M3 quantization for `o_proj`: xq [rows][4096] u8, xsc [rows][16] f32.
@@ -486,7 +486,7 @@ pub fn mergeQ8For(l: *const Launcher, cache: Cache, r: Rows, m: MergeQ8, s: S) E
     const f = if (cache == .i8_wht) l.mg_attention.merge256_q8_wht else l.mg_attention.merge256_q8;
     var a: Args = .{};
     try a.add(MergeQ8Args{ .part_o = r.part_o, .part_ml = r.part_ml, .meta = r.meta, .gate = m.gate, .xq = m.xq, .xsc = m.xsc, .g_ld = @intCast(m.g_ld), .window = @intCast(r.window), .max_chunks = @intCast(r.max_chunks) });
-    try l.go(f, dim(heads / 2, r.rows, 1), dim(256, 1, 1), 0, s, &a);
+    try l.go(f, dim(heads / 2, r.rows, 1), dim(64, 1, 1), 0, s, &a);
 }
 
 /// `merge` on another kernel of the same ABI (512-thread contract kernels).
