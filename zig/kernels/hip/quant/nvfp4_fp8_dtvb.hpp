@@ -20,10 +20,10 @@ __device__ __forceinline__ void nv4f_band(int& bx, int& by) {
 }
 
 // Parameterized B-in-LDS DTVB supporting any N % 32 == 0 and any 1..4 grouped members or fused SwiGLU (PAIR=true):
-//   f64:          <4, 4, 2, 1, 2, PAIR, B256> -> BM=64,  BN=64, 128-K/sync, ~115 VGPRs
-//   f128:         <4, 8, 1, 1, 4, PAIR, B256> -> BM=128, BN=64, 128-K/sync, ~152 VGPRs
-//   f128_b256:    <2, 8, 1, 1, 2, false, true>-> BM=128, BN=32, 256-K/sync, ~144 VGPRs (2 WG/CU, 208 blocks on N=6656)
-//   f256:         <4, 8, 1, 2, 4, PAIR>       -> BM=256, BN=64, 128-K/sync, ~201 VGPRs (for 129 <= M <= 192)
+//   f64:          <4, 4, 2, 1, 2, PAIR, B256> -> BM=64,  BN=64, 128-K/sync, ~108/123 VGPRs
+//   f128:         <4, 8, 1, 1, 4, PAIR, B256> -> BM=128, BN=64, 128-K/sync, ~135/180 VGPRs
+//   f128_w32:     <2, 8, 1, 1, 2, false, B256>-> BM=128, BN=32, 256-K/sync, ~112/128 VGPRs (3 WG/CU)
+//   f256:         <4, 8, 1, 2, 4, PAIR>       -> BM=256, BN=64, 128-K/sync, ~200 VGPRs (for 129 <= M <= 192)
 template <int BN_TILES, int WM, int WN, int TM, int TN, bool PAIR, bool BLK256 = false>
 __device__ __forceinline__ void nv4_fp8_dtvb(const Nv4Fp8Args& a) {
     constexpr int W = WM * WN;
@@ -43,7 +43,7 @@ __device__ __forceinline__ void nv4_fp8_dtvb(const Nv4Fp8Args& a) {
 
     int bx, by;
     nv4f_band<4>(bx, by);
-    const int m0 = by * BM;
+    const int m0 = __builtin_amdgcn_readfirstlane(by * BM);
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -89,8 +89,10 @@ __device__ __forceinline__ void nv4_fp8_dtvb(const Nv4Fp8Args& a) {
         const int r = m0 + (wm * TM + i) * 16 + (lane & 15);
         xrow[i] = a.x + static_cast<long long>(r < a.m ? r : a.m - 1) * K + 8 * (lane >> 4);
     }
-    const bool any_live = (m0 + wm * TM * 16) < a.m;
-    const int rbase = m0 + wm * TM * 16 + 8 * (lane >> 4);
+    const int wrow0 = m0 + wm * TM * 16;
+    const bool any_live = wrow0 < a.m;
+    const int rem = a.m - 1 - wrow0;
+    const int rbase = wrow0 + 8 * (lane >> 4);
 
     nv4f_u32x4 rw;
     uint32_t rs;
@@ -143,16 +145,43 @@ __device__ __forceinline__ void nv4_fp8_dtvb(const Nv4Fp8Args& a) {
             for (int j = 0; j < TN; ++j) tot[i][j] = nv4f_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
     }
 
-    auto fold_blk = [&](int blk) {
+    // Wave-uniform scalar prefetch of xsc into SGPRs (s_load -> kmcnt, decoupled from weight loadcnt pipeline).
+    float sc_lo[BLK256 ? TM : 1][BLK256 ? 8 : 1];
+    float sc_hi[BLK256 ? TM : 1][BLK256 ? 8 : 1];
+    const float* sc_ptr = a.xsc + wrow0;
+    auto prefetch_sc = [&](int blk) {
         if constexpr (BLK256) {
-            if constexpr (PIECES == 4) __builtin_amdgcn_sched_barrier(0);
-            const float* sc_blk = a.xsc + static_cast<long long>(blk) * a.m;
+            const float* p = sc_ptr + static_cast<long long>(blk) * a.m;
+            if (rem >= TM * 16 - 1) {
+#pragma unroll
+                for (int i = 0; i < TM; ++i) {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        sc_lo[i][e] = p[16 * i + e];
+                        sc_hi[i][e] = p[16 * i + 8 + e];
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < TM; ++i) {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const int o0 = 16 * i + e, o1 = o0 + 8;
+                        sc_lo[i][e] = p[o0 < rem ? o0 : rem];
+                        sc_hi[i][e] = p[o1 < rem ? o1 : rem];
+                    }
+                }
+            }
+        }
+    };
+    auto apply_sc = [&]() {
+        if constexpr (BLK256) {
+            const bool hi = (lane >= 16);
 #pragma unroll
             for (int i = 0; i < TM; ++i) {
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
-                    const int row = rbase + 16 * i + e;
-                    const float s = sc_blk[row < a.m ? row : a.m - 1];
+                    const float s = hi ? sc_hi[i][e] : sc_lo[i][e];
 #pragma unroll
                     for (int j = 0; j < TN; ++j) {
                         tot[i][j][e] = fmaf(acc[i][j][e], s, tot[i][j][e]);
@@ -190,6 +219,7 @@ __device__ __forceinline__ void nv4_fp8_dtvb(const Nv4Fp8Args& a) {
 #pragma nounroll
                 for (; s < steps - 2; ++s) {
                     const int buf = s & 1;
+                    prefetch_sc(s);
                     float s0 = 0.f, s1 = 0.f;
 #pragma unroll
                     for (int kk = 0; kk < NK; ++kk) {
@@ -218,7 +248,7 @@ __device__ __forceinline__ void nv4_fp8_dtvb(const Nv4Fp8Args& a) {
                         else xload_rel(xoff(1, 0));
                         if (kk == 10) wfetch_rel(2);
                     }
-                    fold_blk(s);
+                    apply_sc();
                     nv4f_lds_sync();
 #pragma unroll
                     for (int i = 0; i < TM; ++i) xrow[i] += 256;
@@ -229,6 +259,7 @@ __device__ __forceinline__ void nv4_fp8_dtvb(const Nv4Fp8Args& a) {
                     const int buf = (s + t) & 1;
                     const bool hn = (s + t + 1 < steps);
                     const bool hw2 = (s + t + 2 < steps);
+                    prefetch_sc(s + t);
                     float s0 = 0.f, s1 = 0.f;
                     if (hn) {
                         s0 = nv4f_e4m3f(rs & 0xffu) * cfold;
@@ -248,7 +279,7 @@ __device__ __forceinline__ void nv4_fp8_dtvb(const Nv4Fp8Args& a) {
                         if (kk + 1 < NK) xload_rel(xoff(t, kk + 1));
                         else if (hn) xload_rel(xoff(t + 1, 0));
                     }
-                    fold_blk(s + t);
+                    apply_sc();
                     if (hn) {
                         stash_w(buf ^ 1, w_lds0, rw[0], s0);
                         stash_w(buf ^ 1, w_lds0 + 16, rw[1], s0);
@@ -342,13 +373,15 @@ __device__ __forceinline__ void nv4_fp8_dtvb(const Nv4Fp8Args& a) {
 
                 int s = 0;
                 for (; s + U <= steps - 2; s += U) {
+                    prefetch_sc(s >> 1);
 #pragma unroll
                     for (int u = 0; u < U; ++u) run_step(u, u & 1, true, true);
-                    fold_blk(s >> 1);
+                    apply_sc();
 #pragma unroll
                     for (int i = 0; i < TM; ++i) xrow[i] += 256;
                     wptr += kNv4Fp8Record;
                 }
+                prefetch_sc(blocks - 1);
 #pragma nounroll
                 for (int t = 0; s + t < steps; ++t) {
                     const int buf = (s + t) & 1;
@@ -381,7 +414,7 @@ __device__ __forceinline__ void nv4_fp8_dtvb(const Nv4Fp8Args& a) {
                         nv4f_lds_sync();
                     }
                 }
-                fold_blk(blocks - 1);
+                apply_sc();
             } else {
                 int s = 0;
                 for (; s + U <= steps - 2; s += U) {

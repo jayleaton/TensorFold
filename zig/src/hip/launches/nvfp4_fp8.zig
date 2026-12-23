@@ -65,6 +65,7 @@ pub const Kind = enum {
     f96,
     f96_pair,
     f128,
+    f128_w32,
     f128_pair,
     f256,
     f256_pair,
@@ -86,12 +87,18 @@ pub fn choose(m: usize, epi: Epi) Kind {
     return if (pair) .f256_pair else .f256;
 }
 
-/// Picks block-256 activation-scaled FP8 WMMA kernel (BN=32 256-K/sync for 65..128, BN=64 for >128).
+/// Picks row-scaled FP8 WMMA kernel, using 256-K/sync BN=32 DTVB for narrow non-pair N<=10240 at M=65..192.
+pub fn chooseFor(m: usize, epi: Epi, tiles: u32) Kind {
+    if (epi != .swiglu and tiles <= 640 and m > 64 and m <= 192) return .f128_w32;
+    return choose(m, epi);
+}
+
+/// Picks block-256 activation-scaled FP8 WMMA kernel (BN=32 256-K/sync for 65..160, BN=64 for >160).
 pub fn chooseBlk256(m: usize) Kind {
     if (m <= 16) return .f16_b256;
     if (m <= 32) return .f32_b256;
     if (m <= 64) return .f64_b256;
-    if (m <= 128) return .f128_b256;
+    if (m <= 160) return .f128_b256;
     return .f128_b256_w64;
 }
 
@@ -116,6 +123,7 @@ pub const Kernels = struct {
                 .f96 = try mod.function("tf_nv4_f96"),
                 .f96_pair = try mod.function("tf_nv4_f96_pair"),
                 .f128 = try mod.function("tf_nv4_f128"),
+                .f128_w32 = try mod.function("tf_nv4_f128_w32"),
                 .f128_pair = try mod.function("tf_nv4_f128_pair"),
                 .f256 = try mod.function("tf_nv4_f256"),
                 .f256_pair = try mod.function("tf_nv4_f256_pair"),
@@ -200,7 +208,7 @@ pub const Kernels = struct {
         var a = try args(x, xsc, m, kdim, parts, epi);
         a.softcap = softcap;
         const tiles: u32 = @intCast(a.tiles);
-        const kind = choose(m, epi);
+        const kind = chooseFor(m, epi, tiles);
         var la: hl.Args = .{};
         try la.add(a);
         const g: hl.Dim3 = switch (kind) {
@@ -213,6 +221,7 @@ pub const Kernels = struct {
             .f96 => .{ .x = ceilDiv(tiles, 8) * ceilDiv(@intCast(m), 96) },
             .f96_pair => .{ .x = ceilDiv(tiles, 4) * ceilDiv(@intCast(m), 96) },
             .f128 => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 128) },
+            .f128_w32 => .{ .x = ceilDiv(tiles, 2), .y = ceilDiv(@intCast(m), 128) },
             .f128_pair => .{ .x = ceilDiv(tiles, 2), .y = ceilDiv(@intCast(m), 128) },
             .f256 => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 256) },
             .f256_pair => .{ .x = ceilDiv(tiles, 2), .y = ceilDiv(@intCast(m), 256) },
@@ -285,11 +294,16 @@ test "nvfp4_fp8 chooses pipelined A-in-LDS and BN=64 DTVB across all row counts"
     try std.testing.expectEqual(Kind.f256_pair, choose(192, .swiglu));
     try std.testing.expectEqual(Kind.f128, choose(240, .bf16));
     try std.testing.expectEqual(Kind.f128_pair, choose(256, .swiglu));
+    try std.testing.expectEqual(Kind.f128_w32, chooseFor(65, .bf16, 544));
+    try std.testing.expectEqual(Kind.f128_w32, chooseFor(192, .bf16, 544));
+    try std.testing.expectEqual(Kind.f96, chooseFor(96, .f32, 12628));
+    try std.testing.expectEqual(Kind.f128, chooseFor(256, .bf16, 544));
     try std.testing.expectEqual(Kind.f16_b256, chooseBlk256(16));
     try std.testing.expectEqual(Kind.f32_b256, chooseBlk256(32));
     try std.testing.expectEqual(Kind.f64_b256, chooseBlk256(64));
     try std.testing.expectEqual(Kind.f128_b256, chooseBlk256(96));
     try std.testing.expectEqual(Kind.f128_b256, chooseBlk256(128));
+    try std.testing.expectEqual(Kind.f128_b256, chooseBlk256(160));
     try std.testing.expectEqual(Kind.f128_b256_w64, chooseBlk256(192));
     try std.testing.expectEqual(Kind.f128_b256_w64, chooseBlk256(256));
 }
