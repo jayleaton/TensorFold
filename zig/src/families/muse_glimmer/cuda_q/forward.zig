@@ -414,7 +414,10 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             ld = .{ 2 * qw, 2 * kvw, 2 * kvw, 2 * qw };
             at = .{ x.wide, x.att, x.att + kvw * 2, x.wide + qw * 2 };
         } else if (one) |f| {
-            try p.attnProject(f, true, x.x, x.wide, rows);
+            if (k.attn4.takes(true) and f == .nvfp4 and kern.W4a4.eligible2(f.nvfp4) and k.w4a4 != null) {
+                if (!pre_q2) try k.w4a4.?.quantize2(s, x.x, c.hidden, c.hidden, rows, x.q4_codes, x.q4_scales, x.q4_inv);
+                try k.w4a4.?.rows2Pre(s, f.nvfp4, x.q4_codes, x.q4_scales, x.q4_inv, f.nvfp4.scale, x.wide, rows);
+            } else try p.project(f, x.x, x.wide, rows);
             ld = @splat(qkvg_w);
             at = .{ x.wide, x.wide + 2 * qw * 2, x.wide + (2 * qw + kvw) * 2, x.wide + qw * 2 };
         } else {
@@ -511,14 +514,19 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
                 if (!d4) try p.project(l.mlp_down, x.y, x.o, rows);
             }
         } else try p.mlpW4a16(l, mg, mu, rows);
-        // Post-FFN norm, residual add, and next input (or final) norm; fuse next two-term [q | gate] quant when active.
+        // Post-FFN norm, residual add, and next input (or final) norm; fuse next two-term attention quant when active.
         const next_norm = if (li + 1 < w.layers.len) w.layers[li + 1].input_norm else w.final_norm_scaled;
         const next_qg = if (li + 1 < w.layers.len and prompt and k.attn4.splits() and k.w4a4 != null) blk: {
             const nl = w.layers[li + 1];
             break :blk nl.qg != null and nl.kv != null and nl.qg.? == .nvfp4 and kern.W4a4.eligible2(nl.qg.?.nvfp4);
         } else false;
-        if (next_qg) {
-            try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.h, x.x, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
+        const next_qkvg = if (li + 1 < w.layers.len and prompt and !next_qg and !k.attn4.splits() and k.attn4.takes(true) and k.w4a4 != null) blk: {
+            const nl = w.layers[li + 1];
+            break :blk nl.qkvg != null and nl.qkvg.? == .nvfp4 and kern.W4a4.eligible2(nl.qkvg.?.nvfp4);
+        } else false;
+        if (next_qg or next_qkvg) {
+            const y_out: ?u64 = if (next_qg) x.x else null;
+            try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.h, y_out, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
             pre_q2 = true;
         } else {
             try k.norms.rmsAddRmsH(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.x, null, rows, c.hidden, cfg.rms_norm_eps);

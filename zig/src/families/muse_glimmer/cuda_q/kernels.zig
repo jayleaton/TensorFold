@@ -247,21 +247,21 @@ test "prompt FFN: two-term by default, --precision over the environment, unset d
 pub const Down4 = enum(u32) { off, one, two };
 /// TF_MG_MLP4: W4A4 prompt MLPs; W4A4 gate|up on all rows, W4A16 down; W4A16; or two-term prompt gate|up (default).
 pub const Mlp4 = enum(u32) { prompt, gate_up, off, two };
-/// Prompt attention mode: --precision keeps W4A16; otherwise unset TF_MG_ATTN4 follows two-term MLP into `qgo`.
+/// Prompt attention mode: --precision keeps W4A16; otherwise unset TF_MG_ATTN4 follows two-term MLP into `two`.
 pub fn promptAttn(precision: ?Precision, mlp4: Mlp4, attn4_env: ?u32) Attn4 {
     if (precision != null) return .off;
     if (attn4_env) |v| return @fromBackingInt(v);
-    return if (mlp4 == .two) .qgo else .off;
+    return if (mlp4 == .two) .two else .off;
 }
 
-test "prompt attention: qgo follows two-term MLP, --precision keeps W4A16" {
-    try std.testing.expectEqual(Attn4.qgo, promptAttn(null, .two, null));
+test "prompt attention: two follows two-term MLP, --precision keeps W4A16" {
+    try std.testing.expectEqual(Attn4.two, promptAttn(null, .two, null));
     try std.testing.expectEqual(Attn4.off, promptAttn(null, .prompt, null));
-    try std.testing.expectEqual(Attn4.off, promptAttn(.full, .two, @backingInt(Attn4.qgo)));
+    try std.testing.expectEqual(Attn4.off, promptAttn(.full, .two, @backingInt(Attn4.two)));
     try std.testing.expectEqual(Attn4.off, promptAttn(.checkpoint, .two, null));
     try std.testing.expectEqual(Attn4.off, promptAttn(null, .two, @backingInt(Attn4.off)));
     try std.testing.expect(Attn4.qgo.splits() and Attn4.qg.splits() and !Attn4.two.splits());
-    try std.testing.expect(Attn4.qgo.takes(false) and !Attn4.qgo.takes(true));
+    try std.testing.expect(Attn4.two.takes(false) and Attn4.two.takes(true) and Attn4.qgo.takes(false) and !Attn4.qgo.takes(true));
 }
 
 /// TF_MG_ATTN4: prompt attention on W4A16, two (qkvg+o), qkvg, o, qg (q|gate W4A4 + k|v W4A16), or qgo (qg + o).
@@ -433,7 +433,7 @@ pub const W4a4 = struct {
             try productTile(s, q.gemm2_swiglu_d64, 64, 256, smem2_d64, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, true);
         } else if (rows <= 256) {
             try productTile(s, q.gemm2_swiglu_d256, 256, 256, smem2_d256, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, true);
-        } else try productEx(s, q.gemm2_swiglu, threads2, smem2, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, false);
+        } else try productEx(s, q.gemm2_swiglu, threads2, smem2, 64, 16, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, false);
     }
 
     /// One-pass two-term per-token quant using precomputed bit-exact row_amax (uint32_t order-preserving abs max).
@@ -463,7 +463,7 @@ pub const W4a4 = struct {
         a.add(up.scales);
         a.add(up.scale);
         a.add(y);
-        for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, band) }) |v| a.add(int(v));
+        for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, 16) }) |v| a.add(int(v));
         a.add(row_amax);
         try goDep(q.gemm2_swiglu_amax, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, threads2, smem2, &a, false);
     }
@@ -478,7 +478,7 @@ pub const W4a4 = struct {
         a.add(up.scale);
         for ([_]u64{ codes_out, scales_out }) |v| a.add(v);
         a.add(g_out);
-        for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, band) }) |v| a.add(int(v));
+        for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, 16) }) |v| a.add(int(v));
         try goDep(q.gemm2_swiglu_q2, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, threads2, smem2, &a, false);
     }
 
