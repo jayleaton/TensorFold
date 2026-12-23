@@ -72,6 +72,7 @@ pub const Kind = enum {
     f32_b256,
     f64_b256,
     f128_b256,
+    f128_b256_w64,
 };
 
 /// Picks pipelined 128-K A-in-LDS for M<=32 and 65..96, and 128-K/sync BN=64 DTVB for 33..64, 97..128, and >128.
@@ -85,12 +86,13 @@ pub fn choose(m: usize, epi: Epi) Kind {
     return if (pair) .f256_pair else .f256;
 }
 
-/// Picks block-256 activation-scaled FP8 WMMA kernel (zero-spill DTVB for M > 32).
+/// Picks block-256 activation-scaled FP8 WMMA kernel (BN=32 256-K/sync for 65..128, BN=64 for >128).
 pub fn chooseBlk256(m: usize) Kind {
     if (m <= 16) return .f16_b256;
     if (m <= 32) return .f32_b256;
     if (m <= 64) return .f64_b256;
-    return .f128_b256;
+    if (m <= 128) return .f128_b256;
+    return .f128_b256_w64;
 }
 
 pub const Kernels = struct {
@@ -121,6 +123,7 @@ pub const Kernels = struct {
                 .f32_b256 = try mod.function("tf_nv4_f32_b256"),
                 .f64_b256 = try mod.function("tf_nv4_f64_b256"),
                 .f128_b256 = try mod.function("tf_nv4_f128_b256"),
+                .f128_b256_w64 = try mod.function("tf_nv4_f128_b256_w64"),
             }),
             .col_fold_fn = try mod.function("tf_nv4_col_fold"),
             .quant_x_fn = try mod.function("tf_nv4_quant_x"),
@@ -184,7 +187,8 @@ pub const Kernels = struct {
             .f16_b256 => .{ .x = ceilDiv(tiles, 8) * ceilDiv(@intCast(m), 16) },
             .f32_b256 => .{ .x = ceilDiv(tiles, 8) * ceilDiv(@intCast(m), 32) },
             .f64_b256 => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 64) },
-            .f128_b256 => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 128) },
+            .f128_b256 => .{ .x = ceilDiv(tiles, 2), .y = ceilDiv(@intCast(m), 128) },
+            .f128_b256_w64 => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 128) },
             else => unreachable,
         };
         try go_(r, k.fns.get(kind), g, .{ .x = 256 }, s, &la);
@@ -286,8 +290,8 @@ test "nvfp4_fp8 chooses pipelined A-in-LDS and BN=64 DTVB across all row counts"
     try std.testing.expectEqual(Kind.f64_b256, chooseBlk256(64));
     try std.testing.expectEqual(Kind.f128_b256, chooseBlk256(96));
     try std.testing.expectEqual(Kind.f128_b256, chooseBlk256(128));
-    try std.testing.expectEqual(Kind.f128_b256, chooseBlk256(192));
-    try std.testing.expectEqual(Kind.f128_b256, chooseBlk256(256));
+    try std.testing.expectEqual(Kind.f128_b256_w64, chooseBlk256(192));
+    try std.testing.expectEqual(Kind.f128_b256_w64, chooseBlk256(256));
 }
 
 test "nvfp4_fp8 refuses missing column folds and invalid shapes" {
