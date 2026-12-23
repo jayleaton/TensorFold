@@ -93,8 +93,18 @@ const Pass = struct {
         };
         if (p.prompt) {
             const off = p.chains[0].slot * ring * m.w.kv_width * 2;
-            if (gate) |g| return p.k.win.promptGqaGate(p.s, x.q, m.ringOf(idx, false) + off, m.ringOf(idx, true) + off, g, gate_ld, x.y, p.chains[0].p0, p.rows, w);
-            return p.k.win.prompt(p.s, x.q, m.ringOf(idx, false) + off, m.ringOf(idx, true) + off, x.att, p.chains[0].p0, p.rows, w);
+            const kr = m.ringOf(idx, false) + off;
+            const vr = m.ringOf(idx, true) + off;
+            if (m.kv_fmt == .fp8_wht) {
+                const need = @TypeOf(p.k.kv8).wattnScratchBytes(p.chains[0].p0, p.rows, c.sliding_window, m.w.kv_heads);
+                const have = (prompt_rows + 127) / 128 * 128 * m.w.inter;
+                if (need <= have) {
+                    if (gate) |g| return p.k.kv8.wattnGateFp8(p.s, x.q, kr, vr, x.q4_codes, g, gate_ld, x.y, p.chains[0].p0, p.rows, m.w.q_heads, m.w.kv_heads, c.sliding_window, ring);
+                    return p.k.kv8.wattnFp8(p.s, x.q, kr, vr, x.q4_codes, x.att, p.chains[0].p0, p.rows, m.w.q_heads, m.w.kv_heads, c.sliding_window, ring);
+                }
+            }
+            if (gate) |g| return p.k.win.promptGqaGate(p.s, x.q, kr, vr, g, gate_ld, x.y, p.chains[0].p0, p.rows, w);
+            return p.k.win.prompt(p.s, x.q, kr, vr, x.att, p.chains[0].p0, p.rows, w);
         }
         try p.k.win.decode(p.s, x.q, m.ringOf(idx, false), m.ringOf(idx, true), x.att, x.pos, x.slot, w, 0, p.rows);
     }

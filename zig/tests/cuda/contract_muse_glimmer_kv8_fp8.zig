@@ -6,6 +6,7 @@ const check = @import("check.zig");
 const rig_ = @import("contract_rig.zig");
 const ref = @import("contract_muse_glimmer_kv8_ref.zig");
 const fp8_ref = @import("contract_muse_glimmer_kv8_fp8_ref.zig");
+const wattn_fp8 = @import("contract_muse_glimmer_wattn_fp8.zig");
 
 const c = core.contract.spec;
 const g = core.contract.gates;
@@ -309,6 +310,7 @@ pub const Set = struct {
     qk: [2]fp8_ref.QkKvFp8Case = undefined,
     pattn: [4]PattnFp8Wht = undefined,
     dec: [2]DecodeFp8Wht = undefined,
+    wattn: [4]wattn_fp8.WattnFp8Wht = undefined,
     used: bool = false,
 
     pub fn add(self: *Set, gpu: check.Gpu, s: cuda.Stream, mod: cuda.Module, merge_fn: cuda.Function, kernels: *std.ArrayList(g.Kernel)) !void {
@@ -319,6 +321,9 @@ pub const Set = struct {
         const pattn_g_fn = try mod.function("tf_mg_pattn_gqa_128_fp8_wht_gate");
         try pattn_g_fn.allowDynamicShared(pattn_fp8_smem);
         const chunk_fn = try mod.function("tf_mg_attn_chunk_segs_fp8");
+        const wprep_fn = try mod.function("tf_mg_wattn_prep_kv_fp8");
+        const wattn_fn = try mod.function("tf_mg_wattn_gqa_128_fp8_wht");
+        const wattn_g_fn = try mod.function("tf_mg_wattn_gqa_128_fp8_wht_gate");
         for (&self.qk, 0..) |*x, i| {
             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .fn_k = qk_fn, .control = i == 1 };
             try kernels.append(gpu.gpa, x.kernel());
@@ -337,6 +342,16 @@ pub const Set = struct {
             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .chunk_fn = chunk_fn, .merge_fn = merge_fn, .control = i == 1 };
             try kernels.append(gpu.gpa, x.kernel());
         }
+        const wcfgs = [4]struct { cuda.Function, bool, bool }{
+            .{ wattn_fn, false, false },
+            .{ wattn_fn, false, true },
+            .{ wattn_g_fn, true, false },
+            .{ wattn_g_fn, true, true },
+        };
+        for (&self.wattn, wcfgs) |*x, cfg| {
+            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .prep_fn = wprep_fn, .fn_k = cfg[0], .gated = cfg[1], .control = cfg[2] };
+            try kernels.append(gpu.gpa, x.kernel());
+        }
         self.used = true;
     }
 
@@ -345,6 +360,7 @@ pub const Set = struct {
             for (&self.qk) |*x| x.deinit();
             for (&self.pattn) |*x| x.deinit();
             for (&self.dec) |*x| x.deinit();
+            for (&self.wattn) |*x| x.deinit();
         }
     }
 };

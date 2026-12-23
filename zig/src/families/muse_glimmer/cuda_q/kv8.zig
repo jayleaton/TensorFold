@@ -16,6 +16,10 @@ pub const pattn_smem: u32 = 4 * (64 * 128 + 64 * 4);
 pub const pattn_fp8_rows: usize = 32;
 pub const pattn_fp8_threads: usize = 256;
 pub const pattn_fp8_smem: u32 = (6144 + 64 + 1) * 16; // 99344 bytes (fits 99 KiB opt-in on sm_89/120/121)
+pub const wattn_fp8_bk: usize = 64;
+pub const wattn_fp8_rows: usize = 16;
+pub const wattn_fp8_threads: usize = 128;
+pub const wattn_fp8_smem: u32 = 4 * 512 * 16; // 32768 bytes (K0, V0, K1, V1 -> 3 blocks/SM)
 pub const scale: f32 = 1.0 / @sqrt(@as(f32, c.head_dim));
 
 /// TF_MG_CUDA_KV: global NoPE KV cache format on CUDA (default fp8_wht on sm_89+, i8_wht on sm_80/86).
@@ -65,6 +69,9 @@ pub const Kv8 = struct {
     pattn_fp8: Function,
     pattn_fp8_gate: Function,
     chunk_fp8: Function,
+    wattn_prep_fp8: Function,
+    wattn_fp8: Function,
+    wattn_fp8_gate: Function,
 
     pub fn load(d: *const cuda.Driver) !Kv8 {
         var mod = try cuda.Module.load(d, cuda.kernels.muse_glimmer_kv8);
@@ -80,6 +87,9 @@ pub const Kv8 = struct {
             .pattn_fp8 = try mod.function("tf_mg_pattn_gqa_128_fp8_wht"),
             .pattn_fp8_gate = try mod.function("tf_mg_pattn_gqa_128_fp8_wht_gate"),
             .chunk_fp8 = try mod.function("tf_mg_attn_chunk_segs_fp8"),
+            .wattn_prep_fp8 = try mod.function("tf_mg_wattn_prep_kv_fp8"),
+            .wattn_fp8 = try mod.function("tf_mg_wattn_gqa_128_fp8_wht"),
+            .wattn_fp8_gate = try mod.function("tf_mg_wattn_gqa_128_fp8_wht_gate"),
         };
         try k.pattn.allowDynamicShared(pattn_smem);
         try k.pattn_gate.allowDynamicShared(pattn_smem);
@@ -213,6 +223,55 @@ pub const Kv8 = struct {
         for ([_]usize{ h, hk, g, page, nch }) |v| b.add(int(v));
         try go(k.merge, s, .{ rows, hk, 1 }, 256, 0, &b, false);
     }
+
+    pub fn wattnTiles(p0: usize, rows: usize, win: usize) struct { k0: usize, k_min: usize, n_tiles: usize } {
+        const k_min: usize = if (win > 0 and p0 + 1 > win) p0 + 1 - win else 0;
+        const k0 = (k_min / wattn_fp8_bk) * wattn_fp8_bk;
+        const n_valid = (p0 + rows) - k0;
+        return .{ .k0 = k0, .k_min = k_min, .n_tiles = (n_valid + wattn_fp8_bk - 1) / wattn_fp8_bk };
+    }
+
+    pub fn wattnScratchBytes(p0: usize, rows: usize, win: usize, hk: usize) usize {
+        const t = wattnTiles(p0, rows, win);
+        return t.n_tiles * hk * (2 * wattn_fp8_bk * c.head_dim + 8);
+    }
+
+    fn wattnPrepFp8(k: *const Kv8, s: Stream, kr: u64, vr: u64, kv_buf: u64, k0: usize, k_min: usize, k_end: usize, n_tiles: usize, hk: usize, ring_len: usize) !void {
+        var a: Args = .{};
+        for ([_]u64{ kr, vr, kv_buf }) |v| a.add(v);
+        for ([_]usize{ k0, k_min, k_end, n_tiles, hk, ring_len }) |v| a.add(int(v));
+        try go(k.wattn_prep_fp8, s, .{ n_tiles, hk, 1 }, wattn_fp8_threads, 0, &a, false);
+    }
+
+    /// Sliding-window prefill GQA attention over bf16 ring via transient FP8 E4M3 WHT tiles (sm_89+).
+    pub fn wattnFp8(k: *const Kv8, s: Stream, q: u64, kr: u64, vr: u64, kv_buf: u64, out: u64, p0: usize, rows: usize, h: usize, hk: usize, win: usize, ring_len: usize) !void {
+        if (rows == 0) return;
+        const t = wattnTiles(p0, rows, win);
+        try k.wattnPrepFp8(s, kr, vr, kv_buf, t.k0, t.k_min, p0 + rows, t.n_tiles, hk, ring_len);
+        const g = h / hk;
+        var a: Args = .{};
+        for ([_]u64{ q, kv_buf, out }) |v| a.add(v);
+        for ([_]usize{ p0, rows, h, hk, g }) |v| a.add(int(v));
+        a.add(scale);
+        for ([_]usize{ win, t.k0, t.n_tiles }) |v| a.add(int(v));
+        try go(k.wattn_fp8, s, .{ (rows + wattn_fp8_rows - 1) / wattn_fp8_rows, hk * (g / pattn_heads), 1 }, wattn_fp8_threads, wattn_fp8_smem, &a, false);
+    }
+
+    /// Sliding-window prefill GQA attention over bf16 ring via transient FP8 E4M3 WHT tiles with sigmoid gate (sm_89+).
+    pub fn wattnGateFp8(k: *const Kv8, s: Stream, q: u64, kr: u64, vr: u64, kv_buf: u64, gate: u64, gate_ld: usize, out: u64, p0: usize, rows: usize, h: usize, hk: usize, win: usize, ring_len: usize) !void {
+        if (rows == 0) return;
+        const t = wattnTiles(p0, rows, win);
+        try k.wattnPrepFp8(s, kr, vr, kv_buf, t.k0, t.k_min, p0 + rows, t.n_tiles, hk, ring_len);
+        const g = h / hk;
+        var a: Args = .{};
+        for ([_]u64{ q, kv_buf, gate }) |v| a.add(v);
+        a.add(int(gate_ld));
+        a.add(out);
+        for ([_]usize{ p0, rows, h, hk, g }) |v| a.add(int(v));
+        a.add(scale);
+        for ([_]usize{ win, t.k0, t.n_tiles }) |v| a.add(int(v));
+        try go(k.wattn_fp8_gate, s, .{ (rows + wattn_fp8_rows - 1) / wattn_fp8_rows, hk * (g / pattn_heads), 1 }, wattn_fp8_threads, wattn_fp8_smem, &a, false);
+    }
 };
 
 test "kv8 format default, shared bytes, and AttnSegsI8 ABI size" {
@@ -225,5 +284,6 @@ test "kv8 format default, shared bytes, and AttnSegsI8 ABI size" {
     try std.testing.expectEqual(KvFmt.fp8_wht, selectKvFmt(2, 121));
     try std.testing.expectEqual(@as(u32, 33792), pattn_smem);
     try std.testing.expectEqual(@as(u32, 99344), pattn_fp8_smem);
+    try std.testing.expectEqual(@as(u32, 32768), wattn_fp8_smem);
     try std.testing.expectEqual(@as(usize, 432), @sizeOf(AttnSegsI8));
 }
