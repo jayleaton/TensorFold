@@ -55,7 +55,7 @@ fn maxNan(a: f32, b: f32) f32 {
 const mags = [8]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 };
 
 /// tf_mg4::block4f on 16 floats: its e4m3 scale byte and 8 code bytes; `res`: f becomes f minus the decoded codes.
-fn block4f(f: *[16]f32, gs: f32, res: bool, codes: *[8]u8) u8 {
+pub fn block4f(f: *[16]f32, gs: f32, res: bool, codes: *[8]u8) u8 {
     var amax: f32 = 0;
     for (f) |v| amax = maxNan(amax, @abs(v));
     const sc = blockScale(amax, gs);

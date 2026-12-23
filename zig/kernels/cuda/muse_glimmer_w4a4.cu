@@ -280,6 +280,17 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
     tf_mg4::gemm<tf_mg4::Pair2, tf_mg4::SWIGLU, false, true>(TF_MG4_PASS, row_amax);
 }
 
+#define TF_MG4_Q2_ARGS                                                                                                \
+    const uint8_t *__restrict__ codes, const uint8_t *__restrict__ xs, const float *__restrict__ inv,                 \
+        const uint32_t *__restrict__ w, const uint8_t *__restrict__ ws, float alpha, const uint32_t *__restrict__ w2, \
+        const uint8_t *__restrict__ ws2, float alpha2, uint8_t *__restrict__ codes_out,                               \
+        uint8_t *__restrict__ scales_out, float g_out, int M, int N, int K, int group
+#define TF_MG4_Q2_PASS codes, xs, inv, w, ws, alpha, w2, ws2, alpha2, codes_out, scales_out, g_out, M, N, K, group
+
+extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2) tf_mg4_gemm2_swiglu_q2(TF_MG4_Q2_ARGS) {
+    tf_mg4::gemm_swiglu_q2<tf_mg4::Pair2, false>(TF_MG4_Q2_PASS);
+}
+
 // The gate-3 baselines: the same GEMMs with B fragments by frag_b1; the contract wants every output byte equal.
 #define TF_MG4_B1(name, G, OUT, B)                                                              \
     extern "C" __global__ void __launch_bounds__(tf_mg4::G::THREADS, B) name(TF_MG4_ARGS) { \
@@ -294,4 +305,7 @@ TF_MG4_B1(tf_mg4_gemm2_swiglu_b1, Pair2, SWIGLU, 2)
 extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
     tf_mg4_gemm2_swiglu_amax_b1(TF_MG4_ARGS, uint32_t* __restrict__ row_amax) {
     tf_mg4::gemm<tf_mg4::Pair2, tf_mg4::SWIGLU, true, true>(TF_MG4_PASS, row_amax);
+}
+extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2) tf_mg4_gemm2_swiglu_q2_b1(TF_MG4_Q2_ARGS) {
+    tf_mg4::gemm_swiglu_q2<tf_mg4::Pair2, true>(TF_MG4_Q2_PASS);
 }

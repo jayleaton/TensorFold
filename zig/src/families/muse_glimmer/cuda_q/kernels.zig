@@ -233,19 +233,14 @@ pub fn promptFfn(precision: ?Precision, mlp4_env: ?u32, down4_env: ?u32) struct 
 
 test "prompt FFN: two-term by default, --precision over the environment, unset down follows gate|up" {
     const two = promptFfn(null, null, null);
-    try std.testing.expectEqual(Mlp4.two, two.mlp4);
-    try std.testing.expectEqual(Down4.two, two.down4);
+    try std.testing.expect(two.mlp4 == .two and two.down4 == .two);
     const ck = promptFfn(.checkpoint, @backingInt(Mlp4.two), @backingInt(Down4.two));
-    try std.testing.expectEqual(Mlp4.prompt, ck.mlp4);
-    try std.testing.expectEqual(Down4.off, ck.down4);
+    try std.testing.expect(ck.mlp4 == .prompt and ck.down4 == .off);
     const full = promptFfn(.full, null, null);
-    try std.testing.expectEqual(Mlp4.off, full.mlp4);
-    try std.testing.expectEqual(Down4.off, full.down4);
-    const one = promptFfn(null, @backingInt(Mlp4.prompt), null);
-    try std.testing.expectEqual(Down4.off, one.down4);
+    try std.testing.expect(full.mlp4 == .off and full.down4 == .off);
+    try std.testing.expectEqual(Down4.off, promptFfn(null, @backingInt(Mlp4.prompt), null).down4);
     const off_two = promptFfn(null, @backingInt(Mlp4.off), @backingInt(Down4.two));
-    try std.testing.expectEqual(Mlp4.off, off_two.mlp4);
-    try std.testing.expectEqual(Down4.two, off_two.down4);
+    try std.testing.expect(off_two.mlp4 == .off and off_two.down4 == .two);
 }
 
 /// TF_MG_DOWN4: prompt down on W4A16, one-term per-token or two-term (hi + lo) W4A4 rows (default with MLP4 two).
@@ -297,6 +292,7 @@ pub const W4a4 = struct {
     gemm_swiglu_decode: Function,
     gemm2_swiglu: Function,
     gemm2_swiglu_amax: Function,
+    gemm2_swiglu_q2: Function,
     gemm2_swiglu_d16: Function,
     gemm2_swiglu_d64: Function,
     gemm2_swiglu_d256: Function,
@@ -357,6 +353,7 @@ pub const W4a4 = struct {
             .gemm_swiglu_decode = try mod.function("tf_mg4_gemm_swiglu_decode"),
             .gemm2_swiglu = try mod.function("tf_mg4_gemm2_swiglu"),
             .gemm2_swiglu_amax = try mod.function("tf_mg4_gemm2_swiglu_amax"),
+            .gemm2_swiglu_q2 = try mod.function("tf_mg4_gemm2_swiglu_q2"),
             .gemm2_swiglu_d16 = try mod.function("tf_mg4_gemm2_swiglu_d16"),
             .gemm2_swiglu_d64 = try mod.function("tf_mg4_gemm2_swiglu_d64"),
             .gemm2_swiglu_d256 = try mod.function("tf_mg4_gemm2_swiglu_d256"),
@@ -373,6 +370,7 @@ pub const W4a4 = struct {
         try q.gemm_swiglu_decode.allowDynamicShared(smem_decode);
         try q.gemm2_swiglu.allowDynamicShared(smem2);
         try q.gemm2_swiglu_amax.allowDynamicShared(smem2);
+        try q.gemm2_swiglu_q2.allowDynamicShared(smem2);
         try q.gemm2_swiglu_d16.allowDynamicShared(smem2_d16);
         try q.gemm2_swiglu_d64.allowDynamicShared(smem2_d64);
         try q.gemm2_swiglu_d256.allowDynamicShared(smem2_d256);
@@ -470,6 +468,20 @@ pub const W4a4 = struct {
         try goDep(q.gemm2_swiglu_amax, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, threads2, smem2, &a, false);
     }
 
+    /// gateUp2Rows quantized directly into two-term NVFP4 tiles (codes_out, scales_out) under static scale g_out.
+    pub fn gateUp2RowsQ2(q: *const W4a4, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, codes_out: u64, scales_out: u64, g_out: f32, codes: u64, sf: u64, inv: u64, rows: usize) !void {
+        const rows_t = (rows + bm - 1) / bm;
+        var a: Args = .{};
+        for ([_]u64{ codes, sf, inv, gate.codes, gate.scales }) |v| a.add(v);
+        a.add(gate.scale);
+        for ([_]u64{ up.codes, up.scales }) |v| a.add(v);
+        a.add(up.scale);
+        for ([_]u64{ codes_out, scales_out }) |v| a.add(v);
+        a.add(g_out);
+        for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, band) }) |v| a.add(int(v));
+        try goDep(q.gemm2_swiglu_q2, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, threads2, smem2, &a, false);
+    }
+
     /// norms.addRmsH (f32 weights) and quantize2 of its output in one launch, the same bytes; y stored unless null.
     pub fn addRmsQuant2(q: *const W4a4, s: Stream, x: u64, r: u64, w: u64, h: u64, y: ?u64, rows: usize, width: usize, eps: f32, codes: u64, sf: u64, inv: u64) !void {
         if (width % 64 != 0 or width > 8192) return error.RowShape;
@@ -497,10 +509,7 @@ pub const W4a4 = struct {
         try goDep(q.rms_add_rms_quant2, s, .{ rows, 1, 1 }, 256, 0, &a, true);
     }
 
-    /// x [rows, k] bf16 to NVFP4 codes and e4m3 scales in the GEMMs' 128-row tiles, and (token) fp32 inv [rows].
-    fn quantize(q: *const W4a4, s: Stream, scales: Scales, x: u64, rows: usize, k: usize, act: f32, codes: u64, sf: u64, inv: u64) !void {
-        return q.quantizeDep(s, scales, x, rows, k, act, codes, sf, inv, false);
-    }
+    fn quantize(q: *const W4a4, s: Stream, scales: Scales, x: u64, rows: usize, k: usize, act: f32, codes: u64, sf: u64, inv: u64) !void { return q.quantizeDep(s, scales, x, rows, k, act, codes, sf, inv, false); }
 
     fn quantizeDep(q: *const W4a4, s: Stream, scales: Scales, x: u64, rows: usize, k: usize, act: f32, codes: u64, sf: u64, inv: u64, pdl: bool) !void {
         var a: Args = .{};
@@ -525,18 +534,9 @@ pub const W4a4 = struct {
         }
     }
 
-    /// One GEMM launch over row tiles x column tiles of `cols` outputs (SwiGLU: gate and up features each).
-    fn product(s: Stream, f: Function, shared_bytes: u32, cols: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize) !void {
-        return productTile(s, f, bm, threads, shared_bytes, cols, band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, false);
-    }
-
-    fn productDep(s: Stream, f: Function, shared_bytes: u32, cols: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
-        return productTile(s, f, bm, threads, shared_bytes, cols, band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, pdl);
-    }
-
-    fn productEx(s: Stream, f: Function, block_threads: usize, shared_bytes: u32, cols: usize, grp_band: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
-        return productTile(s, f, bm, block_threads, shared_bytes, cols, grp_band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, pdl);
-    }
+    fn product(s: Stream, f: Function, shared_bytes: u32, cols: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize) !void { return productTile(s, f, bm, threads, shared_bytes, cols, band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, false); }
+    fn productDep(s: Stream, f: Function, shared_bytes: u32, cols: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void { return productTile(s, f, bm, threads, shared_bytes, cols, band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, pdl); }
+    fn productEx(s: Stream, f: Function, block_threads: usize, shared_bytes: u32, cols: usize, grp_band: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void { return productTile(s, f, bm, block_threads, shared_bytes, cols, grp_band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, pdl); }
 
     /// One launch over `bm_t`-row tiles x `cols`-output tiles, `grp_band` row tiles a raster band.
     fn productTile(s: Stream, f: Function, bm_t: usize, block_threads: usize, shared_bytes: u32, cols: usize, grp_band: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {

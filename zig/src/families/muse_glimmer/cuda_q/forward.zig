@@ -473,10 +473,19 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         // SwiGLU MLP + post-FFN centered RMSNorm (eps=1e-8) (2-way fused on NVFP4 decode; W4A4 as trained on prompts)
         const w4a4 = if (mlp4) mlpW4a4(l) else null;
         if (two) |gu| {
-            // prompt rows: gate|up + SwiGLU + row_amax (x.xs scratch) -> 1-pass two-term down; decode: 1-row tiles
+            // prompt rows: gate|up + SwiGLU directly quantized into x.y two-term NVFP4 tiles (zero BF16 y DRAM).
             if (prompt and k.down4 == .two and l.mlp_down == .nvfp4 and kern.W4a4.eligible2(l.mlp_down.nvfp4)) {
-                try k.w4a4.?.gateUp2RowsAmax(m.d, s, gu[0], gu[1], x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, rows);
-                try k.w4a4.?.rows2Amax(s, l.mlp_down.nvfp4, x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
+                const dw = l.mlp_down.nvfp4;
+                if (dw.act > 0) {
+                    const rows_128 = (rows + 127) / 128 * 128;
+                    const q2_codes = x.y;
+                    const q2_scales = x.y + rows_128 * dw.k;
+                    try k.w4a4.?.gateUp2RowsQ2(s, gu[0], gu[1], q2_codes, q2_scales, 1.0 / dw.act, x.q4_codes, x.q4_scales, x.q4_inv, rows);
+                    try k.w4a4.?.rows2Pre(s, dw, q2_codes, q2_scales, 0, dw.scale * dw.act, x.o, rows);
+                } else {
+                    try k.w4a4.?.gateUp2RowsAmax(m.d, s, gu[0], gu[1], x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, rows);
+                    try k.w4a4.?.rows2Amax(s, dw, x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
+                }
             } else {
                 try k.w4a4.?.gateUp2Rows(s, gu[0], gu[1], x.y, x.q4_codes, x.q4_scales, x.q4_inv, rows);
                 try p.mlpDown(l, rows);

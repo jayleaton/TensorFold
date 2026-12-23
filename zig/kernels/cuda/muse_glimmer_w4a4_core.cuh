@@ -464,6 +464,80 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
     }
 }
 
+// SwiGLU epilogue quantized directly into Pair2 (rt, kg) two-term NVFP4 tiles (hi + lo) under static scale g_out.
+template <class G, bool B1 = false>
+__device__ __forceinline__ void gemm_swiglu_q2(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                               const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                               const uint8_t* __restrict__ ws, float alpha,
+                                               const uint32_t* __restrict__ w2, const uint8_t* __restrict__ ws2,
+                                               float alpha2, uint8_t* __restrict__ codes_out,
+                                               uint8_t* __restrict__ scales_out, float g_out, int M, int N, int K,
+                                               int group) {
+    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, WN = G::WN, MT = G::MT, NT = G::NT, NB = G::NB;
+    static_assert(BM == 128 && BN == 128 && WM == 1 && WN == 8 && NT == 2 && NB == 2, "SWIGLU_Q2 targets Pair2");
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+    constexpr int TN = BN / 2;
+    const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, BM, TN, group);
+    const int m0 = at.x, n0 = at.y;
+    float acc[MT][NT][4];
+    if (!Mainloop<G, SWIGLU_Q2, B1>::run(Operands{codes, xs, w, ws, w2, ws2, M, N, K}, m0, n0, acc)) return;
+    asm volatile("bar.sync 1, 256;\n" ::: "memory");
+    extern __shared__ __align__(128) unsigned char smem_raw[];
+    uint32_t (*s_bf16)[36] = reinterpret_cast<uint32_t (*)[36]>(smem_raw);
+    const int col_base = (G::template frag<SWIGLU_Q2>(warp, 0) % (NB * 4)) * 4 + t;
+#pragma unroll
+    for (int i = 0; i < MT; ++i) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int r_loc = i * 16 + g + h * 8;
+            const int row = m0 + r_loc;
+            uint32_t out2 = 0u;
+            if (row < M && n0 + col_base * 2 < N) {
+                const float iv = inv ? inv[row] : 1.0f;
+                float v[2];
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const float gt = __bfloat162float(__float2bfloat16_rn(acc[i][0][2 * h + e] * alpha * iv));
+                    const float u = __bfloat162float(__float2bfloat16_rn(acc[i][1][2 * h + e] * alpha2 * iv));
+                    v[e] = __fmul_rn(__fmul_rn(gt, tf_common::sigmoid_rn(gt)), u);
+                }
+                const __nv_bfloat162 b2 = __floats2bfloat162_rn(v[0], v[1]);
+                out2 = *reinterpret_cast<const uint32_t*>(&b2);
+            }
+            s_bf16[r_loc][col_base] = out2;
+        }
+    }
+    asm volatile("bar.sync 1, 256;\n" ::: "memory");
+    const int rt = m0 >> 7, kg = n0 >> 6, kg_total = N >> 6;
+    const size_t tile_hi = (static_cast<size_t>(rt) * (2 * kg_total) + 2 * kg) * 128;
+    const size_t tile_lo = tile_hi + 128;
+#pragma unroll
+    for (int rep = 0; rep < 2; ++rep) {
+        const int b = tid + rep * 256;
+        const int r_loc = b >> 2, c = b & 3;
+        const int row = m0 + r_loc;
+        const int ch = mma4::chunk<mma4::A4>(r_loc, c >> 1);
+        const int word_idx = ch * 2 + (c & 1);
+        uint2 q0 = make_uint2(0u, 0u), q1 = make_uint2(0u, 0u);
+        uint32_t sf0 = 0u, sf1 = 0u;
+        if (row < M) {
+            float f[16];
+            const uint4* p4 = reinterpret_cast<const uint4*>(&s_bf16[r_loc][c * 8]);
+            unpack8(p4[0], *reinterpret_cast<float (*)[8]>(f));
+            unpack8(p4[1], *reinterpret_cast<float (*)[8]>(f + 8));
+            sf0 = block4f<true>(f, g_out, q0);
+            sf1 = block4f<false>(f, g_out, q1);
+        }
+        const size_t base_hi = tile_hi + r_loc;
+        const size_t base_lo = tile_lo + r_loc;
+        reinterpret_cast<uint2*>(codes_out + base_hi * 32)[word_idx] = q0;
+        scales_out[base_hi * 4 + c] = static_cast<uint8_t>(sf0);
+        reinterpret_cast<uint2*>(codes_out + base_lo * 32)[word_idx] = q1;
+        scales_out[base_lo * 4 + c] = static_cast<uint8_t>(sf1);
+    }
+    tf_common::pdl_launch();
+}
+
 __device__ __forceinline__ void load8w(const float* __restrict__ w, float (&v)[8]) {
     const float4 a = reinterpret_cast<const float4*>(w)[0], b = reinterpret_cast<const float4*>(w)[1];
     v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w, v[4] = b.x, v[5] = b.y, v[6] = b.z, v[7] = b.w;
