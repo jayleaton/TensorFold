@@ -190,6 +190,16 @@ pub const cuda = [_]R{
         },
     },
     .{
+        .launch = .{ .name = "muse_glimmer_draft tf_mg_draft_sel_edges", .image = "muse_glimmer_draft", .symbol = "tf_mg_draft_sel_edges", .threads = 256, .min_sm = 80 },
+        .usage = .{
+            .{ .regs = 35, .static = 25792, .bound = 256 },
+            .{ .regs = 36, .static = 25792, .bound = 256 },
+            .{ .regs = 36, .static = 25792, .bound = 256 },
+            .{ .regs = 35, .static = 25792, .bound = 256 },
+            .{ .regs = 35, .static = 25792, .bound = 256 },
+        },
+    },
+    .{
         .launch = .{ .name = "muse_glimmer tf_qk_rows_w_tree", .image = "qk_rows", .symbol = "tf_qk_rows_w_tree", .threads = 128 },
         .usage = .{
             .{ .regs = 32, .static = 0, .bound = 128 },

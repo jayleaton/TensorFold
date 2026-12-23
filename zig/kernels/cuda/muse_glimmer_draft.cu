@@ -43,3 +43,11 @@ extern "C" __global__ void __launch_bounds__(tf_mg_draft::THREADS)
     }
     *reinterpret_cast<uint4*>(Y + static_cast<size_t>(r) * width + ch) = tf_common::pack8(y);
 }
+
+extern "C" __global__ void __launch_bounds__(tf_mg_draft::THREADS)
+    tf_mg_draft_sel_edges(const int32_t* __restrict__ ids, const uint32_t* __restrict__ top_ids,
+                          const __nv_bfloat16* __restrict__ hid, const __nv_bfloat16* __restrict__ pred_cb,
+                          const __nv_bfloat16* __restrict__ succ_cb, float* __restrict__ edges, int depth, int block,
+                          int vocab) {
+    tf_mg_draft::sel_edges(ids, top_ids, hid, pred_cb, succ_cb, edges, depth, block, vocab);
+}

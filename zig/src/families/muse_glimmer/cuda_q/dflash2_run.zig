@@ -277,31 +277,34 @@ fn holdBatch(self: *Drafter, items: []const dr.Hold) !void {
     const vals = self.h_vals;
     const ids = self.h_ids;
     const hid = self.h_hid;
+    const edges = self.h_edges;
     try self.d.check(self.d.api.cuMemcpyDtoHAsync_v2(vals[0 .. n1 * 16].ptr, self.vals, n1 * 16 * 4, self.s.handle), "cuMemcpyDtoHAsync");
     try self.d.check(self.d.api.cuMemcpyDtoHAsync_v2(ids[0 .. n1 * 16].ptr, self.top_ids, n1 * 16 * 4, self.s.handle), "cuMemcpyDtoHAsync");
-    try self.d.check(self.d.api.cuMemcpyDtoHAsync_v2(hid[0 .. n1 * 256].ptr, self.hid, n1 * 256 * 2, self.s.handle), "cuMemcpyDtoHAsync");
+    if (self.tree_nodes > 0) {
+        try self.d.check(self.d.api.cuMemcpyDtoHAsync_v2(edges[0 .. n1 * 256].ptr, self.sel_edges, n1 * 256 * 4, self.s.handle), "cuMemcpyDtoHAsync");
+    } else {
+        try self.d.check(self.d.api.cuMemcpyDtoHAsync_v2(hid[0 .. n1 * 256].ptr, self.hid, n1 * 256 * 2, self.s.handle), "cuMemcpyDtoHAsync");
+    }
     try self.s.synchronize();
 
-    var hid_f32: [draft_depth * 256]f32 = undefined;
     for (items, ls[0..S], 0..) |it, l, j| {
         const off = j * draft_depth;
         l.grown = 0;
         l.greedy = it.sampling == null;
         if (it.lanes != null or self.tree_nodes > 0) {
-            const h_src = hid[off * 256 ..][0 .. draft_depth * 256];
-            for (h_src, &hid_f32) |hb, *hf| hf.* = @bitCast(@as(u32, hb) << 16);
             const cand: lanes.draft_tree.Candidates = .{
                 .topk = self.cfg.sel_top_k,
                 .rank = self.cfg.sel_rank,
-                .predecessor = self.pred_cb,
-                .successor = self.succ_cb,
+                .predecessor = &.{},
+                .successor = &.{},
                 .sampling = it.sampling,
                 .position = it.position,
                 .apart = .{
                     .ids = ids[off * 16 ..][0 .. draft_depth * 16],
                     .logits = vals[off * 16 ..][0 .. draft_depth * 16],
-                    .projected = &hid_f32,
+                    .projected = &.{},
                 },
+                .edges = edges[off * 256 ..][0 .. draft_depth * 256],
             };
             if (it.lanes) |shape| {
                 if (shape.parents.len > l.held.len) return error.DraftDepthTooLarge;
@@ -528,5 +531,13 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
             try cuda.launch.launch(self.dk.topk_merge, .{ .grid = .{ .x = @intCast(n1) }, .block = .{ .x = 256 } }, self.s, &b);
         }
         try project(self, self.sel_proj, self.tk_sel, self.hid, n1, false);
+        if (self.tree_nodes > 0) {
+            var ea: cuda.Args = .{};
+            for ([_]u64{ self.ids, self.top_ids, self.hid, self.pred_cb_d, self.succ_cb_d, self.sel_edges }) |v| ea.add(v);
+            ea.add(int(draft_depth));
+            ea.add(int(block));
+            ea.add(int(cfg.vocab));
+            try cuda.launch.launch(self.dk.sel_edges, .{ .grid = .{ .x = @intCast(S), .y = @intCast(draft_depth) }, .block = .{ .x = 256 } }, self.s, &ea);
+        }
     }
 }

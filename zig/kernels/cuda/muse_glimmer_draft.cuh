@@ -19,8 +19,8 @@ struct Segment {
     int anchor, from, span, rows;
 };
 
-// The planted controls' faults: the window a key low, the block's own rows hidden, ties to the higher id.
-enum Fault { NONE, FLOOR, NO_BLOCK, TIES };
+// The planted controls' faults: window a key low, block rows hidden, ties to higher id, sender stuck at anchor.
+enum Fault { NONE, FLOOR, NO_BLOCK, TIES, WRONG_SENDER };
 
 // 16 block rows of 4 query heads on one 128-key chunk; K, then V in its place; Q, then the weights in its place.
 constexpr int D = 128, BLOCK = 16, CHUNK = 128, GROUP = 4, THREADS = 256;
@@ -296,6 +296,89 @@ __device__ __forceinline__ void topk_part(const uint16_t* __restrict__ logits, T
         }
         __syncthreads();
     }
+}
+
+constexpr int SEL_RANK = 256;
+
+// Grid (streams, depth), block 256: edges[((s*depth+d)*16+p)*16+c] = pred[ptok].hid[row].succ[ctok] (NAN if OOB).
+template <int FAULT = NONE>
+__device__ __forceinline__ void sel_edges(const int32_t* __restrict__ ids, const uint32_t* __restrict__ top_ids,
+                                          const bf16* __restrict__ hid, const bf16* __restrict__ pred_cb,
+                                          const bf16* __restrict__ succ_cb, float* __restrict__ edges, int depth,
+                                          int block, int vocab) {
+    __shared__ float sh_h[SEL_RANK];
+    __shared__ float2 sh_p[TOPK][SEL_RANK / 2];
+    __shared__ uint32_t sh_s[TOPK][SEL_RANK / 2 + 1];  // +1 uint32 pad eliminates 16-way bank conflicts
+    __shared__ int sh_pbad[TOPK], sh_sbad[TOPK];
+
+    const int s = blockIdx.x, d = blockIdx.y, tid = threadIdx.x;
+    const int row = s * depth + d;
+    const int p = tid >> 4;  // 0..15 (sender)
+    const int c = tid & 15;  // 0..15 (candidate)
+
+    sh_h[tid] = __bfloat162float(hid[(size_t)row * SEL_RANK + tid]);
+    __syncthreads();
+
+    const int p_active = (d == 0 || FAULT == WRONG_SENDER) ? 1 : TOPK;
+    if (p < p_active) {
+        const uint32_t ptok = (d == 0 || FAULT == WRONG_SENDER) ? static_cast<uint32_t>(ids[s * block])
+                                                                : top_ids[(size_t)(row - 1) * TOPK + p];
+        const bool ok = ptok < static_cast<uint32_t>(vocab);
+        if (c == 0) sh_pbad[p] = ok ? 0 : 1;
+        if (ok) {
+            const uint4* pr = reinterpret_cast<const uint4*>(pred_cb + (size_t)ptok * SEL_RANK);
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int ch = u * TOPK + c;
+                const uint4 v = pr[ch];
+                float pf[8];
+                tf_common::unpack8(v, pf);
+                const int base = ch * 8;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    sh_p[p][ch * 4 + e] =
+                        make_float2(pf[2 * e] * sh_h[base + 2 * e], pf[2 * e + 1] * sh_h[base + 2 * e + 1]);
+                }
+            }
+        }
+    }
+
+    {
+        const uint32_t ctok = top_ids[(size_t)row * TOPK + p];
+        const bool ok = ctok < static_cast<uint32_t>(vocab);
+        if (c == 0) sh_sbad[p] = ok ? 0 : 1;
+        if (ok) {
+            const uint4* sr = reinterpret_cast<const uint4*>(succ_cb + (size_t)ctok * SEL_RANK);
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int ch = u * TOPK + c;
+                const uint4 v = sr[ch];
+                sh_s[p][ch * 4 + 0] = v.x;
+                sh_s[p][ch * 4 + 1] = v.y;
+                sh_s[p][ch * 4 + 2] = v.z;
+                sh_s[p][ch * 4 + 3] = v.w;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int p_idx = (d == 0 || FAULT == WRONG_SENDER) ? 0 : p;
+    const size_t out_idx = ((size_t)row * TOPK + p) * TOPK + c;
+    if (sh_pbad[p_idx] || sh_sbad[c]) {
+        edges[out_idx] = NAN;
+        return;
+    }
+    float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll 8
+    for (int k = 0; k < SEL_RANK / 2; ++k) {
+        const float2 a = sh_p[p_idx][k];
+        const uint32_t b = sh_s[c][k];
+        const float b0 = __uint_as_float(b << 16);
+        const float b1 = __uint_as_float(b & 0xffff0000u);
+        acc0 = fmaf(a.x, b0, acc0);
+        acc1 = fmaf(a.y, b1, acc1);
+    }
+    edges[out_idx] = acc0 + acc1;
 }
 
 }  // namespace tf_mg_draft

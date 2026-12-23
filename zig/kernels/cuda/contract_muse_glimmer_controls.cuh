@@ -66,3 +66,11 @@ extern "C" __global__ void __launch_bounds__(tf_mg_draft::THREADS)
                               int* __restrict__ pi, int* __restrict__ pbad) {
     tf_mg_draft::topk_part<tf_mg_draft::TIES>(logits, a, pv, pi, pbad);
 }
+
+extern "C" __global__ void __launch_bounds__(tf_mg_draft::THREADS)
+    tf_ctl_mg_draft_sel_edges_sender(const int32_t* __restrict__ ids, const uint32_t* __restrict__ top_ids,
+                                     const __nv_bfloat16* __restrict__ hid, const __nv_bfloat16* __restrict__ pred_cb,
+                                     const __nv_bfloat16* __restrict__ succ_cb, float* __restrict__ edges, int depth,
+                                     int block, int vocab) {
+    tf_mg_draft::sel_edges<tf_mg_draft::WRONG_SENDER>(ids, top_ids, hid, pred_cb, succ_cb, edges, depth, block, vocab);
+}

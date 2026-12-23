@@ -370,11 +370,169 @@ const Top = struct {
     }
 };
 
+// --- selector edges ---
+
+const sel_rank = 256;
+const sel_served = [_]c.Shape{
+    .{ .rows = 16, .n = 15, .k = 256 },
+    .{ .rows = 1, .n = 15, .k = 128 },
+    .{ .rows = 4, .n = 3, .k = 64 },
+};
+
+fn selDepth(_: c.Shape) usize {
+    return sel_rank;
+}
+
+const SelEdges = struct {
+    control_: bool,
+    f: cuda.Function,
+    streams: usize = 0,
+    depth: usize = 0,
+    vocab: usize = 0,
+    ids: []i32 = &.{},
+    top_ids: []u32 = &.{},
+    hid: []u16 = &.{},
+    pred_cb: []u16 = &.{},
+    succ_cb: []u16 = &.{},
+    dev: [6]u64 = undefined, // ids, top_ids, hid, pred_cb, succ_cb, edges
+
+    pub const sums = {};
+
+    pub fn spec(self: *const SelEdges) c.Spec {
+        return .{
+            .name = if (self.control_) "control: muse_glimmer tf_mg_draft_sel_edges uses anchor sender on every depth" else "cuda muse_glimmer tf_mg_draft_sel_edges (bilinear selector edges [S, depth, 16, 16] f32)",
+            .accum = .f32,
+            .depth = selDepth,
+            .out = .f32,
+            .served = &sel_served,
+            .sums = .{},
+        };
+    }
+
+    pub fn control(self: *const SelEdges) ?g.Gate {
+        return if (self.control_) .shapes else null;
+    }
+
+    pub fn free(self: *SelEdges, a: std.mem.Allocator) void {
+        a.free(self.ids);
+        self.ids = &.{};
+        a.free(self.top_ids);
+        self.top_ids = &.{};
+        a.free(self.hid);
+        self.hid = &.{};
+        a.free(self.pred_cb);
+        self.pred_cb = &.{};
+        a.free(self.succ_cb);
+        self.succ_cb = &.{};
+    }
+
+    pub fn prepare(self: *SelEdges, a: std.mem.Allocator, rig: *rig_.Rig, shape: c.Shape, fill: g.Fill, rng: std.Random) !bool {
+        if (shape.rows == 0 or shape.rows > 16 or shape.n == 0 or shape.n > 15 or shape.k < 32) return false;
+        self.free(a);
+        self.streams = shape.rows;
+        self.depth = shape.n;
+        self.vocab = shape.k;
+        const rows = self.streams * self.depth;
+        self.ids = try a.alloc(i32, self.streams * block);
+        self.top_ids = try a.alloc(u32, rows * keep);
+        self.hid = try a.alloc(u16, rows * sel_rank);
+        self.pred_cb = try a.alloc(u16, self.vocab * sel_rank);
+        self.succ_cb = try a.alloc(u16, self.vocab * sel_rank);
+        for (self.ids) |*x| x.* = @intCast(rng.uintLessThan(usize, self.vocab));
+        for (self.top_ids) |*x| x.* = @intCast(rng.uintLessThan(usize, self.vocab));
+        if (fill == .stress) {
+            for (self.hid) |*x| x.* = c.toBf16(16.0);
+            for (self.pred_cb) |*x| x.* = c.toBf16(16.0);
+            for (0..self.vocab) |v| {
+                const row = self.succ_cb[v * sel_rank ..][0..sel_rank];
+                for (0..sel_rank / 2) |k| {
+                    const rv = c.toBf16(@floatFromInt(2 * rng.uintLessThan(u32, 64) + 1));
+                    row[k] = rv;
+                    row[sel_rank / 2 + k] = c.toBf16((if (k < 4) @as(f32, 1) else 0) - c.fromBf16(rv));
+                }
+            }
+        } else {
+            for (self.hid) |*x| x.* = c.toBf16(0.5 * rng.floatNorm(f32));
+            for (self.pred_cb) |*x| x.* = c.toBf16(0.5 * rng.floatNorm(f32));
+            for (self.succ_cb) |*x| x.* = c.toBf16(0.5 * rng.floatNorm(f32));
+        }
+        if (fill == .nonfinite) {
+            self.ids[0] = @intCast(self.vocab); // out-of-range anchor -> NAN
+            self.top_ids[3] = @intCast(self.vocab + 7); // out-of-range candidate -> NAN
+            if (rows > 1) self.hid[sel_rank + 11] = c.toBf16(ref.nan);
+        }
+        self.dev = .{
+            try ref.input(rig, self.ids),
+            try ref.input(rig, self.top_ids),
+            try ref.input(rig, self.hid),
+            try ref.input(rig, self.pred_cb),
+            try ref.input(rig, self.succ_cb),
+            try rig.output(rows * keep * keep * 4),
+        };
+        return true;
+    }
+
+    pub fn run(self: *SelEdges, rig: *rig_.Rig) !void {
+        var a: cuda.Args = .{};
+        for (self.dev) |v| a.add(v);
+        a.add(int(self.depth));
+        a.add(int(block));
+        a.add(int(self.vocab));
+        try cuda.launch.launch(self.f, .{ .grid = .{ .x = @intCast(self.streams), .y = @intCast(self.depth) }, .block = .{ .x = 256 } }, rig.s, &a);
+    }
+
+    pub fn count(self: *SelEdges) usize {
+        return self.streams * self.depth * keep * keep;
+    }
+
+    pub fn solve(self: *SelEdges, _: std.mem.Allocator, how: Sums, out: []Iv) !void {
+        var terms: [sel_rank]f64 = undefined;
+        for (0..self.streams) |s| {
+            for (0..self.depth) |d| {
+                const row = s * self.depth + d;
+                const h = self.hid[row * sel_rank ..][0..sel_rank];
+                for (0..keep) |p| {
+                    const ptok: u32 = if (d == 0) @bitCast(self.ids[s * block]) else self.top_ids[(row - 1) * keep + p];
+                    for (0..keep) |c_idx| {
+                        const out_i = (row * keep + p) * keep + c_idx;
+                        const ctok = self.top_ids[row * keep + c_idx];
+                        if (ptok >= self.vocab or ctok >= self.vocab) {
+                            out[out_i] = Iv.of(ref.nan);
+                            continue;
+                        }
+                        const pr = self.pred_cb[@as(usize, ptok) * sel_rank ..][0..sel_rank];
+                        const sr = self.succ_cb[@as(usize, ctok) * sel_rank ..][0..sel_rank];
+                        var dot: f64 = 0;
+                        var abs_sum: f64 = 0;
+                        for (0..sel_rank) |k| {
+                            const t = c.fromBf16(pr[k]) * c.fromBf16(h[k]) * c.fromBf16(sr[k]);
+                            terms[k] = t;
+                            dot += t;
+                            abs_sum += @abs(t);
+                        }
+                        if (how.sim) |sim| {
+                            out[out_i] = Iv.of(core.contract.rows.sumIn(sim.acc, sim.order, &terms));
+                            continue;
+                        }
+                        if (!std.math.isFinite(dot)) {
+                            out[out_i] = Iv.of(dot);
+                            continue;
+                        }
+                        const B = if (how.exact) 0 else c.gamma(sel_rank, unit) * abs_sum + unit * @abs(dot);
+                        out[out_i] = .{ .m = dot, .lo = dot - B, .hi = dot + B };
+                    }
+                }
+            }
+        }
+    }
+};
+
 /// The registrations; the family set holds them in place, since the gates keep pointers.
 pub const Set = struct {
     mods: [2]?cuda.Module = .{ null, null },
     attn: [attn_entries.len]ref.Gated(Attn) = undefined,
     tops: [2]ref.Checked(Top) = undefined,
+    sels: [2]ref.Gated(SelEdges) = undefined,
     used: bool = false,
 
     pub fn add(self: *Set, gpu: check.Gpu, s: cuda.Stream, ctl_mod: cuda.Module, kernels: *std.ArrayList(g.Kernel)) !void {
@@ -390,13 +548,19 @@ pub const Set = struct {
             const part = if (ctl) try ctl_mod.function("tf_ctl_mg_draft_topk_ties") else try self.mods[0].?.function("tf_mg_draft_topk_part");
             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .k = .{ .control_ = ctl, .part = part } };
         }
+        for (&self.sels, [_]bool{ false, true }) |*x, ctl| {
+            const f = if (ctl) try ctl_mod.function("tf_ctl_mg_draft_sel_edges_sender") else try self.mods[0].?.function("tf_mg_draft_sel_edges");
+            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .k = .{ .control_ = ctl, .f = f } };
+        }
         self.used = true;
         for (&self.attn) |*x| try kernels.append(gpu.gpa, x.kernel());
         for (&self.tops) |*x| try kernels.append(gpu.gpa, x.kernel());
+        for (&self.sels) |*x| try kernels.append(gpu.gpa, x.kernel());
     }
 
     pub fn deinit(self: *Set) void {
         if (self.used) {
+            for (&self.sels) |*x| x.deinit();
             for (&self.tops) |*x| x.deinit();
             for (&self.attn) |*x| x.deinit();
         }

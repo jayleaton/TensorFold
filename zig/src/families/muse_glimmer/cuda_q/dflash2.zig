@@ -61,8 +61,10 @@ pub const Drafter = struct {
     layers: [num_layers]DLayer,
     w_bufs: std.ArrayList(DeviceBuffer) = .empty,
     w_bytes: usize = 0,
-    pred_cb: []u16, // host bf16 [vocab, 256]
-    succ_cb: []u16, // host bf16 [vocab, 256]
+    pred_cb: []u16, // host bf16 [vocab, 256] (only when tree_nodes == 0)
+    succ_cb: []u16, // host bf16 [vocab, 256] (only when tree_nodes == 0)
+    pred_cb_d: u64 = 0, // device bf16 [vocab, 256] (when tree_nodes > 0)
+    succ_cb_d: u64 = 0, // device bf16 [vocab, 256] (when tree_nodes > 0)
 
     // Scratch buffers (fixed for max_batch streams and absorb_rows)
     inv: u64 = 0, // f32 [64]
@@ -95,6 +97,7 @@ pub const Drafter = struct {
     topk_i: u64 = 0, // i32, the same shape
     topk_bad: u64 = 0, // i32 [max_batch * draft_depth, topk_chunks]: a nonfinite logit in the chunk
     hid: u64 = 0, // bf16 [max_batch * draft_depth, 256]
+    sel_edges: u64 = 0, // f32 [max_batch * draft_depth, 16, 16]
     tap_in: u64 = 0, // bf16 [absorb_rows, num_taps * hidden]
     fcx: u64 = 0, // bf16 [absorb_rows, hidden]
     hctx: u64 = 0, // bf16 [absorb_rows, hidden]
@@ -108,9 +111,11 @@ pub const Drafter = struct {
     h_vals_buf: ?cuda.HostBuffer = null,
     h_ids_buf: ?cuda.HostBuffer = null,
     h_hid_buf: ?cuda.HostBuffer = null,
+    h_edges_buf: ?cuda.HostBuffer = null,
     h_vals: []f32 = &.{},
     h_ids: []u32 = &.{},
     h_hid: []u16 = &.{},
+    h_edges: []f32 = &.{},
 
     // Runtime state
     lanes: std.AutoHashMapUnmanaged(*const Stream, *Lane) = .empty,
@@ -256,10 +261,15 @@ pub const Drafter = struct {
 
         const pc = try ck.expect("candidate_selector.predecessor_codebook", .bf16, &.{ cfg.vocab, cfg.sel_rank });
         const sc = try ck.expect("candidate_selector.successor_codebook", .bf16, &.{ cfg.vocab, cfg.sel_rank });
-        self.pred_cb = try gpa.alloc(u16, cfg.vocab * cfg.sel_rank);
-        self.succ_cb = try gpa.alloc(u16, cfg.vocab * cfg.sel_rank);
-        @memcpy(std.mem.sliceAsBytes(self.pred_cb), pc.bytes);
-        @memcpy(std.mem.sliceAsBytes(self.succ_cb), sc.bytes);
+        if (self.tree_nodes > 0) {
+            self.pred_cb_d = try self.uploadW(pc.bytes);
+            self.succ_cb_d = try self.uploadW(sc.bytes);
+        } else {
+            self.pred_cb = try gpa.alloc(u16, cfg.vocab * cfg.sel_rank);
+            self.succ_cb = try gpa.alloc(u16, cfg.vocab * cfg.sel_rank);
+            @memcpy(std.mem.sliceAsBytes(self.pred_cb), pc.bytes);
+            @memcpy(std.mem.sliceAsBytes(self.succ_cb), sc.bytes);
+        }
 
         const q_w_full = cfg.heads * cfg.head_dim;
         const kv_w_full = cfg.kv_heads * cfg.head_dim;
@@ -346,14 +356,17 @@ pub const Drafter = struct {
         self.topk_i = try self.allocS(max_n1 * dc.topk_chunks * 16 * 4);
         self.topk_bad = try self.allocS(max_n1 * dc.topk_chunks * 4);
         self.hid = try self.allocS(max_n1 * cfg.sel_rank * 2);
+        self.sel_edges = try self.allocS(max_n1 * cfg.sel_top_k * cfg.sel_top_k * 4);
         self.tap_in = try self.allocS(absorb_rows * num_taps * cfg.hidden * 2);
         self.fcx = try self.allocS(absorb_rows * cfg.hidden * 2);
         self.h_vals_buf = try cuda.HostBuffer.alloc(d, max_n1 * cfg.sel_top_k * @sizeOf(f32));
         self.h_ids_buf = try cuda.HostBuffer.alloc(d, max_n1 * cfg.sel_top_k * @sizeOf(u32));
         self.h_hid_buf = try cuda.HostBuffer.alloc(d, max_n1 * cfg.sel_rank * @sizeOf(u16));
+        self.h_edges_buf = try cuda.HostBuffer.alloc(d, max_n1 * cfg.sel_top_k * cfg.sel_top_k * @sizeOf(f32));
         self.h_vals = self.h_vals_buf.?.slice(f32);
         self.h_ids = self.h_ids_buf.?.slice(u32);
         self.h_hid = self.h_hid_buf.?.slice(u16);
+        self.h_edges = self.h_edges_buf.?.slice(f32);
         self.hctx = try self.allocS(absorb_rows * cfg.hidden * 2);
         self.k_abs = try self.allocS(absorb_rows * kv_w * 2);
         self.v_abs = try self.allocS(absorb_rows * kv_w * 2);
@@ -412,6 +425,7 @@ pub const Drafter = struct {
         if (self.h_vals_buf) |*b| b.free();
         if (self.h_ids_buf) |*b| b.free();
         if (self.h_hid_buf) |*b| b.free();
+        if (self.h_edges_buf) |*b| b.free();
         self.dk.unload();
         self.gpa.destroy(self);
     }

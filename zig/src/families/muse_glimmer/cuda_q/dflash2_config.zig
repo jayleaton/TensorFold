@@ -169,6 +169,7 @@ pub const DKernels = struct {
     attn_merge: Function,
     topk_part: Function, // tf_fn_df2_topk16 in two launches: 16 vocab chunks a row, then their merge
     topk_merge: Function,
+    sel_edges: Function, // GPU selector edge table [S, depth, 16, 16] f32
 
     pub fn load(d: *const cuda.Driver) !DKernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -195,6 +196,7 @@ pub const DKernels = struct {
             .attn_merge = try mod_a.function("tf_rcd_attn_merge"),
             .topk_part = try mod_m.function("tf_mg_draft_topk_part"),
             .topk_merge = try mod_t.function("tf_fn_df2_topk16_merge"),
+            .sel_edges = try mod_m.function("tf_mg_draft_sel_edges"),
         };
     }
 
