@@ -5,6 +5,7 @@ const c = @import("config.zig");
 const wts = @import("weights.zig");
 const kern = @import("kernels.zig");
 const mdl = @import("model.zig");
+const fmeta = @import("forward_meta.zig");
 const vision = @import("muse_glimmer_vision");
 
 const Stream = cuda.Stream;
@@ -13,7 +14,6 @@ const Chain = mdl.Chain;
 const prompt_rows = mdl.prompt_rows;
 const round_rows = mdl.round_rows;
 const ring = mdl.ring;
-const tap_rows = mdl.tap_rows;
 
 const Pass = struct {
     m: *const Model,
@@ -23,6 +23,7 @@ const Pass = struct {
     rows: usize,
     prompt: bool,
     graphed: bool = false,
+    has_tree: bool = false,
 
     fn project(p: Pass, w: wts.Proj, x: u64, out: u64, rows: usize) !void {
         const lin = p.k.linear();
@@ -106,6 +107,29 @@ const Pass = struct {
             }
             return;
         }
+        var all_fit = true;
+        for (p.chains) |ch| if (ch.tokens.len > cuda.window_attention.gqa_rows) {
+            all_fit = false;
+            break;
+        };
+        if (all_fit and (m.w.q_heads / m.w.kv_heads) % cuda.window_attention.gqa_heads == 0) {
+            const max_s = cuda.window_attention.gqa_max_segs;
+            var at: usize = 0;
+            var row: usize = 0;
+            while (at < p.chains.len) : (at += max_s) {
+                const group = p.chains[at..@min(p.chains.len, at + max_s)];
+                var sg = std.mem.zeroes(cuda.window_attention.WgqaSegs);
+                for (group, 0..) |ch, j| {
+                    sg.meta[j] = x.meta + (at + j) * 4;
+                    sg.row0[j] = @intCast(row);
+                    sg.rows[j] = @intCast(ch.tokens.len);
+                    row += ch.tokens.len;
+                }
+                try p.k.win.decodeGqaSegs(p.s, sg, group.len, x.q, m.ringOf(idx, false), m.ringOf(idx, true), x.slot, if (p.has_tree) x.anc_mask else 0, if (p.has_tree) x.depth else 0, x.att, w);
+            }
+            return;
+        }
+        if (p.has_tree) return error.ChainsOnly;
         try p.k.win.decode(p.s, x.q, m.ringOf(idx, false), m.ringOf(idx, true), x.att, x.pos, x.slot, w, 0, p.rows);
     }
 
@@ -159,6 +183,11 @@ const Pass = struct {
         const pb = m.pageBytes();
         const qw = m.w.q_width;
         const pl = m.cacheI8(idx);
+        const use_gqa_decode = blk: {
+            if (p.prompt or (m.w.q_heads / m.w.kv_heads) % kern.kv8_mod.pattn_heads != 0) break :blk false;
+            for (p.chains) |ch| if (ch.tokens.len > kern.kv8_mod.pattn_rows) break :blk false;
+            break :blk true;
+        };
         var row0: usize = 0;
         var at: usize = 0;
         while (at < p.chains.len) : (at += kern.max_segs) {
@@ -199,11 +228,29 @@ const Pass = struct {
                         try p.k.kv8.promptGate(p.s, qa + r * qw * 2, pl.kc, pl.vc, pl.ks, pl.vs, g + (row0 + r) * gate_ld * 2, gate_ld, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pb);
                     } else try p.k.kv8.prompt(p.s, qa + r * qw * 2, pl.kc, pl.vc, pl.ks, pl.vs, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pb);
                 }
-            } else {
+            } else if (!use_gqa_decode) {
+                if (p.has_tree) return error.ChainsOnly;
                 if (rows > mdl.attn_po_rows) return error.BadWindow;
                 try p.k.kv8.attend(p.s, sg, qa, x.po, x.pm, x.pl, ya, rows, m.w.q_heads, m.w.kv_heads, m.chunks(), m.chunkBlocks());
             }
             row0 += rows;
+        }
+        if (use_gqa_decode) {
+            const max_s = kern.kv8_mod.gqa_max_segs;
+            var ga: usize = 0;
+            var rbase: usize = 0;
+            while (ga < p.chains.len) : (ga += max_s) {
+                const group = p.chains[ga..@min(p.chains.len, ga + max_s)];
+                var gsg = std.mem.zeroes(kern.kv8_mod.GqaSegsI8);
+                for (group, 0..) |ch, j| {
+                    gsg.meta[j] = x.meta + (ga + j) * 4;
+                    gsg.pt[j] = if (p.graphed) x.cur_pt else m.tableOf(ch.slot);
+                    gsg.row0[j] = @intCast(rbase);
+                    gsg.rows[j] = @intCast(ch.tokens.len);
+                    rbase += ch.tokens.len;
+                }
+                try p.k.kv8.attendGqa(p.s, gsg, group.len, x.q, pl.kc, pl.vc, pl.ks, pl.vs, if (p.has_tree) x.anc_mask else 0, x.att, m.w.q_heads, m.w.kv_heads, pb);
+            }
         }
     }
 };
@@ -229,73 +276,6 @@ fn mlpW4a4(l: wts.Layer) ?[3]cuda.qmmf.Weight {
     return if (kern.W4a4.eligible(ws[0], ws[1], ws[2])) ws else null;
 }
 
-fn uploadMeta(m: *const Model, s: Stream, chains: []const Chain, rows: usize) !void {
-    const buf = try m.gpa.alloc(i32, 3 * rows + chains.len);
-    defer m.gpa.free(buf);
-    var at: usize = 0;
-    for (chains, 0..) |ch, j| {
-        for (ch.tokens, 0..) |t, i| {
-            buf[at + i] = @intCast(t);
-            buf[rows + at + i] = @intCast(ch.p0 + i);
-            buf[2 * rows + at + i] = @intCast(ch.slot);
-        }
-        buf[3 * rows + j] = @intCast(ch.p0);
-        at += ch.tokens.len;
-    }
-    const x = m.s;
-    try cuda.copy_source.enqueue(m.d, x.ids, std.mem.sliceAsBytes(buf[0..rows]), s);
-    try cuda.copy_source.enqueue(m.d, x.pos, std.mem.sliceAsBytes(buf[rows .. 2 * rows]), s);
-    try cuda.copy_source.enqueue(m.d, x.slot, std.mem.sliceAsBytes(buf[2 * rows .. 3 * rows]), s);
-    try cuda.copy_source.enqueue(m.d, x.meta, std.mem.sliceAsBytes(buf[3 * rows .. 3 * rows + chains.len]), s);
-}
-
-/// Forward prompt chunk or decode window chains; writes bf16 logits for rows [head0, head0 + heads) into m.s.logits.
-fn recordTap(m: *const Model, s: Stream, chains: []const Chain, layer_idx: usize, h: u64) !void {
-    const ti = std.mem.indexOfScalar(u32, m.taps[0..m.n_taps], @intCast(layer_idx)) orelse return;
-    const h_bytes: usize = c.hidden * 2;
-    const dst_pitch: usize = m.tapRowBytes();
-    const col_off: usize = ti * h_bytes;
-    var row0: usize = 0;
-    for (chains) |ch| {
-        const ring_base = m.tapRing(ch.slot) orelse return error.NoTaps;
-        var done: usize = 0;
-        while (done < ch.tokens.len) {
-            const at = (ch.p0 + done) % tap_rows;
-            const n = @min(ch.tokens.len - done, tap_rows - at);
-            const cp: cuda.abi.Memcpy2D = .{
-                .src = h + (row0 + done) * h_bytes,
-                .src_pitch = h_bytes,
-                .dst = ring_base + at * dst_pitch + col_off,
-                .dst_pitch = dst_pitch,
-                .width = h_bytes,
-                .height = n,
-            };
-            try m.d.check(m.d.api.cuMemcpy2DAsync_v2(&cp, s.handle), "cuMemcpy2DAsync");
-            done += n;
-        }
-        row0 += ch.tokens.len;
-    }
-}
-
-/// Copy staged tap_out [rows, n_taps * hidden] into slot tapRing at positions [p0, p0 + rows).
-fn scatterTaps(m: *const Model, s: Stream, ch: Chain) !void {
-    if (m.n_taps == 0) return;
-    const row_bytes = m.tapRowBytes();
-    const ring_base = m.tapRing(ch.slot) orelse return error.NoTaps;
-    var done: usize = 0;
-    while (done < ch.tokens.len) {
-        const at = (ch.p0 + done) % tap_rows;
-        const n = @min(ch.tokens.len - done, tap_rows - at);
-        try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(
-            ring_base + at * row_bytes,
-            m.s.tap_out + done * row_bytes,
-            n * row_bytes,
-            s.handle,
-        ), "cuMemcpyDtoDAsync");
-        done += n;
-    }
-}
-
 /// Prompts or decode chains; bf16 logits of rows [head0, head0 + heads), or of each of several prompts' last row.
 pub fn forward(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, prompt: bool, head0: usize, heads: usize) !void {
     return forwardEx(m, k, s, chains, prompt, head0, heads, false);
@@ -303,30 +283,36 @@ pub fn forward(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const Cha
 
 pub fn forwardEx(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, prompt: bool, head0: usize, heads: usize, skip_softcap: bool) !void {
     var rows: usize = 0;
+    var any_tree = false;
     for (chains) |ch| {
         if (ch.tokens.len == 0 or ch.slot >= m.slots or ch.p0 + ch.tokens.len > m.context) return error.BadChain;
         if (ch.p0 + ch.tokens.len > m.caps[ch.slot]) return error.PastPages;
         if (!prompt and ch.tokens.len + c.sliding_window > ring) return error.BadWindow;
+        if (ch.parents != null) {
+            if (prompt or ch.tokens.len > 16 or m.kv_fmt != .i8_wht) return error.ChainsOnly;
+            any_tree = true;
+        }
         for (ch.tokens) |t| if (t >= c.vocab) return error.InvalidMuseGlimmerToken;
         rows += ch.tokens.len;
     }
     if (rows > @as(usize, if (prompt) prompt_rows else round_rows) or (prompt and chains.len != 1 and (head0 != 0 or heads != chains.len))) return error.BadWindow;
     if (chains.len > round_rows or heads > round_rows or head0 + heads > rows) return error.BadWindow;
 
-    try uploadMeta(m, s, chains, rows);
+    try fmeta.uploadMeta(m, s, chains, rows, any_tree);
 
-    // Single-chain decode/verify (rows 1..16): replay slot-independent CUDA graph.
+    // Single-chain/tree decode/verify (rows 1..16): replay slot-independent CUDA graph.
     const use_graph = !prompt and !skip_softcap and chains.len == 1 and head0 == 0 and heads == rows and rows <= 16;
     if (use_graph) {
         const ch = chains[0];
+        const g_slot = if (any_tree) &m.tree_graphs[rows] else &m.graphs[rows];
         try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(m.s.cur_pt, m.tableOf(ch.slot), m.perSlot() * 4, s.handle), "cuMemcpyDtoDAsync");
-        if (m.graphs[rows] == null or m.graph_taps != m.n_taps) {
+        if (g_slot.* == null or m.graph_taps != m.n_taps) {
             if (m.graph_taps != m.n_taps) m.clearGraphs();
             // Warm up once before capturing
-            try forwardBody(m, k, s, chains, rows, false, 0, rows, true, false);
+            try forwardBody(m, k, s, chains, rows, false, 0, rows, true, false, any_tree);
             try s.synchronize();
             try cuda.graph.beginCapture(s, .thread_local);
-            forwardBody(m, k, s, chains, rows, false, 0, rows, true, false) catch |err| {
+            forwardBody(m, k, s, chains, rows, false, 0, rows, true, false, any_tree) catch |err| {
                 if (cuda.graph.endCapture(s)) |g| {
                     var gg = g;
                     gg.deinit();
@@ -335,22 +321,22 @@ pub fn forwardEx(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const C
             };
             var g = try cuda.graph.endCapture(s);
             defer g.deinit();
-            m.graphs[rows] = try g.instantiate();
+            g_slot.* = try g.instantiate();
             m.graph_taps = m.n_taps;
             // Warm-up already computed this round outputs and staged tap_out; scatter taps and return!
-            try scatterTaps(m, s, ch);
+            try fmeta.scatterTaps(m, s, ch);
             return;
         }
-        try m.graphs[rows].?.launchOn(s);
-        try scatterTaps(m, s, ch);
+        try g_slot.*.?.launchOn(s);
+        try fmeta.scatterTaps(m, s, ch);
         return;
     }
 
-    try forwardBody(m, k, s, chains, rows, prompt, head0, heads, false, skip_softcap);
+    try forwardBody(m, k, s, chains, rows, prompt, head0, heads, false, skip_softcap, any_tree);
 }
 
-fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, rows: usize, prompt: bool, head0: usize, heads: usize, graphed: bool, skip_softcap: bool) !void {
-    const p: Pass = .{ .m = m, .k = k, .s = s, .chains = chains, .rows = rows, .prompt = prompt, .graphed = graphed };
+fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, rows: usize, prompt: bool, head0: usize, heads: usize, graphed: bool, skip_softcap: bool, has_tree: bool) !void {
+    const p: Pass = .{ .m = m, .k = k, .s = s, .chains = chains, .rows = rows, .prompt = prompt, .graphed = graphed, .has_tree = has_tree };
     const x = m.s;
     const w = m.w;
     const cfg = &w.config;
@@ -401,7 +387,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
                         try m.d.check(m.d.api.cuMemcpy2DAsync_v2(&cp, s.handle), "cuMemcpy2DAsync");
                     }
                 } else {
-                    try recordTap(m, s, chains, li - 1, x.h);
+                    try fmeta.recordTap(m, s, chains, li - 1, x.h);
                 }
             }
         }
@@ -451,26 +437,30 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             try p.fullAttnI8Wht(full_at, src, ag, ld[3]);
             full_at += 1;
         } else {
-            const qk_shape: cuda.qk_rows.Shape = .{
-                .norms = w.qk_norms,
-                .norms_bf16 = false,
-                .inv = if (l.sliding) m.inv else null,
-                .rot = if (l.sliding) c.head_dim else 0,
-                .eps = cfg.rms_norm_eps,
-                .round = false,
-            };
-            var qk_out: cuda.qk_rows.Out = .{
-                .q = x.q,
-                .k = x.kv,
-                .v = x.kv + kvw * 2,
-                .kv_ld = 2 * kvw,
-            };
-            if (l.sliding) {
-                qk_out.kc = m.ringOf(sliding_at, false);
-                qk_out.vc = m.ringOf(sliding_at, true);
-                qk_out.len = ring;
+            if (l.sliding and has_tree) {
+                try k.qk.rowsTree(s, src, w.qk_norms, m.inv, x.rope_pos, x.pos, x.slot, x.q, m.ringOf(sliding_at, false), m.ringOf(sliding_at, true), ring, w.q_heads, w.kv_heads, cfg.rms_norm_eps, rows);
+            } else {
+                const qk_shape: cuda.qk_rows.Shape = .{
+                    .norms = w.qk_norms,
+                    .norms_bf16 = false,
+                    .inv = if (l.sliding) m.inv else null,
+                    .rot = if (l.sliding) c.head_dim else 0,
+                    .eps = cfg.rms_norm_eps,
+                    .round = false,
+                };
+                var qk_out: cuda.qk_rows.Out = .{
+                    .q = x.q,
+                    .k = x.kv,
+                    .v = x.kv + kvw * 2,
+                    .kv_ld = 2 * kvw,
+                };
+                if (l.sliding) {
+                    qk_out.kc = m.ringOf(sliding_at, false);
+                    qk_out.vc = m.ringOf(sliding_at, true);
+                    qk_out.len = ring;
+                }
+                try k.qk.rowsFrom(s, src, .{ .h = w.q_heads, .hk = w.kv_heads, .dim = c.head_dim }, qk_shape, x.pos, x.slot, qk_out, rows);
             }
-            try k.qk.rowsFrom(s, src, .{ .h = w.q_heads, .hk = w.kv_heads, .dim = c.head_dim }, qk_shape, x.pos, x.slot, qk_out, rows);
             if (l.sliding) {
                 try p.slidingAttn(sliding_at, ag, ld[3]);
                 sliding_at += 1;

@@ -232,12 +232,64 @@ fn chancesAfter(c: Candidates, r: usize, pred: u32, out: *[lp_top]f64) !void {
     try checkRow(c, r);
     const row = if (c.table) tableRow(c, r, pred) else null;
     var most: f64 = -std.math.inf(f64);
-    for (0..c.topk) |j| {
-        const s = try score(c, r, pred, row, j, edge_weight);
-        const v = drawn(c, r, idAt(c, r, j), s) / @as(f64, if (c.table) 1 else scale);
-        if (std.math.isNan(v) or v == std.math.inf(f64)) return error.ProposalNonfinite;
-        out[j] = v;
-        most = @max(most, v);
+    if (!c.table and c.rank > 0 and c.rank <= 512) {
+        const rank = c.rank;
+        if (@as(usize, pred) >= c.predecessor.len / rank) return error.ProposalNonfinite;
+        const pred_row = c.predecessor[pred * rank ..][0..rank];
+        var ah: [512]f64 = undefined;
+        if (c.apart) |a| {
+            const hp = a.projected[r * rank ..][0..rank];
+            for (0..rank) |k| ah[k] = bf16(pred_row[k]) * @as(f64, hp[k]);
+        } else {
+            const hp = std.mem.bytesAsSlice(u16, c.projected[r * rank * 2 ..][0 .. rank * 2]);
+            for (0..rank) |k| ah[k] = bf16(pred_row[k]) * bf16(hp[k]);
+        }
+        const succ_cap = c.successor.len / rank;
+        var ids_r: [lp_top]u32 = undefined;
+        var unaries: [lp_top]f64 = undefined;
+        for (0..c.topk) |j| {
+            const id = idAt(c, r, j);
+            const u: f64 = logitAt(c, r, j);
+            if (std.math.isNan(u) or u == std.math.inf(f64) or @as(usize, id) >= succ_cap) return error.ProposalNonfinite;
+            ids_r[j] = id;
+            unaries[j] = u;
+        }
+        var edges: [lp_top]f64 = undefined;
+        var j: usize = 0;
+        while (j + 8 <= c.topk) : (j += 8) {
+            var ss: [8][]const u16 = undefined;
+            inline for (0..8) |t| ss[t] = c.successor[ids_r[j + t] * rank ..][0..rank];
+            var ev: [4]@Vector(2, f64) = @splat(.{ 0, 0 });
+            for (0..rank) |k| {
+                const a: @Vector(2, f64) = @splat(ah[k]);
+                inline for (0..4) |t| ev[t] += a * @Vector(2, f64){ bf16(ss[2 * t][k]), bf16(ss[2 * t + 1][k]) };
+            }
+            inline for (0..4) |t| {
+                edges[j + 2 * t] = ev[t][0];
+                edges[j + 2 * t + 1] = ev[t][1];
+            }
+        }
+        while (j < c.topk) : (j += 1) {
+            const sj = c.successor[ids_r[j] * rank ..][0..rank];
+            var edge: f64 = 0;
+            for (0..rank) |k| edge += ah[k] * bf16(sj[k]);
+            edges[j] = edge;
+        }
+        for (0..c.topk) |jj| {
+            if (!std.math.isFinite(edges[jj])) return error.ProposalNonfinite;
+            const v = drawn(c, r, ids_r[jj], unaries[jj] + edge_weight * edges[jj]) / scale;
+            if (std.math.isNan(v) or v == std.math.inf(f64)) return error.ProposalNonfinite;
+            out[jj] = v;
+            most = @max(most, v);
+        }
+    } else {
+        for (0..c.topk) |j| {
+            const s = try score(c, r, pred, row, j, edge_weight);
+            const v = drawn(c, r, idAt(c, r, j), s) / @as(f64, if (c.table) 1 else scale);
+            if (std.math.isNan(v) or v == std.math.inf(f64)) return error.ProposalNonfinite;
+            out[j] = v;
+            most = @max(most, v);
+        }
     }
     if (!std.math.isFinite(most)) return error.ProposalNonfinite;
     var total: f64 = 0;

@@ -9,6 +9,7 @@ const mdl = @import("model.zig");
 const snap = @import("snap.zig");
 const vision = @import("muse_glimmer_vision");
 const prompts = @import("prompts.zig");
+const bver = @import("backend_verify.zig");
 const pickAllowed = @import("grammar.zig").pickAllowed;
 
 const be = lanes.backend;
@@ -18,7 +19,8 @@ const Pick = cuda.tree_round.Pick;
 pub const prompt_rows: usize = mdl.prompt_rows;
 pub const round_rows: usize = mdl.round_rows;
 pub const max_window: usize = 16;
-const ring: usize = 1024;
+pub const ring: usize = 1024;
+pub const words = (c.vocab + 31) / 32;
 
 pub fn pagesFor(prompt: usize, max_new: usize) usize {
     return (prompt + max_new + max_window + kern.page - 1) / kern.page;
@@ -32,6 +34,7 @@ const Lane = struct {
     rows: std.ArrayList(u32) = .empty,
     last: u64,
     rule: u64,
+    rule_val: ?cuda.sample.Rule = null,
     sampled: bool = false,
     fill: ?usize = null,
     lease: kv.Lease = .{},
@@ -52,6 +55,8 @@ pub const Backend = struct {
     picks: cuda.DeviceBuffer,
     greedy: []bool,
     meta: cuda.DeviceBuffer,
+    rules: cuda.DeviceBuffer,
+    draw_scratch: cuda.DeviceBuffer,
     slot_bufs: []cuda.DeviceBuffer,
     next: u64 = 0,
     pool: ?kv.Pool = null,
@@ -61,7 +66,7 @@ pub const Backend = struct {
     tower: ?*vision.Tower = null,
 
     pub fn openBytes(slots: usize) usize {
-        return (ring + round_rows) * (4 + @sizeOf(Pick)) + round_rows * 16 + slots * (c.vocab * 2 + @sizeOf(cuda.sample.Rule));
+        return (ring + round_rows) * (4 + @sizeOf(Pick)) + round_rows * (16 + @sizeOf(cuda.sample.Rule) + cuda.sample.Draws.row_scratch) + slots * (c.vocab * 2 + @sizeOf(cuda.sample.Rule));
     }
 
     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, m: *mdl.Model, k: *const kern.Kernels, s: cuda.Stream) !Backend {
@@ -77,6 +82,10 @@ pub const Backend = struct {
         errdefer picks.free();
         var meta = try cuda.DeviceBuffer.alloc(d, round_rows * 16);
         errdefer meta.free();
+        var rules = try cuda.DeviceBuffer.alloc(d, round_rows * @sizeOf(cuda.sample.Rule));
+        errdefer rules.free();
+        var draw_scratch = try cuda.DeviceBuffer.alloc(d, round_rows * cuda.sample.Draws.row_scratch);
+        errdefer draw_scratch.free();
         const bufs = try gpa.alloc(cuda.DeviceBuffer, 2 * m.slotCap());
         errdefer gpa.free(bufs);
         var made: usize = 0;
@@ -96,6 +105,8 @@ pub const Backend = struct {
             .picks = picks,
             .greedy = greedy,
             .meta = meta,
+            .rules = rules,
+            .draw_scratch = draw_scratch,
             .slot_bufs = bufs,
         };
     }
@@ -127,6 +138,8 @@ pub const Backend = struct {
         if (x.bits) |*b| b.free();
         for (x.slot_bufs) |*b| b.free();
         x.gpa.free(x.slot_bufs);
+        x.draw_scratch.free();
+        x.rules.free();
         x.meta.free();
         x.picks.free();
         x.tok.free();
@@ -148,8 +161,8 @@ pub const Backend = struct {
         .first_masked = firstMasked,
         .queue = queue,
         .read = read,
-        .verify = verify,
-        .keep = keep,
+        .verify = bver.verify,
+        .keep = bver.keep,
         .draft = draft,
         .release = release,
         .prepare_features = prepareFeatures,
@@ -173,12 +186,9 @@ pub const Backend = struct {
         return @ptrCast(@alignCast(ptr));
     }
 
-    fn upload(x: *Backend, dst: u64, bytes: []const u8) !void {
+    pub fn upload(x: *Backend, dst: u64, bytes: []const u8) !void {
         try cuda.copy_source.enqueue(x.d, dst, bytes, x.s);
     }
-
-    /// A row's allowed-token words (lanes/grammar.zig: token t at bit t % 32 of word t / 32).
-    const words = (c.vocab + 31) / 32;
 
     /// A window's grammar rows at row `row` of the bits on the device, for a sampled draw.
     fn putBits(x: *Backend, row: usize, masks: []const u32) !u64 {
@@ -190,7 +200,8 @@ pub const Backend = struct {
     }
 
     /// Rows [row0, row0 + rows) into entries [at, at + rows); a grammar masks sampled rows, greedy ones go to pickRows.
-    fn drawRows(x: *Backend, l: *const Lane, logits: u64, row0: usize, rows: usize, position0: u64, at: usize, meta_at: usize, masks: []const u32, bits_row: usize) !void {
+    pub fn drawRows(x: *Backend, l: *const Lane, logits: u64, row0: usize, positions: []const u64, at: usize, row_at: usize, masks: []const u32, bits_row: usize) !void {
+        const rows = positions.len;
         const v = c.vocab;
         const src = logits + row0 * v * 2;
         if (masks.len != 0 and masks.len != rows * words) return error.InvalidGrammarMasks;
@@ -207,10 +218,20 @@ pub const Backend = struct {
             a.add(@as(u32, words));
             try cuda.launch.launch(x.k.grammar_mask, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, x.s, &a);
         }
-        const meta = [4]i32{ @intCast(position0 - 1), 0, 0, 0 };
-        const mp = x.meta.ptr + meta_at * 16;
-        try x.upload(mp, std.mem.asBytes(&meta));
-        try x.k.draws.draw(x.s, src, v, l.rule, mp, 0, x.tok.ptr + at * 4, rows, null, null);
+        if (rows > max_window) return error.WindowTooWide;
+        var pos_m: [max_window]i32 = undefined;
+        var rule_m: [max_window]cuda.sample.Rule = undefined;
+        const rv = l.rule_val.?;
+        for (positions, 0..) |pos, r| {
+            pos_m[r] = @intCast(pos - 1);
+            rule_m[r] = rv;
+        }
+        const mp = x.meta.ptr + row_at * 4;
+        const rp = x.rules.ptr + row_at * @sizeOf(cuda.sample.Rule);
+        const sp = x.draw_scratch.ptr + row_at * cuda.sample.Draws.row_scratch;
+        try x.upload(mp, std.mem.sliceAsBytes(pos_m[0..rows]));
+        try x.upload(rp, std.mem.sliceAsBytes(rule_m[0..rows]));
+        try x.k.draws.drawRows(x.s, src, v, rp, mp, x.tok.ptr + at * 4, rows, sp);
     }
 
     /// Greedy grammar rows read back and picked on the host, as the argmax kernel reports a masked -inf as non-finite.
@@ -228,7 +249,7 @@ pub const Backend = struct {
         @memset(x.greedy[at..][0..rows], false);
     }
 
-    fn tokens(x: *Backend, at: usize, out: []u32) !void {
+    pub fn tokens(x: *Backend, at: usize, out: []u32) !void {
         try x.s.synchronize();
         var picks: [round_rows]Pick = undefined;
         try x.tok.download(at * 4, std.mem.sliceAsBytes(out));
@@ -322,8 +343,10 @@ pub const Backend = struct {
         }
         const l = got.value_ptr;
         l.sampled = false;
+        l.rule_val = null;
         if (cuda.sample.ruleFor(s.sampling)) |r| {
             try x.upload(l.rule, std.mem.asBytes(&r));
+            l.rule_val = r;
             l.sampled = true;
         }
         s.cached = 0;
@@ -445,7 +468,7 @@ pub const Backend = struct {
         const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
         if (position != l.len or l.fill != null) return error.PositionMismatch;
         const h = x.next;
-        try x.drawRows(l, l.last, 0, 1, position, x.handle(), 0, &.{}, 0);
+        try x.drawRows(l, l.last, 0, &.{position}, x.handle(), 0, &.{}, 0);
         return h;
     }
 
@@ -456,7 +479,7 @@ pub const Backend = struct {
         if (position != l.len or l.fill != null) return error.PositionMismatch;
         if (mask.len != words) return error.InvalidGrammarMasks;
         const h = x.next;
-        try x.drawRows(l, l.last, 0, 1, position, x.handle(), 0, mask, 0);
+        try x.drawRows(l, l.last, 0, &.{position}, x.handle(), 0, mask, 0);
         return h;
     }
 
@@ -476,7 +499,7 @@ pub const Backend = struct {
         l.len += 1;
         l.hi = @max(l.hi, l.len);
         const h = x.next;
-        try x.drawRows(l, x.m.s.logits, 0, 1, position, x.handle(), 0, &.{}, 0);
+        try x.drawRows(l, x.m.s.logits, 0, &.{position}, x.handle(), 0, &.{}, 0);
         return h;
     }
 
@@ -486,85 +509,6 @@ pub const Backend = struct {
         var out: [1]u32 = undefined;
         try x.tokens(@intCast(h % ring), &out);
         return out[0];
-    }
-
-    fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
-        const x = self(ptr);
-        const chains = try x.gpa.alloc(mdl.Chain, windows.len);
-        defer x.gpa.free(chains);
-        var total: usize = 0;
-        for (windows, chains) |w, *ch| {
-            if (w.held != 0) return error.NoHeldDrafts;
-            if (w.parents != null) return error.ChainsOnly;
-            if (w.masks.len != 0 and w.masks.len != w.rows() * words) return error.InvalidGrammarMasks;
-            const l = x.lanes.getPtr(w.stream) orelse return error.UnknownStream;
-            if (w.rows() > max_window) return error.WindowTooWide;
-            l.base = l.len;
-            l.rows.clearRetainingCapacity();
-            try l.rows.append(x.gpa, w.pending);
-            try l.rows.appendSlice(x.gpa, w.tokens);
-            for (w.positions, 0..) |pos, r| if (pos != l.base + r + 1) return error.PositionMismatch;
-            ch.* = .{ .slot = l.slot, .p0 = l.base, .tokens = l.rows.items };
-            total += l.rows.items.len;
-        }
-        if (total > round_rows) return error.RoundTooWide;
-        const fuse_sc = chains.len > 1 and blk: {
-            for (windows) |w| {
-                const l = x.lanes.getPtr(w.stream).?;
-                if (l.sampled or w.masks.len != 0) break :blk false;
-            }
-            break :blk true;
-        };
-        try mdl.forwardEx(x.m, x.k, x.s, chains, false, 0, total, fuse_sc);
-        var at: usize = 0;
-        if (fuse_sc) {
-            @memset(x.greedy[ring..][0..total], true);
-            const v = c.vocab;
-            try x.k.round.argmaxSoftcap(x.s, x.m.s.logits, x.picks.ptr + ring * @sizeOf(Pick), total, v, v, x.m.w.config.final_logit_softcapping);
-        } else {
-            var i: usize = 0;
-            while (i < windows.len) {
-                const l = x.lanes.getPtr(windows[i].stream).?;
-                if (!l.sampled and windows[i].masks.len == 0) {
-                    const start = at;
-                    while (i < windows.len) : (i += 1) {
-                        const wl = x.lanes.getPtr(windows[i].stream).?;
-                        if (wl.sampled or windows[i].masks.len != 0) break;
-                        at += wl.rows.items.len;
-                    }
-                    const run = at - start;
-                    @memset(x.greedy[ring + start ..][0..run], true);
-                    const v = c.vocab;
-                    try x.k.round.argmax(x.s, x.m.s.logits + start * v * 2, x.picks.ptr + (ring + start) * @sizeOf(Pick), run, v, v);
-                } else {
-                    try x.drawRows(l, x.m.s.logits, at, l.rows.items.len, windows[i].positions[0], ring + at, i, windows[i].masks, at);
-                    at += l.rows.items.len;
-                    i += 1;
-                }
-            }
-        }
-        var got: [round_rows]u32 = undefined;
-        try x.tokens(ring, got[0..total]);
-        at = 0;
-        for (windows, out) |w, o| {
-            const l = x.lanes.getPtr(w.stream).?;
-            const n = l.rows.items.len;
-            @memcpy(o.sampled[0..n], got[at..][0..n]);
-            @memcpy(o.drafts[0 .. n - 1], l.rows.items[1..]);
-            l.len = l.base + n;
-            l.hi = @max(l.hi, l.len);
-            at += n;
-        }
-    }
-
-    fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
-        const x = self(ptr);
-        for (windows, paths) |w, path| {
-            const l = x.lanes.getPtr(w.stream) orelse return error.UnknownStream;
-            if (path.len == 0 or path.len > l.rows.items.len) return error.BadKeepPath;
-            for (path, 0..) |idx, i| if (idx != i) return error.ChainsOnly;
-            l.len = l.base + path.len;
-        }
     }
 
     fn draft(_: *anyopaque, requests: []const be.DraftRequest) anyerror!void {

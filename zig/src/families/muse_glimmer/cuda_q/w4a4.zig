@@ -224,11 +224,11 @@ pub const W4a4 = struct {
         try gateUp2Rows(q, s, gate, up, y, codes, sf, inv, rows);
     }
 
-    /// gateUp2 on quantized rows (addRmsQuant2): 1-row-tile kernels to 128 rows, Pair2 64-feature tiles past.
+    /// gateUp2 on quantized rows (addRmsQuant2): Dec2Swi64 through 192 rows, Pair2 64-feature tiles past.
     pub fn gateUp2Rows(q: *const W4a4, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
         if (rows <= 16 and gate.k % 128 == 0) {
             try productTile(s, q.gemm2_swiglu_d16, 16, 128, smem2_d16, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, true);
-        } else if (rows <= 128) {
+        } else if (rows <= 192) {
             try productTile(s, q.gemm2_swiglu_d64, 64, 256, smem2_d64, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, true);
         } else try productEx(s, q.gemm2_swiglu, threads2, smem2, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, rows <= 256);
     }
@@ -252,7 +252,7 @@ pub const W4a4 = struct {
     /// gateUp2Rows plus bit-exact per-row abs max into `row_amax` (u32[rows]) for 1-pass down quantization.
     pub fn gateUp2RowsAmax(q: *const W4a4, d: *const cuda.Driver, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, row_amax: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
         try d.check(d.api.cuMemsetD32Async(row_amax, 0, rows, s.handle), "cuMemsetD32Async");
-        const bm_t: usize = if (rows <= 128) 64 else bm;
+        const bm_t: usize = if (rows <= 192) 64 else bm;
         const rows_t = (rows + bm_t - 1) / bm_t;
         var a: Args = .{};
         for ([_]u64{ codes, sf, inv, gate.codes, gate.scales }) |v| a.add(v);
@@ -263,9 +263,9 @@ pub const W4a4 = struct {
         a.add(y);
         for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, band) }) |v| a.add(int(v));
         a.add(row_amax);
-        const f = if (rows <= 128) q.gemm2_swiglu_d64_amax else q.gemm2_swiglu_amax;
-        const thr: usize = if (rows <= 128) threads else threads2;
-        const sm = if (rows <= 128) smem2_d64 else smem2;
+        const f = if (rows <= 192) q.gemm2_swiglu_d64_amax else q.gemm2_swiglu_amax;
+        const thr: usize = if (rows <= 192) threads else threads2;
+        const sm = if (rows <= 192) smem2_d64 else smem2;
         try goDep(f, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, thr, sm, &a, rows <= 256);
     }
 

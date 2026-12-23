@@ -1,0 +1,463 @@
+// Exact logical-tile tree verify SWA GQA attention (100% bit-identical to 1-row plain decode for every tree and p0).
+#pragma once
+
+__device__ __forceinline__ int wgqa_nth_bit(uint32_t mask, int d) {
+    if (d < 0 || d >= __popc(mask)) return -1;
+    for (int i = 0; i < d; ++i) mask &= (mask - 1u);
+    return __ffs(static_cast<int>(mask)) - 1;
+}
+
+// Exact logical-tile tree verify SWA GQA body: 100% bit-identical to 1-row plain decode for every tree and p0.
+__device__ __forceinline__ void wgqa_tree_segs_rows(const WgqaSegs& sg, const __nv_bfloat16* __restrict__ q,
+                                                    const __nv_bfloat16* __restrict__ kc,
+                                                    const __nv_bfloat16* __restrict__ vc,
+                                                    const int* __restrict__ slot_ptr,
+                                                    const uint16_t* __restrict__ anc_mask,
+                                                    const uint8_t* __restrict__ depth_ptr,
+                                                    __nv_bfloat16* __restrict__ out, int H, int HK, int G, float scale,
+                                                    int win, int ring) {
+    constexpr int D = 128, C = 16, K16 = 8, WARPS = WGQA_HEADS, THREADS = 32 * WARPS, ITEM = BN * C;
+    extern __shared__ uint4 wsmem[];
+    __shared__ float tbuf[WARPS][16][16];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, qd = lane % 4, mt = lane / 8;
+    const int seg = blockIdx.x, hy = blockIdx.y;
+    const int groups = G / WARPS;
+    const int hk = hy / groups, head = hk * G + (hy % groups) * WARPS + warp;
+    const int row_base = sg.ROW0[seg], W_init = sg.ROWS[seg];
+    if (W_init <= 0) return;
+    const int p0 = sg.META[seg][0];
+    const int slot = slot_ptr ? slot_ptr[row_base] : 0;
+
+    const int t0 = win > 0 ? max(p0 - win + 1, 0) / BN : 0;
+    const int whole = p0 / BN;
+    const int r0 = g, r1 = g + 8;
+
+    auto stage_tile = [&](int tile, int is_v, int slot_idx, auto check_limit) {
+        constexpr bool CHK = decltype(check_limit)::value;
+        const int key0 = tile * BN;
+        const int base = ring > 0 ? key0 % ring : key0;
+        const __nv_bfloat16* src = (is_v ? vc : kc) + static_cast<int64_t>(slot) * ring * HK * D;
+        const int lim = p0 + W_init;
+#pragma unroll
+        for (int j = 0; j < ITEM / THREADS; ++j) {
+            const int i = threadIdx.x + j * THREADS, r = i / C, c = i % C;
+            int row = base + r;
+            if (ring > 0 && row >= ring) row -= ring;
+            const bool in = !CHK || (key0 + r < lim);
+            cp16z(wsmem + slot_idx * ITEM + sw<D>(r, c), src + ((int64_t)(in ? row : 0) * HK + hk) * D + c * 8, in);
+        }
+    };
+
+    uint32_t qa[K16][4];
+    {
+        const __nv_bfloat16* q_s = q + static_cast<int64_t>(row_base) * H * D;
+        const uint32_t* q0 = reinterpret_cast<const uint32_t*>(q_s + ((int64_t)min(r0, W_init - 1) * H + head) * D);
+        const uint32_t* q1 = reinterpret_cast<const uint32_t*>(q_s + ((int64_t)min(r1, W_init - 1) * H + head) * D);
+#pragma unroll
+        for (int k = 0; k < K16; ++k) {
+            qa[k][0] = r0 < W_init ? q0[8 * k + qd] : 0u;
+            qa[k][1] = r1 < W_init ? q1[8 * k + qd] : 0u;
+            qa[k][2] = r0 < W_init ? q0[8 * k + qd + 4] : 0u;
+            qa[k][3] = r1 < W_init ? q1[8 * k + qd + 4] : 0u;
+        }
+    }
+
+    float o[C][4];
+#pragma unroll
+    for (int i = 0; i < C; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
+
+    // 1. Whole prefix tiles [t0 .. whole - 1]: keys < p0 have identical physical and logical indices.
+    if (t0 < whole) {
+        stage_tile(t0, 0, 0, std::false_type{});
+        commit();
+        auto step_pref = [&](int t, auto masked) {
+            constexpr bool MASK = decltype(masked)::value;
+            float sc[8][4];
+            cp_wait<0>();
+            __syncthreads();
+            stage_tile(t, 1, 1, std::false_type{});
+            commit();
+            const uint4* ks = wsmem;
+#pragma unroll
+            for (int k = 0; k < K16; ++k) {
+#pragma unroll
+                for (int n = 0; n < 8; n += 2) {
+                    uint32_t b[4];
+                    ldmatrix4(b, ks + sw<D>(8 * (n + mt / 2) + lane % 8, 2 * k + mt % 2));
+                    if (k == 0) {
+                        mma0(sc[n], qa[k], b[0], b[1]);
+                        mma0(sc[n + 1], qa[k], b[2], b[3]);
+                    } else {
+                        mma(sc[n], qa[k], b[0], b[1]);
+                        mma(sc[n + 1], qa[k], b[2], b[3]);
+                    }
+                }
+            }
+            float a0, a1;
+            const int d0 = (MASK && depth_ptr && r0 < W_init) ? static_cast<int>(depth_ptr[row_base + r0]) : r0;
+            const int d1 = (MASK && depth_ptr && r1 < W_init) ? static_cast<int>(depth_ptr[row_base + r1]) : r1;
+            const int lo0 = win > 0 ? p0 + d0 - win + 1 : 0;
+            const int lo1 = win > 0 ? p0 + d1 - win + 1 : 0;
+            wgqa_fold<MASK>(sc, t * BN + 2 * qd, lo0, lo1, p0 - 1, p0 - 1, scale, m0, m1, l0, l1, a0, a1);
+#pragma unroll
+            for (int i = 0; i < C; ++i) {
+                o[i][0] = __fmul_rn(o[i][0], a0);
+                o[i][1] = __fmul_rn(o[i][1], a0);
+                o[i][2] = __fmul_rn(o[i][2], a1);
+                o[i][3] = __fmul_rn(o[i][3], a1);
+            }
+            uint32_t pa[4][4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                pa[j][0] = pack(sc[2 * j][0], sc[2 * j][1]);
+                pa[j][1] = pack(sc[2 * j][2], sc[2 * j][3]);
+                pa[j][2] = pack(sc[2 * j + 1][0], sc[2 * j + 1][1]);
+                pa[j][3] = pack(sc[2 * j + 1][2], sc[2 * j + 1][3]);
+            }
+            cp_wait<0>();
+            __syncthreads();
+            if (t + 1 < whole) stage_tile(t + 1, 0, 0, std::false_type{});
+            commit();
+            const uint4* vs = wsmem + ITEM;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+#pragma unroll
+                for (int i = 0; i < C; i += 2) {
+                    uint32_t b[4];
+                    ldmatrix4t(b, vs + sw<D>(16 * j + 8 * (mt % 2) + lane % 8, i + mt / 2));
+                    mma(o[i], pa[j], b[0], b[1]);
+                    mma(o[i + 1], pa[j], b[2], b[3]);
+                }
+            }
+        };
+        const int hi_lo = win > 0 ? p0 + W_init - 1 - win + 1 : 0;
+        const int wlo = min(whole, max(t0, hi_lo > 0 ? (hi_lo + BN - 1) / BN : 0));
+        int t = t0;
+        for (; t < wlo; ++t) step_pref(t, std::true_type{});
+        for (; t < whole; ++t) step_pref(t, std::false_type{});
+        cp_wait<0>();
+        __syncthreads();
+    }
+
+    const int rem = p0 - whole * BN;
+    const bool has_t1 = (rem + W_init) > BN;
+
+    // 2. Tail Q*K scores on physical tile `whole + 1` (if rem + W_init > 64) then `whole`, keeping peak regs minimal.
+    stage_tile(whole, 0, 0, std::true_type{});
+    if (has_t1) stage_tile(whole + 1, 0, 1, std::true_type{});
+    commit();
+    cp_wait<0>();
+    __syncthreads();
+
+    if (has_t1) {
+        const uint4* ks = wsmem + ITEM;
+        float sc1[2][4];
+#pragma unroll
+        for (int k = 0; k < K16; ++k) {
+            uint32_t b[4];
+            ldmatrix4(b, ks + sw<D>(8 * (mt / 2) + lane % 8, 2 * k + mt % 2));
+            if (k == 0) {
+                mma0(sc1[0], qa[k], b[0], b[1]);
+                mma0(sc1[1], qa[k], b[2], b[3]);
+            } else {
+                mma(sc1[0], qa[k], b[0], b[1]);
+                mma(sc1[1], qa[k], b[2], b[3]);
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int k0 = BN + 8 * u + 2 * qd - rem, k1 = k0 + 1;
+            if (k0 >= 0 && k0 < W_init) {
+                tbuf[warp][r0][k0] = sc1[u][0];
+                tbuf[warp][r1][k0] = sc1[u][2];
+            }
+            if (k1 >= 0 && k1 < W_init) {
+                tbuf[warp][r0][k1] = sc1[u][1];
+                tbuf[warp][r1][k1] = sc1[u][3];
+            }
+        }
+    }
+    float sc[8][4];
+    {
+        const uint4* ks = wsmem;
+#pragma unroll
+        for (int k = 0; k < K16; ++k) {
+#pragma unroll
+            for (int n = 0; n < 8; n += 2) {
+                uint32_t b[4];
+                ldmatrix4(b, ks + sw<D>(8 * (n + mt / 2) + lane % 8, 2 * k + mt % 2));
+                if (k == 0) {
+                    mma0(sc[n], qa[k], b[0], b[1]);
+                    mma0(sc[n + 1], qa[k], b[2], b[3]);
+                } else {
+                    mma(sc[n], qa[k], b[0], b[1]);
+                    mma(sc[n + 1], qa[k], b[2], b[3]);
+                }
+            }
+        }
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            const int c0 = 8 * n + 2 * qd, c1 = c0 + 1;
+            if (c0 >= rem && c0 - rem < W_init) {
+                tbuf[warp][r0][c0 - rem] = sc[n][0];
+                tbuf[warp][r1][c0 - rem] = sc[n][2];
+            }
+            if (c1 >= rem && c1 - rem < W_init) {
+                tbuf[warp][r0][c1 - rem] = sc[n][1];
+                tbuf[warp][r1][c1 - rem] = sc[n][3];
+            }
+        }
+    }
+    __syncthreads();
+
+    // Stage V of physical tile `whole` into slot 0 (and `whole + 1` into slot 1 if has_t1).
+    stage_tile(whole, 1, 0, std::true_type{});
+    if (has_t1) stage_tile(whole + 1, 1, 1, std::true_type{});
+    commit();
+    cp_wait<0>();
+    __syncthreads();
+
+    const uint32_t wmask = (W_init >= 16) ? 0xffffu : ((1u << W_init) - 1u);
+    const uint32_t m_pack =
+        ((r0 < W_init) ? ((anc_mask ? static_cast<uint32_t>(anc_mask[row_base + r0]) : ((1u << (r0 + 1)) - 1u)) & wmask)
+                       : 0u) |
+        (((r1 < W_init) ? ((anc_mask ? static_cast<uint32_t>(anc_mask[row_base + r1]) : ((1u << (r1 + 1)) - 1u)) & wmask)
+                        : 0u)
+         << 16);
+    const int d0 = (depth_ptr && r0 < W_init) ? static_cast<int>(depth_ptr[row_base + r0]) : r0;
+    const int d1 = (depth_ptr && r1 < W_init) ? static_cast<int>(depth_ptr[row_base + r1]) : r1;
+    const int lo0 = win > 0 ? p0 + d0 - win + 1 : 0;
+    const int lo1 = win > 0 ? p0 + d1 - win + 1 : 0;
+    const uint32_t mask0 = m_pack & 0xffffu;
+    const uint32_t mask1 = m_pack >> 16;
+
+    // 3a. Logical tail tile `whole` (columns 0..63).
+    {
+        const int base_pos = whole * BN;
+        float tm0 = -INFINITY, tm1 = -INFINITY;
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int col = 8 * n + 2 * qd + (e & 1);
+                const int lpos = base_pos + col;
+                const bool is_r1 = e >= 2;
+                const int lo_r = is_r1 ? lo1 : lo0;
+                float raw = -INFINITY;
+                bool ok = false;
+                if (col < rem) {
+                    if (lpos >= lo_r) {
+                        raw = sc[n][e];
+                        ok = true;
+                    }
+                } else {
+                    const int pk = wgqa_nth_bit(is_r1 ? mask1 : mask0, col - rem);
+                    if (pk >= 0 && lpos >= lo_r) {
+                        raw = tbuf[warp][is_r1 ? r1 : r0][pk];
+                        ok = true;
+                    }
+                }
+                sc[n][e] = ok ? __fmul_rn(raw, scale) : -INFINITY;
+            }
+            tm0 = fmaxf(tm0, fmaxf(sc[n][0], sc[n][1]));
+            tm1 = fmaxf(tm1, fmaxf(sc[n][2], sc[n][3]));
+        }
+        for (int x = 1; x <= 2; x *= 2) {
+            tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, x));
+            tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, x));
+        }
+        const bool act0 = tm0 != -INFINITY, act1 = tm1 != -INFINITY;
+        const float n0 = act0 ? fmaxf(m0, tm0) : m0, n1 = act1 ? fmaxf(m1, tm1) : m1;
+        const float a0 = act0 ? (m0 == -INFINITY ? 0.0f : texp(__fsub_rn(m0, n0))) : 1.0f;
+        const float a1 = act1 ? (m1 == -INFINITY ? 0.0f : texp(__fsub_rn(m1, n1))) : 1.0f;
+        float c0[8], c1[8];
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            sc[n][0] = (act0 && sc[n][0] != -INFINITY) ? texp(__fsub_rn(sc[n][0], n0)) : 0.0f;
+            sc[n][1] = (act0 && sc[n][1] != -INFINITY) ? texp(__fsub_rn(sc[n][1], n0)) : 0.0f;
+            sc[n][2] = (act1 && sc[n][2] != -INFINITY) ? texp(__fsub_rn(sc[n][2], n1)) : 0.0f;
+            sc[n][3] = (act1 && sc[n][3] != -INFINITY) ? texp(__fsub_rn(sc[n][3], n1)) : 0.0f;
+            c0[n] = __fadd_rn(sc[n][0], sc[n][1]);
+            c1[n] = __fadd_rn(sc[n][2], sc[n][3]);
+        }
+        l0 = __fmaf_rn(l0, a0, rowsum(c0));
+        l1 = __fmaf_rn(l1, a1, rowsum(c1));
+        m0 = n0;
+        m1 = n1;
+
+        uint32_t pa[4][4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            pa[j][0] = pack(sc[2 * j][0], sc[2 * j][1]);
+            pa[j][1] = pack(sc[2 * j][2], sc[2 * j][3]);
+            pa[j][2] = pack(sc[2 * j + 1][0], sc[2 * j + 1][1]);
+            pa[j][3] = pack(sc[2 * j + 1][2], sc[2 * j + 1][3]);
+        }
+
+#pragma unroll
+        for (int i = 0; i < C; ++i) {
+            o[i][0] = __fmul_rn(o[i][0], a0);
+            o[i][1] = __fmul_rn(o[i][1], a0);
+            o[i][2] = __fmul_rn(o[i][2], a1);
+            o[i][3] = __fmul_rn(o[i][3], a1);
+        }
+
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int col0 = 16 * j;
+            if (col0 + 16 <= rem) {
+#pragma unroll
+                for (int i = 0; i < C; i += 2) {
+                    uint32_t b[4];
+                    ldmatrix4t(b, wsmem + sw<D>(16 * j + 8 * (mt % 2) + lane % 8, i + mt / 2));
+                    mma(o[i], pa[j], b[0], b[1]);
+                    mma(o[i + 1], pa[j], b[2], b[3]);
+                }
+            } else if (col0 < rem + W_init) {
+                for (int r = 0; r < W_init; ++r) {
+                    const uint32_t mp = __shfl_sync(0xffffffffu, m_pack, 4 * (r & 7));
+                    const uint32_t mr = (r >= 8) ? (mp >> 16) : (mp & 0xffffu);
+                    auto map_k = [&](int col) -> int {
+                        if (col < rem) return col;
+                        const int pk = wgqa_nth_bit(mr, col - rem);
+                        return pk >= 0 ? (rem + pk) : -1;
+                    };
+                    const int k0 = map_k(col0 + 2 * qd), k1 = map_k(col0 + 2 * qd + 1);
+                    const int k2 = map_k(col0 + 8 + 2 * qd), k3 = map_k(col0 + 8 + 2 * qd + 1);
+                    if (__all_sync(0xffffffffu, k0 < 0 && k1 < 0 && k2 < 0 && k3 < 0)) continue;
+                    const bool hit0 = (r == r0), hit1 = (r == r1);
+                    auto v16 = [&](int k, int col_i) -> uint32_t {
+                        return (k < 0) ? 0u : static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(wsmem + sw<D>(k, col_i))[g]);
+                    };
+#pragma unroll
+                    for (int i = 0; i < C; ++i) {
+                        const uint32_t b0 = v16(k0, i) | (v16(k1, i) << 16);
+                        const uint32_t b1 = v16(k2, i) | (v16(k3, i) << 16);
+                        float tmp[4] = {o[i][0], o[i][1], o[i][2], o[i][3]};
+                        mma(tmp, pa[j], b0, b1);
+                        if (hit0) {
+                            o[i][0] = tmp[0];
+                            o[i][1] = tmp[1];
+                        }
+                        if (hit1) {
+                            o[i][2] = tmp[2];
+                            o[i][3] = tmp[3];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3b. Logical tail tile `whole + 1` (only columns 0..15 can have col - rem < W_init <= 16).
+    if (has_t1) {
+        const int base_pos = (whole + 1) * BN;
+        float sc1[2][4];
+        float tm0 = -INFINITY, tm1 = -INFINITY;
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int lc = 8 * n + 2 * qd + (e & 1);
+                const int lpos = base_pos + lc;
+                const bool is_r1 = e >= 2;
+                const int lo_r = is_r1 ? lo1 : lo0;
+                const int pk = wgqa_nth_bit(is_r1 ? mask1 : mask0, BN + lc - rem);
+                sc1[n][e] = (pk >= 0 && lpos >= lo_r) ? __fmul_rn(tbuf[warp][is_r1 ? r1 : r0][pk], scale) : -INFINITY;
+            }
+            tm0 = fmaxf(tm0, fmaxf(sc1[n][0], sc1[n][1]));
+            tm1 = fmaxf(tm1, fmaxf(sc1[n][2], sc1[n][3]));
+        }
+        for (int x = 1; x <= 2; x *= 2) {
+            tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, x));
+            tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, x));
+        }
+        const bool act0 = tm0 != -INFINITY, act1 = tm1 != -INFINITY;
+        const float n0 = act0 ? fmaxf(m0, tm0) : m0, n1 = act1 ? fmaxf(m1, tm1) : m1;
+        const float a0 = act0 ? (m0 == -INFINITY ? 0.0f : texp(__fsub_rn(m0, n0))) : 1.0f;
+        const float a1 = act1 ? (m1 == -INFINITY ? 0.0f : texp(__fsub_rn(m1, n1))) : 1.0f;
+        float c0[8] = {}, c1[8] = {};
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            sc1[n][0] = (act0 && sc1[n][0] != -INFINITY) ? texp(__fsub_rn(sc1[n][0], n0)) : 0.0f;
+            sc1[n][1] = (act0 && sc1[n][1] != -INFINITY) ? texp(__fsub_rn(sc1[n][1], n0)) : 0.0f;
+            sc1[n][2] = (act1 && sc1[n][2] != -INFINITY) ? texp(__fsub_rn(sc1[n][2], n1)) : 0.0f;
+            sc1[n][3] = (act1 && sc1[n][3] != -INFINITY) ? texp(__fsub_rn(sc1[n][3], n1)) : 0.0f;
+            c0[n] = __fadd_rn(sc1[n][0], sc1[n][1]);
+            c1[n] = __fadd_rn(sc1[n][2], sc1[n][3]);
+        }
+        l0 = __fmaf_rn(l0, a0, rowsum(c0));
+        l1 = __fmaf_rn(l1, a1, rowsum(c1));
+        m0 = n0;
+        m1 = n1;
+
+        const uint32_t pa1[4] = {
+            pack(sc1[0][0], sc1[0][1]),
+            pack(sc1[0][2], sc1[0][3]),
+            pack(sc1[1][0], sc1[1][1]),
+            pack(sc1[1][2], sc1[1][3]),
+        };
+
+#pragma unroll
+        for (int i = 0; i < C; ++i) {
+            o[i][0] = __fmul_rn(o[i][0], a0);
+            o[i][1] = __fmul_rn(o[i][1], a0);
+            o[i][2] = __fmul_rn(o[i][2], a1);
+            o[i][3] = __fmul_rn(o[i][3], a1);
+        }
+
+        for (int r = 0; r < W_init; ++r) {
+            const uint32_t mp = __shfl_sync(0xffffffffu, m_pack, 4 * (r & 7));
+            const uint32_t mr = (r >= 8) ? (mp >> 16) : (mp & 0xffffu);
+            auto map_k1 = [&](int lc) -> int {
+                const int pk = wgqa_nth_bit(mr, BN + lc - rem);
+                return pk >= 0 ? (rem + pk) : -1;
+            };
+            const int k0 = map_k1(2 * qd), k1 = map_k1(2 * qd + 1);
+            const int k2 = map_k1(8 + 2 * qd), k3 = map_k1(8 + 2 * qd + 1);
+            if (__all_sync(0xffffffffu, k0 < 0 && k1 < 0 && k2 < 0 && k3 < 0)) continue;
+            const bool hit0 = (r == r0), hit1 = (r == r1);
+            auto v16 = [&](int k, int col_i) -> uint32_t {
+                return (k < 0) ? 0u : static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(wsmem + sw<D>(k, col_i))[g]);
+            };
+#pragma unroll
+            for (int i = 0; i < C; ++i) {
+                const uint32_t b0 = v16(k0, i) | (v16(k1, i) << 16);
+                const uint32_t b1 = v16(k2, i) | (v16(k3, i) << 16);
+                float tmp[4] = {o[i][0], o[i][1], o[i][2], o[i][3]};
+                mma(tmp, pa1, b0, b1);
+                if (hit0) {
+                    o[i][0] = tmp[0];
+                    o[i][1] = tmp[1];
+                }
+                if (hit1) {
+                    o[i][2] = tmp[2];
+                    o[i][3] = tmp[3];
+                }
+            }
+        }
+    }
+
+    const int W = sg.ROWS[seg];
+    __nv_bfloat16* out_s = out + static_cast<int64_t>(sg.ROW0[seg]) * H * D;
+#pragma unroll
+    for (int i = 0; i < C; ++i) {
+        const int d = 8 * i + 2 * qd;
+        if (r0 < W)
+            *reinterpret_cast<uint32_t*>(out_s + ((int64_t)r0 * H + head) * D + d) =
+                pack(tdiv(o[i][0], l0), tdiv(o[i][1], l0));
+        if (r1 < W)
+            *reinterpret_cast<uint32_t*>(out_s + ((int64_t)r1 * H + head) * D + d) =
+                pack(tdiv(o[i][2], l1), tdiv(o[i][3], l1));
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(WGQA_THREADS, 2)
+    tf_wattn_gqa_128_tree_segs(const WgqaSegs sg, const __nv_bfloat16* __restrict__ q,
+                               const __nv_bfloat16* __restrict__ kc, const __nv_bfloat16* __restrict__ vc,
+                               const int* __restrict__ slot_ptr, const uint16_t* __restrict__ anc_mask,
+                               const uint8_t* __restrict__ depth_ptr, __nv_bfloat16* __restrict__ out, int H, int HK,
+                               int G, float scale, int win, int ring) {
+    wgqa_tree_segs_rows(sg, q, kc, vc, slot_ptr, anc_mask, depth_ptr, out, H, HK, G, scale, win, ring);
+}

@@ -1,0 +1,143 @@
+//! Muse Glimmer 1.5 batched chain/tree verify and KV compaction helpers for lanes.Backend.
+const std = @import("std");
+const cuda = @import("cuda");
+const lanes = @import("lanes");
+const c = @import("config.zig");
+const kern = @import("kernels.zig");
+const mdl = @import("model.zig");
+const bmod = @import("backend.zig");
+
+const be = lanes.backend;
+const Backend = bmod.Backend;
+const Pick = cuda.tree_round.Pick;
+
+pub fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
+    const x = Backend.self(ptr);
+    const chains = try x.gpa.alloc(mdl.Chain, windows.len);
+    defer x.gpa.free(chains);
+    var total: usize = 0;
+    for (windows, chains) |w, *ch| {
+        if (w.held != 0) return error.NoHeldDrafts;
+        if (w.parents != null and x.m.kv_fmt != .i8_wht) return error.ChainsOnly;
+        if (w.masks.len != 0 and w.masks.len != w.rows() * bmod.words) return error.InvalidGrammarMasks;
+        const l = x.lanes.getPtr(w.stream) orelse return error.UnknownStream;
+        if (w.rows() > bmod.max_window) return error.WindowTooWide;
+        l.base = l.len;
+        l.rows.clearRetainingCapacity();
+        try l.rows.append(x.gpa, w.pending);
+        try l.rows.appendSlice(x.gpa, w.tokens);
+        if (w.parents) |ps| {
+            if (ps.len != l.rows.items.len or w.positions.len != l.rows.items.len) return error.PositionMismatch;
+            var depths: [bmod.max_window]u64 = undefined;
+            for (ps, w.positions, 0..) |p, pos, r| {
+                if (r == 0) {
+                    if (p != -1) return error.PositionMismatch;
+                    depths[0] = 0;
+                } else {
+                    if (p < 0 or p >= @as(i32, @intCast(r))) return error.PositionMismatch;
+                    depths[r] = depths[@intCast(p)] + 1;
+                }
+                if (pos != l.base + depths[r] + 1) return error.PositionMismatch;
+            }
+        } else {
+            for (w.positions, 0..) |pos, r| if (pos != l.base + r + 1) return error.PositionMismatch;
+        }
+        ch.* = .{ .slot = l.slot, .p0 = l.base, .tokens = l.rows.items, .parents = w.parents };
+        total += l.rows.items.len;
+    }
+    if (total > bmod.round_rows) return error.RoundTooWide;
+    const fuse_sc = chains.len > 1 and blk: {
+        for (windows) |w| {
+            const l = x.lanes.getPtr(w.stream).?;
+            if (l.sampled or w.masks.len != 0) break :blk false;
+        }
+        break :blk true;
+    };
+    try mdl.forwardEx(x.m, x.k, x.s, chains, false, 0, total, fuse_sc);
+    var at: usize = 0;
+    if (fuse_sc) {
+        @memset(x.greedy[bmod.ring..][0..total], true);
+        const v = c.vocab;
+        try x.k.round.argmaxSoftcap(x.s, x.m.s.logits, x.picks.ptr + bmod.ring * @sizeOf(Pick), total, v, v, x.m.w.config.final_logit_softcapping);
+    } else {
+        var i: usize = 0;
+        while (i < windows.len) {
+            const l = x.lanes.getPtr(windows[i].stream).?;
+            if (!l.sampled and windows[i].masks.len == 0) {
+                const start = at;
+                while (i < windows.len) : (i += 1) {
+                    const wl = x.lanes.getPtr(windows[i].stream).?;
+                    if (wl.sampled or windows[i].masks.len != 0) break;
+                    at += wl.rows.items.len;
+                }
+                const run_n = at - start;
+                @memset(x.greedy[bmod.ring + start ..][0..run_n], true);
+                const v = c.vocab;
+                try x.k.round.argmax(x.s, x.m.s.logits + start * v * 2, x.picks.ptr + (bmod.ring + start) * @sizeOf(Pick), run_n, v, v);
+            } else if (l.sampled and windows[i].masks.len == 0) {
+                const start = at;
+                var pos_m: [bmod.round_rows]i32 = undefined;
+                var rule_m: [bmod.round_rows]cuda.sample.Rule = undefined;
+                while (i < windows.len) : (i += 1) {
+                    const wl = x.lanes.getPtr(windows[i].stream).?;
+                    if (!wl.sampled or windows[i].masks.len != 0) break;
+                    const rv = wl.rule_val.?;
+                    for (windows[i].positions) |pos| {
+                        pos_m[at - start] = @intCast(pos - 1);
+                        rule_m[at - start] = rv;
+                        at += 1;
+                    }
+                }
+                const run_n = at - start;
+                @memset(x.greedy[bmod.ring + start ..][0..run_n], false);
+                const v = c.vocab;
+                const mp = x.meta.ptr + start * 4;
+                const rp = x.rules.ptr + start * @sizeOf(cuda.sample.Rule);
+                const sp = x.draw_scratch.ptr + start * cuda.sample.Draws.row_scratch;
+                try x.upload(mp, std.mem.sliceAsBytes(pos_m[0..run_n]));
+                try x.upload(rp, std.mem.sliceAsBytes(rule_m[0..run_n]));
+                try x.k.draws.drawRows(x.s, x.m.s.logits + start * v * 2, v, rp, mp, x.tok.ptr + (bmod.ring + start) * 4, run_n, sp);
+            } else {
+                try x.drawRows(l, x.m.s.logits, at, windows[i].positions, bmod.ring + at, at, windows[i].masks, at);
+                at += l.rows.items.len;
+                i += 1;
+            }
+        }
+    }
+    var got: [bmod.round_rows]u32 = undefined;
+    try x.tokens(bmod.ring, got[0..total]);
+    at = 0;
+    for (windows, out) |w, o| {
+        const l = x.lanes.getPtr(w.stream).?;
+        const n = l.rows.items.len;
+        @memcpy(o.sampled[0..n], got[at..][0..n]);
+        @memcpy(o.drafts[0 .. n - 1], l.rows.items[1..]);
+        l.len = l.base + n;
+        l.hi = @max(l.hi, l.len);
+        at += n;
+    }
+}
+
+pub fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
+    const x = Backend.self(ptr);
+    for (windows, paths) |w, path| {
+        const l = x.lanes.getPtr(w.stream) orelse return error.UnknownStream;
+        if (path.len == 0 or path.len > l.rows.items.len) return error.BadKeepPath;
+        var is_prefix = true;
+        for (path, 0..) |idx, i| {
+            if (idx >= l.rows.items.len) return error.BadKeepPath;
+            if (i == 0) {
+                if (idx != 0) return error.BadKeepPath;
+            } else if (idx <= path[i - 1]) return error.BadKeepPath;
+            if (idx != i) is_prefix = false;
+        }
+        if (!is_prefix) {
+            if (x.m.kv_fmt != .i8_wht) return error.ChainsOnly;
+            var kp: kern.Kernels.KeepPath = .{};
+            @memcpy(kp.r[0..path.len], path);
+            try x.k.keepSwa(x.s, x.m.rings, x.m.slots, mdl.ring, x.m.w.kv_width, l.slot, @intCast(l.base), kp, path.len, mdl.sliding_layers);
+            try x.k.keepI8(x.s, x.m.arena, x.m.tableOf(l.slot), x.m.pageBytes(), x.m.layerPageBytes(), kern.page, x.m.w.kv_width, x.m.w.kv_heads, @intCast(l.base), kp, path.len, mdl.full_layers);
+        }
+        l.len = l.base + path.len;
+    }
+}

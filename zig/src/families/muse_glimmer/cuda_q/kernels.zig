@@ -66,6 +66,8 @@ pub const Kernels = struct {
     chunk: Function,
     merge: Function,
     embed_nvfp4: Function,
+    keep_swa: Function,
+    keep_i8: Function,
     kv8: kv8_mod.Kv8,
     kv_fmt: KvFmt = .i8_wht,
     w4a4: ?W4a4 = null,
@@ -96,6 +98,8 @@ pub const Kernels = struct {
         k.chunk = try m[3].function("tf_nemo_attn_chunk_segs");
         k.merge = try m[3].function("tf_nemo_attn_merge_segs");
         k.embed_nvfp4 = try m[4].function("tf_mg_embed_nvfp4");
+        k.keep_swa = try m[4].function("tf_mg_keep_swa");
+        k.keep_i8 = try m[4].function("tf_mg_keep_i8");
         const cap_major = (try ctx.capability()) / 10;
         k.frag = cap_major == 12;
         k.lane = try cuda.qmmf.Lane.loadImage(d, cap_major, if (k.frag) cuda.kernels.qmmf_frag else cuda.kernels.qmmf);
@@ -158,6 +162,32 @@ pub const Kernels = struct {
         a.add(out);
         a.add(int(d));
         try go(k.embed_nvfp4, s, .{ rows, (d / 16 + 255) / 256, 1 }, 256, 0, &a);
+    }
+
+    pub const KeepPath = extern struct { r: [16]u32 = @splat(0) };
+
+    /// Forward in-place compaction of sliding-window KV rings across all (layer, K/V) planes for one slot.
+    pub fn keepSwa(k: *const Kernels, s: Stream, rings: u64, slots: usize, ring_len: usize, kv_w: usize, slot: usize, base: usize, path: KeepPath, keep_len: usize, sliding_layers: usize) !void {
+        if (keep_len == 0) return;
+        var a: Args = .{};
+        a.add(rings);
+        for ([_]usize{ slots, ring_len, kv_w, slot, base }) |v| a.add(int(v));
+        a.add(path);
+        a.add(int(keep_len));
+        try go(k.keep_swa, s, .{ 2 * sliding_layers, 1, 1 }, 32, 0, &a);
+    }
+
+    /// Forward in-place compaction of paged i8_wht global KV caches across all full layers for one stream.
+    pub fn keepI8(k: *const Kernels, s: Stream, arena: u64, pt: u64, page_bytes: usize, layer_page_bytes: usize, page_len: usize, kv_w: usize, kv_h: usize, base: usize, path: KeepPath, keep_len: usize, full_layers: usize) !void {
+        if (keep_len == 0) return;
+        var a: Args = .{};
+        for ([_]u64{ arena, pt }) |v| a.add(v);
+        a.add(@as(i64, @intCast(page_bytes)));
+        a.add(@as(i64, @intCast(layer_page_bytes)));
+        for ([_]usize{ page_len, kv_w, kv_h, base }) |v| a.add(int(v));
+        a.add(path);
+        a.add(int(keep_len));
+        try go(k.keep_i8, s, .{ full_layers, 1, 1 }, 32, 0, &a);
     }
 
     /// Write rows of interleaved [k, v] (width 2 * kv_width) into paged KV caches.

@@ -139,16 +139,43 @@ pub fn absorbFn(ptr: *anyopaque, items: []const dr.Absorb) anyerror!void {
     const ring_stride = mdl.tap_rows * width;
     for (items) |it| {
         const l = self.lanes.get(it.stream) orelse return error.DraftStreamUnknown;
-        if (it.rows != null) return error.DraftTreesUnsupported;
+        if (it.offered > 0 and l.grown > 0) {
+            var prefix: [block]u32 = undefined;
+            for (prefix[0..@min(it.follow.len, prefix.len)], 0..) |*x, i| x.* = @intCast(i);
+            const kept = it.rows orelse prefix[0..@min(it.follow.len, prefix.len)];
+            self.landing.observeTree(it.stream.sampling != null, l.parents[0..l.grown], l.own[0..l.grown], it.offered, kept);
+        }
+        l.grown = 0;
         const f = it.features;
         if (f.space != .device or f.dtype != .bf16 or f.row_bytes != width) return error.DraftFeaturesUnsupported;
         if (it.start > l.end or l.end == 0) l.from = it.start;
+        const slot: u32 = @intCast((f.buffer - tap_base) / ring_stride);
+        const ring_base = self.m.tapRing(slot) orelse return error.NoTaps;
+        if (it.rows) |rs| {
+            if (rs.len > block) return error.DraftFeaturesUnsupported;
+            if (rs.len > 0) {
+                if (self.abs_rows + rs.len > absorb_rows or self.pieces.items.len == max_pieces) try flushAbsorb(self);
+                const piece_begin = self.abs_rows;
+                for (rs) |r| {
+                    const row: usize = @intCast((f.offset + r) % mdl.tap_rows);
+                    try self.d.check(self.d.api.cuMemcpyDtoDAsync_v2(
+                        self.tap_in + self.abs_rows * width,
+                        ring_base + row * width,
+                        width,
+                        self.s.handle,
+                    ), "cuMemcpyDtoDAsync");
+                    self.abs_rows += 1;
+                }
+                self.pieces.appendAssumeCapacity(.{ .lane = l, .begin = piece_begin, .pos = it.start });
+            }
+            l.end = it.start + rs.len;
+            l.held_len = 0;
+            continue;
+        }
         const end = it.start + f.rows;
         var keep_from = if (it.prompt) @max(it.start, it.stream.prompt_len -| (self.cfg.window + self.cfg.block_size)) else it.start;
         if (f.rows > mdl.tap_rows) keep_from = @max(keep_from, end - mdl.tap_rows);
         if (keep_from > it.start) l.from = @max(l.from, keep_from);
-        const slot: u32 = @intCast((f.buffer - tap_base) / ring_stride);
-        const ring_base = self.m.tapRing(slot) orelse return error.NoTaps;
         var at: u64 = keep_from;
         while (at < end) {
             const row: usize = @intCast((f.offset + (at - it.start)) % mdl.tap_rows);
@@ -236,7 +263,7 @@ fn holdBatch(self: *Drafter, items: []const dr.Hold) !void {
     var pending: [max_batch]u32 = undefined;
     var anchors: [max_batch]u64 = undefined;
     for (items, 0..) |it, j| {
-        if (it.lanes != null) return error.DraftTreesUnsupported;
+        if (it.lanes != null and self.tree_nodes == 0) return error.DraftTreesUnsupported;
         if (it.depth > draft_depth) return error.DraftDepthTooLarge;
         if (it.position == 0) return error.DraftDepthTooLarge;
         ls[j] = self.lanes.get(it.stream) orelse return error.DraftStreamUnknown;
@@ -255,8 +282,38 @@ fn holdBatch(self: *Drafter, items: []const dr.Hold) !void {
     try self.d.check(self.d.api.cuMemcpyDtoHAsync_v2(hid[0 .. n1 * 256].ptr, self.hid, n1 * 256 * 2, self.s.handle), "cuMemcpyDtoHAsync");
     try self.s.synchronize();
 
+    var hid_f32: [draft_depth * 256]f32 = undefined;
     for (items, ls[0..S], 0..) |it, l, j| {
         const off = j * draft_depth;
+        l.grown = 0;
+        l.greedy = it.sampling == null;
+        if (it.lanes != null or self.tree_nodes > 0) {
+            const h_src = hid[off * 256 ..][0 .. draft_depth * 256];
+            for (h_src, &hid_f32) |hb, *hf| hf.* = @bitCast(@as(u32, hb) << 16);
+            const cand: lanes.draft_tree.Candidates = .{
+                .topk = self.cfg.sel_top_k,
+                .rank = self.cfg.sel_rank,
+                .predecessor = self.pred_cb,
+                .successor = self.succ_cb,
+                .sampling = it.sampling,
+                .position = it.position,
+                .apart = .{
+                    .ids = ids[off * 16 ..][0 .. draft_depth * 16],
+                    .logits = vals[off * 16 ..][0 .. draft_depth * 16],
+                    .projected = &hid_f32,
+                },
+            };
+            if (it.lanes) |shape| {
+                if (shape.parents.len > l.held.len) return error.DraftDepthTooLarge;
+                try lanes.draft_tree.lanesOf(cand, it.pending, draft_depth, shape, l.held[0..shape.parents.len]);
+                l.held_len = shape.parents.len;
+            } else {
+                const limit = if (it.depth == 0) 0 else self.tree_nodes;
+                l.grown = if (limit == 0) 0 else try lanes.draft_tree.grow(block, cand, it.pending, draft_depth, limit, &l.held, &l.parents, &l.own);
+                l.held_len = l.grown;
+            }
+            continue;
+        }
         const got = selWalk(
             self.cfg.sel_top_k,
             self.cfg.sel_rank,
@@ -272,11 +329,10 @@ fn holdBatch(self: *Drafter, items: []const dr.Hold) !void {
         );
         if (got < it.depth) return error.DraftNonfinite;
         l.held_len = it.depth;
-        l.greedy = it.sampling == null;
     }
 }
 
-fn runBlock(self: *Drafter, ls: []const *Lane, pending: []const u32, anchors: []const u64) !void {
+pub fn runBlock(self: *Drafter, ls: []const *Lane, pending: []const u32, anchors: []const u64) !void {
     const S = ls.len;
     var froms: [max_batch]u64 = undefined;
     for (ls, 0..) |l, j| froms[j] = l.from;
@@ -473,95 +529,4 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
         }
         try project(self, self.sel_proj, self.tk_sel, self.hid, n1, false);
     }
-}
-
-/// Warm drafter kernels and time draft block + target verify windows 1..16 on slot 0.
-pub fn calibrate(self: *Drafter) !dr.Facts {
-    if (self.pool.items.len == 0) try self.reserve(1);
-    const l = self.pool.items[0];
-    const one = [_]*Lane{l};
-    const p = [_]u32{0};
-    const a = [_]u64{0};
-    var block_ms_samples: [3]f64 = undefined;
-    for (0..4) |run| {
-        const t0 = nowNs(self.io);
-        try runBlock(self, &one, &p, &a);
-        try self.s.synchronize();
-        if (run > 0) block_ms_samples[run - 1] = msSince(self.io, t0);
-    }
-    std.mem.sort(f64, &block_ms_samples, {}, std.sort.asc(f64));
-    const block_ms = block_ms_samples[1];
-    // The block's graph at every stream count, so no round waits for a capture
-    const same: [max_batch]*Lane = @splat(l);
-    const none: [max_batch]u32 = @splat(0);
-    const at0: [max_batch]u64 = @splat(0);
-    for (2..@min(max_batch, self.m.slots) + 1) |n| try runBlock(self, same[0..n], none[0..n], at0[0..n]);
-    try self.s.synchronize();
-    try l.ring.fill8(0, self.s.handle);
-    self.step_ms = block_ms / @as(f64, @floatFromInt(draft_depth));
-
-    // Time target verify windows 1..16 on slot 0 (temporarily mapping page 0 if paged)
-    const mapped = self.m.paged and self.m.caps[0] == 0;
-    if (mapped) try self.m.mapPages(self.s, 0, &.{0}, 0);
-    defer if (mapped) self.m.unmapPages(self.s, 0);
-
-    const ids: [windows]u32 = @splat(0);
-    for (1..windows + 1) |w| {
-        var ms: [3]f64 = undefined;
-        for (0..4) |run| {
-            const t0 = nowNs(self.io);
-            try mdl.forward(self.m, self.tk, self.s, &.{.{ .slot = 0, .p0 = 0, .tokens = ids[0..w] }}, false, 0, w);
-            try self.s.synchronize();
-            if (run > 0) ms[run - 1] = msSince(self.io, t0);
-        }
-        std.mem.sort(f64, &ms, {}, std.sort.asc(f64));
-        self.costs[w - 1] = .{ .width = @intCast(w), .ms = ms[1] };
-    }
-    self.n_costs = windows;
-    // Verify windows 1..16 stream the same weights; price each at the widest so noise cannot shorten drafts.
-    const widest = std.mem.max(f64, blk: {
-        var ms: [windows]f64 = undefined;
-        for (self.costs[0..windows], &ms) |cc, *o| o.* = cc.ms;
-        break :blk &ms;
-    });
-    for (self.costs[0..windows]) |*cc| cc.ms = widest;
-
-    // Rows past the windows: <=16-row chains matching a shared round, bounded by attn_po_rows per segment group
-    const wide: [dc.shared_widths[dc.shared_widths.len - 1]]u32 = @splat(0);
-    var chs: [max_batch]mdl.Chain = undefined;
-    for (dc.shared_widths, &self.shared) |w, *cost| {
-        var nc: usize = 0;
-        var at: usize = 0;
-        while (at < w) : (nc += 1) {
-            const n = @min(@as(usize, windows), w - at);
-            chs[nc] = .{ .slot = 0, .p0 = at, .tokens = wide[at .. at + n] };
-            at += n;
-        }
-        var ms: [3]f64 = undefined;
-        for (0..4) |run| {
-            const t0 = nowNs(self.io);
-            try mdl.forward(self.m, self.tk, self.s, chs[0..nc], false, 0, w);
-            try self.s.synchronize();
-            if (run > 0) ms[run - 1] = msSince(self.io, t0);
-        }
-        std.mem.sort(f64, &ms, {}, std.sort.asc(f64));
-        cost.* = .{ .width = w, .ms = ms[1] };
-    }
-    self.n_shared = dc.shared_widths.len;
-    std.log.info("Muse Glimmer 1.5 DFlash-2 shared verify: 17/24/32/48/64/65/96/128/129/192/193/256 rows in {d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2} ms", .{
-        self.shared[0].ms, self.shared[1].ms, self.shared[2].ms, self.shared[3].ms, self.shared[4].ms, self.shared[5].ms,
-        self.shared[6].ms, self.shared[7].ms, self.shared[8].ms, self.shared[9].ms, self.shared[10].ms, self.shared[11].ms,
-    });
-    std.log.info("Muse Glimmer 1.5 DFlash-2 calibrated: verify 1..16 rows in {d:.2}..{d:.2} ms, draft block {d:.2} ms ({d:.3} ms/draft)", .{
-        self.costs[0].ms, self.costs[windows - 1].ms, block_ms, self.step_ms,
-    });
-    return self.facts();
-}
-
-fn nowNs(io: std.Io) i96 {
-    return std.Io.Clock.awake.now(io).toNanoseconds();
-}
-
-fn msSince(io: std.Io, t0: i96) f64 {
-    return @as(f64, @floatFromInt(nowNs(io) - t0)) / 1e6;
 }

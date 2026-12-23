@@ -32,6 +32,8 @@ pub const Chain = struct {
     slot: usize,
     p0: usize,
     tokens: []const u32,
+    /// Tree parent index per row (row 0: -1); null for a sequential chain.
+    parents: ?[]const i32 = null,
     /// A prompt chunk's image rows: the tower's bf16 rows [*, hidden] at `rows`, copied over the embeddings.
     images: ?Images = null,
 };
@@ -41,6 +43,9 @@ pub const Images = struct { rows: u64, copies: []const vision.splice.Copy };
 pub const Scratch = struct {
     ids: u64, // i32 [prompt_rows]
     pos: u64, // i32 [prompt_rows]
+    rope_pos: u64, // i32 [round_rows] tree depth positions for sliding RoPE
+    anc_mask: u64, // u16 [round_rows] tree ancestor bitmasks
+    depth: u64, // u8 [round_rows] tree depth per row
     slot: u64, // i32 [prompt_rows]
     meta: u64, // i32 [round_rows]
     h: u64, // bf16 [prompt_rows, hidden]
@@ -87,6 +92,7 @@ pub const Model = struct {
     n_taps: usize = 0,
     tap_buf: ?DeviceBuffer = null,
     graphs: [17]?cuda.graph.Exec = @splat(null),
+    tree_graphs: [17]?cuda.graph.Exec = @splat(null),
     graph_taps: usize = 0, // tap count the cached graphs were captured with
 
     pub fn pageElems(m: *const Model) usize {
@@ -323,6 +329,9 @@ pub const Model = struct {
         m.s = .{
             .ids = try m.alloc(r * 4),
             .pos = try m.alloc(r * 4),
+            .rope_pos = try m.alloc(round_rows * 4),
+            .anc_mask = try m.alloc(round_rows * 2),
+            .depth = try m.alloc(round_rows),
             .slot = try m.alloc(r * 4),
             .meta = try m.alloc(round_rows * 4),
             .h = try m.alloc(r * h * 2),
@@ -353,6 +362,10 @@ pub const Model = struct {
 
     pub fn clearGraphs(m: *Model) void {
         for (&m.graphs) |*g| {
+            if (g.*) |*ex| ex.deinit();
+            g.* = null;
+        }
+        for (&m.tree_graphs) |*g| {
             if (g.*) |*ex| ex.deinit();
             g.* = null;
         }

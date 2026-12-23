@@ -9,6 +9,7 @@ const kern = @import("kernels.zig");
 const mdl = @import("model.zig");
 const dc = @import("dflash2_config.zig");
 const run = @import("dflash2_run.zig");
+const cal = @import("dflash2_calibrate.zig");
 
 const dr = lanes.drafter;
 const Stream = lanes.Stream;
@@ -119,6 +120,8 @@ pub const Drafter = struct {
     abs_rows: usize = 0,
     made: usize = 0,
     step_ms: f64 = 0,
+    landing: lanes.draft_tree.Landing = .{},
+    tree_nodes: usize = 0,
     costs: [windows]lanes.config.Cost = undefined,
     n_costs: usize = 0,
     shared: [dc.shared_widths.len]lanes.config.Cost = undefined, // verify ms past 16 rows, timed at load
@@ -203,6 +206,9 @@ pub const Drafter = struct {
         const kv_heads_loc = cfg.kv_heads;
         const inter_loc = cfg.inter;
 
+        const no_trees = try @import("sys").environment.read(bool, "TF_NO_TREES", false);
+        const tree_nodes = if (m.kv_fmt == .i8_wht) try lanes.draft_tree.nodes(dc.block, no_trees) else 0;
+
         const self = try gpa.create(Drafter);
         errdefer gpa.destroy(self);
         self.* = .{
@@ -225,6 +231,7 @@ pub const Drafter = struct {
             .layers = undefined,
             .pred_cb = &.{},
             .succ_cb = &.{},
+            .tree_nodes = tree_nodes,
         };
         errdefer self.deinit();
 
@@ -446,6 +453,7 @@ pub const Drafter = struct {
                 .absorb = run.absorbFn,
                 .hold = run.holdFn,
                 .held = heldFn,
+                .tree = treeFn,
                 .chances = chancesFn,
                 .release = releaseFn,
             },
@@ -468,7 +476,9 @@ pub const Drafter = struct {
             .fixed_block = true,
             .plain_guard = true,
             .batched = true,
-            .chances = true,
+            .trees = self.tree_nodes > 0,
+            .tree_nodes = @intCast(self.tree_nodes),
+            .chances = self.tree_nodes == 0,
             .slack = draft_depth, // the block drafts them all: every hold offers its whole depth
             .stream_bytes = streamBytesFor(self.cfg, self.kv_heads),
             .window_costs = cs,
@@ -505,9 +515,27 @@ pub const Drafter = struct {
         }
     }
 
-    /// Each held draft's chance of landing: the product of its chain's shares up to it.
+    fn treeFn(ptr: *anyopaque, st: *Stream, gpa: std.mem.Allocator) anyerror!?lanes.stream.Held {
+        const self = cast(ptr);
+        const l = self.lanes.get(st) orelse return error.DraftStreamUnknown;
+        if (l.grown == 0) return null;
+        const tokens = try gpa.dupe(u32, l.held[0..l.grown]);
+        errdefer gpa.free(tokens);
+        return .{ .count = @intCast(l.grown), .tokens = tokens, .parents = try gpa.dupe(i32, l.parents[0..l.grown]) };
+    }
+
+    /// Each held draft's chance of landing: grown tree nodes via landing tracker, or chain product.
     fn chancesFn(ptr: *anyopaque, st: *Stream, out: []f64) anyerror!bool {
-        const l = cast(ptr).lanes.get(st) orelse return false;
+        const self = cast(ptr);
+        const l = self.lanes.get(st) orelse return false;
+        if (l.grown > 0) {
+            if (out.len > l.grown) return false;
+            const sampled = st.sampling != null;
+            for (out, l.parents[0..out.len], l.own[0..out.len]) |*o, parent, own| {
+                o.* = self.landing.chance(sampled, own) * (if (parent >= 0) out[@intCast(parent)] else 1);
+            }
+            return true;
+        }
         if (!l.greedy or l.held_len == 0 or out.len > l.held_len) return false;
         var reach: f64 = 1;
         for (out, l.probs[0..out.len]) |*o, p| {
@@ -518,7 +546,7 @@ pub const Drafter = struct {
     }
 
     pub fn calibrate(self: *Drafter) !dr.Facts {
-        return run.calibrate(self);
+        return cal.calibrate(self);
     }
 };
 

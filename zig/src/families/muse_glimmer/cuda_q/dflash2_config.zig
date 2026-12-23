@@ -213,6 +213,9 @@ pub const Lane = struct {
     end: u64 = 0,
     held: [draft_depth]u32 = @splat(0),
     held_len: usize = 0,
+    parents: [draft_depth]i32 = @splat(-1),
+    own: [draft_depth]f64 = @splat(0),
+    grown: usize = 0,
     probs: [draft_depth]f32 = @splat(0), // each held draft's share of its row's candidate scores
     greedy: bool = false, // held for a greedy stream: a sampled one's drafts have no chances
 };

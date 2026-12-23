@@ -189,6 +189,76 @@ pub const cuda = [_]R{
             .{ .regs = 40, .static = 0, .bound = 256 },
         },
     },
+    .{
+        .launch = .{ .name = "muse_glimmer tf_qk_rows_w_tree", .image = "qk_rows", .symbol = "tf_qk_rows_w_tree", .threads = 128 },
+        .usage = .{
+            .{ .regs = 32, .static = 0, .bound = 128 },
+            .{ .regs = 39, .static = 0, .bound = 128 },
+            .{ .regs = 39, .static = 0, .bound = 128 },
+            .{ .regs = 38, .static = 0, .bound = 128 },
+            .{ .regs = 38, .static = 0, .bound = 128 },
+        },
+    },
+    .{
+        .launch = .{ .name = "muse_glimmer tf_mg_keep_swa", .image = "muse_glimmer", .symbol = "tf_mg_keep_swa", .threads = 32 },
+        .usage = .{
+            .{ .regs = 42, .static = 0, .bound = 32 },
+            .{ .regs = 42, .static = 0, .bound = 32 },
+            .{ .regs = 42, .static = 0, .bound = 32 },
+            .{ .regs = 58, .static = 0, .bound = 32 },
+            .{ .regs = 58, .static = 0, .bound = 32 },
+        },
+    },
+    .{
+        .launch = .{ .name = "muse_glimmer tf_mg_keep_i8", .image = "muse_glimmer", .symbol = "tf_mg_keep_i8", .threads = 32 },
+        .usage = .{
+            .{ .regs = 64, .static = 0, .bound = 32 },
+            .{ .regs = 76, .static = 0, .bound = 32 },
+            .{ .regs = 71, .static = 0, .bound = 32 },
+            .{ .regs = 64, .static = 0, .bound = 32 },
+            .{ .regs = 64, .static = 0, .bound = 32 },
+        },
+    },
+    .{
+        .launch = .{ .name = "muse_glimmer tf_wattn_gqa_128_segs", .image = "window_attention", .symbol = "tf_wattn_gqa_128_segs", .threads = 128, .dynamic = 32768 },
+        .usage = .{
+            .{ .regs = 241, .static = 0, .bound = 128 },
+            .{ .regs = 241, .static = 0, .bound = 128 },
+            .{ .regs = 241, .static = 0, .bound = 128 },
+            .{ .regs = 249, .static = 0, .bound = 128 },
+            .{ .regs = 249, .static = 0, .bound = 128 },
+        },
+    },
+    .{
+        .launch = .{ .name = "muse_glimmer tf_wattn_gqa_128_tree_segs", .image = "window_attention", .symbol = "tf_wattn_gqa_128_tree_segs", .threads = 128, .dynamic = 32768 },
+        .usage = .{
+            .{ .regs = 255, .static = 4096, .bound = 128 },
+            .{ .regs = 255, .static = 4096, .bound = 128 },
+            .{ .regs = 255, .static = 4096, .bound = 128 },
+            .{ .regs = 255, .static = 4096, .bound = 128 },
+            .{ .regs = 255, .static = 4096, .bound = 128 },
+        },
+    },
+    .{
+        .launch = .{ .name = "muse_glimmer_kv8 tf_mg_attn_gqa_128_i8_wht_segs", .image = "muse_glimmer_kv8", .symbol = "tf_mg_attn_gqa_128_i8_wht_segs", .threads = 128, .dynamic = 16896 },
+        .usage = .{
+            .{ .regs = 245, .static = 0, .bound = 128 },
+            .{ .regs = 250, .static = 0, .bound = 128 },
+            .{ .regs = 250, .static = 0, .bound = 128 },
+            .{ .regs = 228, .static = 0, .bound = 128 },
+            .{ .regs = 228, .static = 0, .bound = 128 },
+        },
+    },
+    .{
+        .launch = .{ .name = "muse_glimmer_kv8 tf_mg_attn_gqa_128_i8_wht_tree_segs", .image = "muse_glimmer_kv8", .symbol = "tf_mg_attn_gqa_128_i8_wht_tree_segs", .threads = 128, .dynamic = 16896 },
+        .usage = .{
+            .{ .regs = 250, .static = 5120, .bound = 128 },
+            .{ .regs = 254, .static = 5120, .bound = 128 },
+            .{ .regs = 254, .static = 5120, .bound = 128 },
+            .{ .regs = 254, .static = 5120, .bound = 128 },
+            .{ .regs = 254, .static = 5120, .bound = 128 },
+        },
+    },
 };
 
 test "Muse Glimmer records: each launch fits every SM by its measured record" {

@@ -8,6 +8,8 @@ const w4a4_k = @import("contract_muse_glimmer_gemm.zig");
 const prefill_k = @import("contract_muse_glimmer_prefill.zig");
 const kv8_k = @import("contract_muse_glimmer_kv8.zig");
 const draft_k = @import("contract_muse_glimmer_draft.zig");
+const tree_k = @import("contract_muse_glimmer_tree.zig");
+const keep_k = @import("contract_muse_glimmer_keep.zig");
 
 const c = core.contract.spec;
 const g = core.contract.gates;
@@ -162,6 +164,8 @@ pub const Set = struct {
     prefill: prefill_k.Set = .{},
     kv8: kv8_k.Set = .{},
     draft: draft_k.Set = .{},
+    tree: tree_k.Set = .{},
+    keep: keep_k.Set = .{},
 
     pub fn add(self: *Set, gpu: check.Gpu, s: cuda.Stream, ctl_mod: cuda.Module, kernels: *std.ArrayList(g.Kernel)) !void {
         self.mod = try cuda.Module.load(gpu.d, cuda.kernels.muse_glimmer);
@@ -183,9 +187,13 @@ pub const Set = struct {
         try self.prefill.add(gpu, s, kernels);
         try self.kv8.add(gpu, s, kernels);
         try self.draft.add(gpu, s, ctl_mod, kernels);
+        try self.tree.add(gpu, s, kernels);
+        try self.keep.add(gpu, s, self.mod.?, kernels);
     }
 
     pub fn deinit(self: *Set) void {
+        self.keep.deinit();
+        self.tree.deinit();
         self.draft.deinit();
         self.kv8.deinit();
         self.prefill.deinit();

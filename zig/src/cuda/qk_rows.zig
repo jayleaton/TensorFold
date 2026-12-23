@@ -63,6 +63,8 @@ pub const QkRows = struct {
     fn_: Function,
     /// tf_qk_rows_w: dim 128 with no or full rotation, a warp a head.
     warp_fn: Function,
+    /// tf_qk_rows_w_tree: dim 128 with separate tree RoPE position and KV ring write position.
+    warp_tree_fn: Function,
     /// tf_qk_rows_once and tf_qk_rows_round: dims past 256, a unit v norm, MLX's rounding points.
     once_fn: Function,
     round_fn: Function,
@@ -73,7 +75,7 @@ pub const QkRows = struct {
         if (!kernels.available) return error.BuiltWithoutKernels;
         var mod = try Module.load(d, kernels.qk_rows);
         errdefer mod.unload();
-        return .{ .mod = mod, .fn_ = try mod.function("tf_qk_rows"), .warp_fn = try mod.function("tf_qk_rows_w"), .once_fn = try mod.function("tf_qk_rows_once"), .round_fn = try mod.function("tf_qk_rows_round"), .l2_fn = try mod.function("tf_qk_rows_l2") };
+        return .{ .mod = mod, .fn_ = try mod.function("tf_qk_rows"), .warp_fn = try mod.function("tf_qk_rows_w"), .warp_tree_fn = try mod.function("tf_qk_rows_w_tree"), .once_fn = try mod.function("tf_qk_rows_once"), .round_fn = try mod.function("tf_qk_rows_round"), .l2_fn = try mod.function("tf_qk_rows_l2") };
     }
 
     pub fn unload(g: *QkRows) void {
@@ -138,6 +140,25 @@ pub const QkRows = struct {
         }
         const grid: launch_.Dim3 = .{ .x = @intCast(n), .y = @intCast(heads), .z = 1 };
         try launch_.launch(g.fn_, .{ .grid = grid, .block = .{ .x = @intCast(hs.dim) } }, s, &a);
+    }
+
+    /// tf_qk_rows_w_tree: dim-128 QK-norm + RoPE at tree `rope_pos`, writing K/V rings at `kv_pos`.
+    pub fn rowsTree(g: *const QkRows, s: Stream, src: Src, norms: u64, inv: u64, rope_pos: u64, kv_pos: u64, slot: u64, q_out: u64, kc: u64, vc: u64, ring_len: usize, h: usize, hk: usize, eps: f32, n: usize) !void {
+        if (n == 0) return;
+        const dim: i64 = 128;
+        var a: launch_.Args = .{};
+        a.add(src);
+        a.add(W{ .q = norms, .k = norms + 128 * 4, .bf16 = 0 });
+        for ([_]u64{ inv, rope_pos, kv_pos, slot }) |v| a.add(v);
+        a.add(Dst{ .q = q_out, .q_ld = @as(i64, @intCast(h)) * dim, .q_hs = dim, .k = 0, .k_ld = 0, .k_hs = 0, .v = 0, .v_ld = 0, .v_hs = 0 });
+        for ([_]u64{ kc, vc }) |v| a.add(v);
+        a.add(@as(i64, @intCast(ring_len)));
+        a.add(@as(i32, @intCast(h)));
+        a.add(@as(i32, @intCast(hk)));
+        a.add(eps);
+        const heads = h + (if (src.v != 0) 2 * hk else hk);
+        const grid: launch_.Dim3 = .{ .x = @intCast(n), .y = @intCast((heads + 3) / 4), .z = 1 };
+        try launch_.launch(g.warp_tree_fn, .{ .grid = grid, .block = .{ .x = 128 }, .pdl = g.pdl }, s, &a);
     }
 
     /// tf_qk_rows_l2 (or `f`, a control with its arguments) on the shape's RoPE, q scale and caches.

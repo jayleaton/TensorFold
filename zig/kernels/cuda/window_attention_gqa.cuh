@@ -271,4 +271,153 @@ extern "C" __global__ void __launch_bounds__(WGQA_THREADS, 2)
                           int ring) {
     wgqa_rows<true>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, gate, gate_ld);
 }
+
+constexpr int WGQA_MAXSEG = 16;
+
+struct WgqaSegs {
+    const int* META[WGQA_MAXSEG];
+    int ROW0[WGQA_MAXSEG];
+    int ROWS[WGQA_MAXSEG];
+};
+
+// Batched multi-row decode/verify SWA GQA body (1..16 chain rows/stream).
+__device__ __forceinline__ void wgqa_segs_rows(const WgqaSegs& sg, const __nv_bfloat16* __restrict__ q,
+                                               const __nv_bfloat16* __restrict__ kc,
+                                               const __nv_bfloat16* __restrict__ vc, const int* __restrict__ slot_ptr,
+                                               __nv_bfloat16* __restrict__ out, int H, int HK, int G, float scale,
+                                               int win, int ring) {
+    constexpr int D = 128, C = 16, K16 = 8, WARPS = WGQA_HEADS, THREADS = 32 * WARPS, ITEM = BN * C;
+    extern __shared__ uint4 wsmem[];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, qd = lane % 4, mt = lane / 8;
+    const int seg = blockIdx.x, hy = blockIdx.y;
+    const int groups = G / WARPS;
+    const int hk = hy / groups, head = hk * G + (hy % groups) * WARPS + warp;
+    const int row_base = sg.ROW0[seg], W_init = sg.ROWS[seg];
+    if (W_init <= 0) return;
+    const int p0 = sg.META[seg][0];
+    const int slot = slot_ptr ? slot_ptr[row_base] : 0;
+
+    const int t0 = win > 0 ? max(p0 - win + 1, 0) / BN : 0;
+    const int tend = (p0 + W_init - 1) / BN + 1, limit = p0 + W_init;
+    auto stage = [&](int tile, int is_v) {
+        const int key0 = tile * BN;
+        const int base = ring > 0 ? key0 % ring : key0;
+        const __nv_bfloat16* src = (is_v ? vc : kc) + static_cast<int64_t>(slot) * ring * HK * D;
+#pragma unroll
+        for (int j = 0; j < ITEM / THREADS; ++j) {
+            const int i = threadIdx.x + j * THREADS, r = i / C, c = i % C;
+            int row = base + r;
+            if (ring > 0 && row >= ring) row -= ring;
+            const bool in = key0 + r < limit;
+            cp16z(wsmem + is_v * ITEM + sw<D>(r, c), src + ((int64_t)(in ? row : 0) * HK + hk) * D + c * 8, in);
+        }
+    };
+    uint32_t qa[K16][4];
+    const int r0 = g, r1 = g + 8;
+    {
+        const __nv_bfloat16* q_s = q + static_cast<int64_t>(row_base) * H * D;
+        const uint32_t* q0 = reinterpret_cast<const uint32_t*>(q_s + ((int64_t)min(r0, W_init - 1) * H + head) * D);
+        const uint32_t* q1 = reinterpret_cast<const uint32_t*>(q_s + ((int64_t)min(r1, W_init - 1) * H + head) * D);
+#pragma unroll
+        for (int k = 0; k < K16; ++k) {
+            qa[k][0] = r0 < W_init ? q0[8 * k + qd] : 0u;
+            qa[k][1] = r1 < W_init ? q1[8 * k + qd] : 0u;
+            qa[k][2] = r0 < W_init ? q0[8 * k + qd + 4] : 0u;
+            qa[k][3] = r1 < W_init ? q1[8 * k + qd + 4] : 0u;
+        }
+    }
+    if (t0 < tend) stage(t0, 0);
+    commit();
+    float o[C][4];
+#pragma unroll
+    for (int i = 0; i < C; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
+    const int pos0 = p0 + r0, pos1 = p0 + r1;
+    const int lo0 = win > 0 ? pos0 - win + 1 : 0, lo1 = win > 0 ? pos1 - win + 1 : 0;
+    auto step = [&](int t, auto masked) {
+        constexpr bool MASK = decltype(masked)::value;
+        float sc[8][4];
+        cp_wait<0>();
+        __syncthreads();
+        stage(t, 1);
+        commit();
+        const uint4* ks = wsmem;
+#pragma unroll
+        for (int k = 0; k < K16; ++k) {
+#pragma unroll
+            for (int n = 0; n < 8; n += 2) {
+                uint32_t b[4];
+                ldmatrix4(b, ks + sw<D>(8 * (n + mt / 2) + lane % 8, 2 * k + mt % 2));
+                if (k == 0) {
+                    mma0(sc[n], qa[k], b[0], b[1]);
+                    mma0(sc[n + 1], qa[k], b[2], b[3]);
+                } else {
+                    mma(sc[n], qa[k], b[0], b[1]);
+                    mma(sc[n + 1], qa[k], b[2], b[3]);
+                }
+            }
+        }
+        float a0, a1;
+        wgqa_fold<MASK>(sc, t * BN + 2 * qd, lo0, lo1, pos0, pos1, scale, m0, m1, l0, l1, a0, a1);
+#pragma unroll
+        for (int i = 0; i < C; ++i) {
+            o[i][0] = __fmul_rn(o[i][0], a0);
+            o[i][1] = __fmul_rn(o[i][1], a0);
+            o[i][2] = __fmul_rn(o[i][2], a1);
+            o[i][3] = __fmul_rn(o[i][3], a1);
+        }
+        uint32_t pa[4][4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            pa[j][0] = pack(sc[2 * j][0], sc[2 * j][1]);
+            pa[j][1] = pack(sc[2 * j][2], sc[2 * j][3]);
+            pa[j][2] = pack(sc[2 * j + 1][0], sc[2 * j + 1][1]);
+            pa[j][3] = pack(sc[2 * j + 1][2], sc[2 * j + 1][3]);
+        }
+        cp_wait<0>();
+        __syncthreads();
+        if (t + 1 < tend) stage(t + 1, 0);
+        commit();
+        const uint4* vs = wsmem + ITEM;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+#pragma unroll
+            for (int i = 0; i < C; i += 2) {
+                uint32_t b[4];
+                ldmatrix4t(b, vs + sw<D>(16 * j + 8 * (mt % 2) + lane % 8, i + mt / 2));
+                mma(o[i], pa[j], b[0], b[1]);
+                mma(o[i + 1], pa[j], b[2], b[3]);
+            }
+        }
+    };
+    const int hi_lo = win > 0 ? p0 + W_init - 1 - win + 1 : 0;
+    const int wlo = min(tend, max(t0, hi_lo > 0 ? (hi_lo + BN - 1) / BN : 0));
+    const int whi = max(wlo, min(tend, (p0 + 1) / BN));
+    int t = t0;
+    for (; t < wlo; ++t) step(t, std::true_type{});
+    for (; t < whi; ++t) step(t, std::false_type{});
+    for (; t < tend; ++t) step(t, std::true_type{});
+    cp_wait<0>();
+    const int W = sg.ROWS[seg];
+    __nv_bfloat16* out_s = out + static_cast<int64_t>(sg.ROW0[seg]) * H * D;
+#pragma unroll
+    for (int i = 0; i < C; ++i) {
+        const int d = 8 * i + 2 * qd;
+        if (r0 < W)
+            *reinterpret_cast<uint32_t*>(out_s + ((int64_t)r0 * H + head) * D + d) =
+                pack(tdiv(o[i][0], l0), tdiv(o[i][1], l0));
+        if (r1 < W)
+            *reinterpret_cast<uint32_t*>(out_s + ((int64_t)r1 * H + head) * D + d) =
+                pack(tdiv(o[i][2], l1), tdiv(o[i][3], l1));
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(WGQA_THREADS, 2)
+    tf_wattn_gqa_128_segs(const WgqaSegs sg, const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
+                          const __nv_bfloat16* __restrict__ vc, const int* __restrict__ slot_ptr,
+                          __nv_bfloat16* __restrict__ out, int H, int HK, int G, float scale, int win, int ring) {
+    wgqa_segs_rows(sg, q, kc, vc, slot_ptr, out, H, HK, G, scale, win, ring);
+}
+
+#include "window_attention_gqa_tree.cuh"
 #endif
