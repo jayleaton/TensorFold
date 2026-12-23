@@ -583,3 +583,17 @@ TF_CTL_MG_PRE(tf_ctl_mg_pre_bf16_sums, false, false, mg_pre_ctl::Bf16Sums, 8)
 TF_CTL_MG_PRE(tf_ctl_mg_pre_drop_nan, false, false, mg_pre_ctl::DropNan, 8)
 // Gate 3 against gemm_bf16 then tf_silu_mul: silu on the unrounded gate product.
 TF_CTL_MG_PRE(tf_ctl_mg_pre_swiglu_unrounded, true, false, mg_pre_ctl::Unrounded, 8)
+
+#if TF_DEVICE_WMMA_GFX12
+#define TF_CTL_MG_PRE_I8(name, PAIR, Fault) \
+    extern "C" __global__ __launch_bounds__(32 * mg_pre::TALL) void name(mg_pre::Args a) { mg_pre::gemm_i8<PAIR, Fault>(a); }
+#else
+#define TF_CTL_MG_PRE_I8(name, PAIR, Fault) \
+    extern "C" __global__ __launch_bounds__(32 * mg_pre::TALL) void name(mg_pre::Args) {}
+#endif
+
+// W4A8 INT8 arm controls: dropped last 128-K group, bf16 inter-group sums, and dropped NaN.
+TF_CTL_MG_PRE_I8(tf_ctl_mg_pre_i8_short_tail, false, mg_pre_ctl::ShortTail)
+TF_CTL_MG_PRE_I8(tf_ctl_mg_pre_swiglu_i8_short_tail, true, mg_pre_ctl::ShortTail)
+TF_CTL_MG_PRE_I8(tf_ctl_mg_pre_i8_bf16_sums, false, mg_pre_ctl::Bf16Sums)
+TF_CTL_MG_PRE_I8(tf_ctl_mg_pre_i8_drop_nan, false, mg_pre_ctl::DropNan)

@@ -65,6 +65,13 @@ pub const registrations = [_]Reg{
     .{ .name = "control: mg_prefill tall gemm without its last K step", .tall = true, .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_tall_short_tail", .gate = .shapes } },
     .{ .name = "control: mg_prefill tall swiglu without its last K step", .tall = true, .pair = true, .layout = .records, .control = .{ .symbol = "tf_ctl_mg_pre_tall_swiglu_short_tail", .gate = .shapes } },
     .{ .name = "control: mg_prefill 256-row baseline without its last K step", .tall = true, .layout = .records, .check = .short, .control = .{ .symbol = "tf_ctl_mg_pre_short_tail", .gate = .shapes } },
+    .{ .name = base ++ "W4A8 INT8 tf_mg_pre_quant_i8_128 + tf_mg_pre_gemm_i8 (checkpoint layout, fp32 out)", .arm = .i8, .f32_out = true },
+    .{ .name = base ++ "W4A8 INT8 tf_mg_pre_quant_i8_128 + tf_mg_pre_gemm_i8 (records, bf16 out)", .arm = .i8, .layout = .records },
+    .{ .name = base ++ "W4A8 INT8 tf_mg_pre_quant_i8_128 + tf_mg_pre_swiglu_i8 (records)", .arm = .i8, .pair = true, .layout = .records },
+    .{ .name = "control: mg_prefill I8 gemm without its last 128-K group", .arm = .i8, .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_i8_short_tail", .gate = .shapes } },
+    .{ .name = "control: mg_prefill I8 swiglu without its last 128-K group", .arm = .i8, .pair = true, .layout = .records, .control = .{ .symbol = "tf_ctl_mg_pre_swiglu_i8_short_tail", .gate = .shapes } },
+    .{ .name = "control: mg_prefill I8 gemm summed in bf16", .arm = .i8, .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_i8_bf16_sums", .gate = .sums } },
+    .{ .name = "control: mg_prefill I8 gemm storing NaN as 0", .arm = .i8, .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_i8_drop_nan", .gate = .nonfinite } },
 };
 
 /// The `mg_prefill` contract entry (contract_families.zig): every registration, then the controls.
@@ -128,15 +135,15 @@ fn served(reg: Reg, profile: Profile) []const c.Shape {
 fn spec(reg: Reg, profile: Profile) c.Spec {
     const k_tile: c.Tile = if (reg.check != null) .{ .size = 512, .step = 256, .min = 256 } else switch (reg.layout) {
         .records => .{ .size = 512, .step = 256, .min = 256 },
-        .native => .{ .size = 128, .step = 64, .min = 64 },
+        .native => if (reg.arm == .i8) .{ .size = 256, .step = 128, .min = 128 } else .{ .size = 128, .step = 64, .min = 64 },
     };
     const n_unit: usize = if (reg.bytes) 256 else 128;
     return .{
         .name = reg.name,
         .accum = .f32,
         .depth = depth,
-        // the global scale, and on the FP8 arm the row's scale
-        .ops = if (reg.arm == .fp8) 2 else 1,
+        // the global scale, and on FP8/I8 the activation and column scales
+        .ops = if (reg.arm != .exact) 2 else 1,
         .out = if (reg.f32_out) .f32 else .bf16,
         .replaces = if (reg.check) |ch| switch (ch) {
             .untouched => "its re-run (after tf_mg_pre_quant_rows and the FP8 kernel on the same inputs)",
@@ -176,11 +183,11 @@ pub const Case = struct {
     }
 
     fn mode(t: *const Case) mg.Mode {
-        return .{ .pair = t.reg.pair, .fp8 = t.reg.arm == .fp8, .tall = t.reg.tall };
+        return .{ .pair = t.reg.pair, .fp8 = t.reg.arm == .fp8, .i8 = t.reg.arm == .i8, .tall = t.reg.tall };
     }
 
     pub fn prepare(t: *Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
-        const step: usize = if (t.reg.layout == .records or t.reg.check != null) 256 else if (t.reg.arm == .fp8) 64 else 32;
+        const step: usize = if (t.reg.layout == .records or t.reg.check != null) 256 else if (t.reg.arm == .i8) 128 else if (t.reg.arm == .fp8) 64 else 32;
         const unit: usize = if (t.reg.bytes) 256 else 128;
         if (shape.rows == 0 or shape.n == 0 or shape.n % unit != 0 or shape.k == 0 or shape.k % step != 0) return false;
         t.rig.reset();
@@ -197,7 +204,7 @@ pub const Case = struct {
             const codes = if (t.reg.layout == .records) try ref.records(a, w, k) else w.codes;
             sg.* = .{ .w = try t.rig.input(codes), .s2 = w.s2, .y = 0, .ldy = @intCast(w.n), .n0 = if (t.reg.pair) 0 else @intCast(n0), .n = @intCast(w.n) };
             if (t.reg.layout == .native) sg.s = try t.rig.input(w.scales);
-            if (t.reg.arm == .fp8) sg.c = try t.rig.input(std.mem.sliceAsBytes(w.fold));
+            if (t.reg.arm != .exact) sg.c = try t.rig.input(std.mem.sliceAsBytes(w.fold));
             if (t.reg.check == .untouched) sg.c = try t.rig.input(std.mem.sliceAsBytes(try ref.folds(a, w, k)));
             n0 += w.n;
         }
@@ -210,11 +217,12 @@ pub const Case = struct {
         } else for (h.w, args.seg[0..h.w.len]) |w, *sg| {
             sg.y = try t.rig.output(rows * w.n * elem);
         }
-        if (t.reg.arm == .fp8 or t.reg.check == .untouched) {
+        if (t.reg.arm != .exact or t.reg.check == .untouched) {
             t.q = try t.rig.scratch(rows * k);
-            t.sc = try t.rig.scratch(rows * 4);
+            const sc_bytes = if (t.reg.arm == .i8) (k / 128) * rows * 4 else rows * 4;
+            t.sc = try t.rig.scratch(sc_bytes);
         }
-        if (t.reg.arm == .fp8) {
+        if (t.reg.arm != .exact) {
             args.x = t.q;
             args.xsc = t.sc;
         }
@@ -227,6 +235,7 @@ pub const Case = struct {
         const fns = t.fns;
         const a = t.args;
         if (t.reg.arm == .fp8) try fns.quantRows(t.rig.r, t.x, a.ldx, a.m, a.k, t.q, t.sc, h);
+        if (t.reg.arm == .i8) try fns.quantI8_128(t.rig.r, t.x, a.ldx, a.m, a.k, t.q, t.sc, h);
         const served_f = fns.function(t.mode());
         // a byte check's control is planted in its baseline run (again)
         const f = if (t.reg.check != null) served_f else t.planted orelse served_f;

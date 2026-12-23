@@ -6,7 +6,7 @@ const c = core.contract.spec;
 const g = core.contract.gates;
 const quant = core.quant;
 
-pub const Arm = enum { exact, fp8 };
+pub const Arm = enum { exact, fp8, i8 };
 
 /// One projection: codes (n, k/2), e4m3 group scales (n, k/16), its global scale and the FP8 arm's column folds.
 pub const Weight = struct { n: usize, codes: []u8, scales: []u8, s2: f32, fold: []f32, value: []f64 };
@@ -80,6 +80,25 @@ pub fn folds(a: std.mem.Allocator, w: Weight, k: usize) ![]f32 {
     return out;
 }
 
+/// The W4A8 INT8 arm's per-column scale: max |e2m1 x e4m3| / 127 (1 for an all-zero column).
+fn i8FoldOf(codes: []const u8, scales: []const u8) f32 {
+    var most: f32 = 0;
+    for (codes, 0..) |b, i| {
+        const s: f32 = @floatCast(quant.fp8.e4m3(scales[i / 8]));
+        for ([2]u8{ b & 0xf, b >> 4 }) |code| {
+            const e2: f32 = @floatCast(quant.nvfp4.e2m1(code));
+            most = @max(most, @abs(e2 * s));
+        }
+    }
+    return if (most > 0) most / 127.0 else 1.0;
+}
+
+/// IEEE 754 round-to-nearest-even for |x| <= 127.5, matching GPU __float2int_rn.
+fn rneSmall(v: f32) f32 {
+    const k_rnd: f32 = 12582912.0;
+    return (v + k_rnd) - k_rnd;
+}
+
 /// Inputs for a gate's fill; stress: integer terms below 2^24, k's second half the first negated in reverse.
 pub fn build(a: std.mem.Allocator, shape: c.Shape, arm: Arm, pair: bool, fill: g.Fill, seed: u64) !Host {
     var prng = std.Random.DefaultPrng.init(seed);
@@ -87,18 +106,24 @@ pub fn build(a: std.mem.Allocator, shape: c.Shape, arm: Arm, pair: bool, fill: g
     const rows, const n, const k = .{ shape.rows, shape.n, shape.k };
     var widths: [4]usize = undefined;
     const segs = plan(n, pair, &widths);
-    var h: Host = .{ .arm = arm, .pair = pair, .fill = fill, .shape = shape, .x = try a.alloc(u16, rows * k), .xv = try a.alloc(f64, rows * k), .sc = try a.alloc(f64, rows), .w = try a.alloc(Weight, segs.len) };
+    const sc_len = if (arm == .i8) rows * (k / 128) else rows;
+    var h: Host = .{ .arm = arm, .pair = pair, .fill = fill, .shape = shape, .x = try a.alloc(u16, rows * k), .xv = try a.alloc(f64, rows * k), .sc = try a.alloc(f64, sc_len), .w = try a.alloc(Weight, segs.len) };
     const stress = fill == .stress;
     for (0..rows) |r| for (0..k) |j| {
-        const v: f32 = if (!stress) rng.float(f32) * 2 - 1 else if (arm == .exact)
-            @floatFromInt(1 + rng.uintLessThan(u8, 15))
-        else
-            @floatFromInt(1 + rng.uintLessThan(u8, 3));
+        const v: f32 = if (!stress) rng.float(f32) * 2 - 1 else switch (arm) {
+            .exact => @floatFromInt(1 + rng.uintLessThan(u8, 15)),
+            .fp8 => @floatFromInt(1 + rng.uintLessThan(u8, 3)),
+            .i8 => @floatFromInt(5 + rng.uintLessThan(u8, 11)),
+        };
         h.x[r * k + j] = c.toBf16(v);
     };
     if (stress) for (0..rows) |r| {
         const row = h.x[r * k ..][0..k];
         if (arm == .fp8) row[0] = c.toBf16(7); // the row's maximum: its scale is 7 / 448 = 2^-6
+        if (arm == .i8) {
+            var g0: usize = 0;
+            while (g0 < k / 2) : (g0 += 128) row[g0] = c.toBf16(127); // each 128-group max = 127 -> sc = 1
+        }
         for (row[k / 2 ..], 0..) |*v, i| v.* = row[k / 2 - 1 - i];
         row[k / 2] = c.toBf16(c.fromBf16(row[k / 2]) + 1);
     };
@@ -122,9 +147,17 @@ pub fn build(a: std.mem.Allocator, shape: c.Shape, arm: Arm, pair: bool, fill: g
         if (stress and pair and si == 0) for (w.codes) |*b| {
             b.* ^= 0x88;
         };
-        for (w.scales) |*b| b.* = if (!stress) rng.uintLessThan(u8, 0x7f) else if (arm == .exact) 0x58 else 0x38;
+        for (w.scales) |*b| b.* = if (!stress) rng.uintLessThan(u8, 0x7f) else switch (arm) {
+            .exact => 0x58,
+            .fp8 => 0x38,
+            .i8 => 0x60,
+        };
         if (stress) w.s2 = if (pair) 0x1p-14 else 0.5;
-        for (w.fold, 0..) |*f, col| f.* = if (arm == .exact or stress) 1 else foldOf(w.codes[col * k / 2 ..][0 .. k / 2], w.scales[col * k / 16 ..][0 .. k / 16]);
+        for (w.fold, 0..) |*f, col| f.* = if (arm == .exact or stress) 1 else switch (arm) {
+            .fp8 => foldOf(w.codes[col * k / 2 ..][0 .. k / 2], w.scales[col * k / 16 ..][0 .. k / 16]),
+            .i8 => i8FoldOf(w.codes[col * k / 2 ..][0 .. k / 2], w.scales[col * k / 16 ..][0 .. k / 16]),
+            .exact => unreachable,
+        };
         for (0..cols) |col| for (0..k) |j| {
             const byte = w.codes[col * k / 2 + j / 2];
             const code = quant.nvfp4.e2m1(if (j % 2 == 0) byte & 0xf else byte >> 4);
@@ -132,6 +165,12 @@ pub fn build(a: std.mem.Allocator, shape: c.Shape, arm: Arm, pair: bool, fill: g
             w.value[col * k + j] = switch (arm) {
                 .exact => code * scale,
                 .fp8 => toE4m3(code * @as(f64, scale * (1 / w.fold[col]))),
+                .i8 => blk: {
+                    const s_mul: f32 = scale * (1.0 / w.fold[col]);
+                    const e2: f32 = @floatCast(code);
+                    const k_rnd: f32 = 12582912.0;
+                    break :blk @as(f64, @mulAdd(f32, e2, s_mul, k_rnd) - k_rnd);
+                },
             };
         };
     }
@@ -140,6 +179,36 @@ pub fn build(a: std.mem.Allocator, shape: c.Shape, arm: Arm, pair: bool, fill: g
         if (arm == .exact) {
             for (row, h.xv[r * k ..][0..k]) |b, *v| v.* = c.fromBf16(b);
             h.sc[r] = 1;
+            continue;
+        }
+        if (arm == .i8) {
+            const ng = k / 128;
+            for (0..ng) |gi| {
+                const grp = row[gi * 128 ..][0..128];
+                var most: f32 = 0;
+                var has_nan = false;
+                for (grp) |b| {
+                    const f: f32 = @floatCast(c.fromBf16(b));
+                    if (std.math.isNan(f)) {
+                        has_nan = true;
+                    } else {
+                        const v: f32 = @abs(f);
+                        if (v > most) most = v;
+                    }
+                }
+                const fin = !has_nan and std.math.isFinite(most);
+                const s: f32 = if (has_nan) std.math.nan(f32) else if (most > 0) most * (1.0 / 127.0) else 1.0;
+                const inv: f32 = if (fin and most > 0) 127.0 / most else 0.0;
+                h.sc[r * ng + gi] = s;
+                for (grp, h.xv[r * k + gi * 128 ..][0..128]) |b, *v| {
+                    if (fin and most > 0) {
+                        const scaled: f32 = @as(f32, @floatCast(c.fromBf16(b))) * inv;
+                        v.* = std.math.clamp(rneSmall(scaled), -127.0, 127.0);
+                    } else {
+                        v.* = 0.0;
+                    }
+                }
+            }
             continue;
         }
         var most: f32 = 0;
@@ -178,6 +247,20 @@ fn dot(h: *const Host, w: Weight, r: usize, col: usize) [2]f64 {
     const k = h.shape.k;
     var acc: f64 = 0;
     var abs: f64 = 0;
+    if (h.arm == .i8) {
+        const ng = k / 128;
+        for (0..ng) |gi| {
+            var gsum: f64 = 0;
+            for (0..128) |t| {
+                const j = gi * 128 + t;
+                gsum += h.xv[r * k + j] * w.value[col * k + j];
+            }
+            const term = gsum * h.sc[r * ng + gi];
+            acc += term;
+            abs += @abs(term);
+        }
+        return .{ acc, abs };
+    }
     for (h.xv[r * k ..][0..k], w.value[col * k ..][0..k]) |x, v| {
         acc += x * v;
         abs += @abs(x * v);
@@ -190,6 +273,24 @@ fn chain(h: *const Host, w: Weight, r: usize, col: usize, acc: c.Accum) f64 {
     const k = h.shape.k;
     var exact: f64 = 0;
     var s: f32 = 0;
+    if (h.arm == .i8) {
+        const ng = k / 128;
+        for (0..ng) |gi| {
+            var gsum: f64 = 0;
+            for (0..128) |t| {
+                const j = gi * 128 + t;
+                gsum += h.xv[r * k + j] * w.value[col * k + j];
+            }
+            const term = gsum * h.sc[r * ng + gi];
+            switch (acc) {
+                .f32 => exact += term,
+                .bf16 => s = @floatCast(core.bf16_round.bf16(@as(f64, s) + term)),
+                .f16 => s = @floatCast(@as(f16, @floatCast(@as(f64, s) + term))),
+                .none => unreachable,
+            }
+        }
+        return if (acc == .f32) exact else s;
+    }
     for (h.xv[r * k ..][0..k], w.value[col * k ..][0..k]) |x, v| switch (acc) {
         .f32 => exact += x * v,
         .bf16 => s = @floatCast(core.bf16_round.bf16(@as(f64, s) + x * v)),
@@ -199,9 +300,9 @@ fn chain(h: *const Host, w: Weight, r: usize, col: usize, acc: c.Accum) f64 {
     return if (acc == .f32) exact else s;
 }
 
-/// What multiplies a sum before the store: the global scale, and on the FP8 arm the fold and the row's scale.
+/// What multiplies a sum before the store: the global scale, and on FP8/I8 the column scale (plus row scale on FP8).
 fn factor(h: *const Host, w: Weight, r: usize, col: usize) f64 {
-    return @as(f64, w.s2) * w.fold[col] * h.sc[r];
+    return if (h.arm == .i8) @as(f64, w.s2) * w.fold[col] else @as(f64, w.s2) * w.fold[col] * h.sc[r];
 }
 
 /// silu(g) as the kernel and tf_silu_mul write it, g / (1 + e^-g).
@@ -273,7 +374,7 @@ pub fn pairAllow(h: *const Host, o: usize, want: f64) f64 {
     const ulp = 0x1p-24;
     const tiny = 0x1p-126;
     const sums = if (h.fill == .stress) 0 else c.gamma(@floatFromInt(h.shape.k + 2), ulp);
-    const scale_ops: f64 = if (h.arm == .fp8) 3 else 2;
+    const scale_ops: f64 = if (h.arm != .exact) 3 else 2;
     var gi = widen(.{ h.gate[o], h.gate[o] }, scale_ops * ulp, sums * h.gate_mag[o]);
     var ui = widen(.{ h.up[o], h.up[o] }, scale_ops * ulp, sums * h.up_mag[o]);
     gi = widen(gi, half, tiny);
@@ -318,7 +419,7 @@ test "stress inputs keep every fp32 partial sum an integer below 2^24 and make b
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]Arm{ .exact, .fp8 }) |arm| {
+    for ([_]Arm{ .exact, .fp8, .i8 }) |arm| {
         var h = try build(a, .{ .rows = 2, .n = 128, .k = 19968 }, arm, false, .stress, 7);
         const want = try a.alloc(f64, h.count());
         const lossy = try a.alloc(f64, h.count());

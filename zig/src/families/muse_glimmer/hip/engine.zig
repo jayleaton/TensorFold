@@ -228,6 +228,23 @@ pub const Engine = struct {
         try e.pre.gemm(&e.driver, a, e.stream.handle);
     }
 
+    /// W4A8 INT8 prompt projection: quantizes bf16 `x` into dead `d.q` scratch (G=128) and runs INT8 WMMA.
+    fn projectI8(e: *Engine, x: u64, projs: []const ops.Proj, out: u64, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !void {
+        const d = e.scratch;
+        const q_buf = d.q;
+        const xsc_buf = std.mem.alignForward(u64, q_buf + rows * k, 256);
+        const need = (xsc_buf - q_buf) + (k / @as(usize, @intCast(pre.k_i8_group))) * rows * 4;
+        std.debug.assert(need <= e.chunk * c.q_width * 2);
+        try e.pre.quantI8_128(&e.driver, x, @intCast(k), @intCast(rows), @intCast(k), q_buf, xsc_buf, e.stream.handle);
+        var parts: [2]hip.nvfp4_wmma.Part = undefined;
+        for (projs, 0..) |p, i| parts[i] = p.part(out);
+        var a = try gemmArgs(q_buf, parts[0..projs.len], k, rows, epi);
+        a.xsc = xsc_buf;
+        for (projs, 0..) |p, i| a.seg[i].c = p.col_scale;
+        if (epi == .swiglu) return e.pre.swigluI8(&e.driver, a, e.stream.handle);
+        try e.pre.gemmI8(&e.driver, a, e.stream.handle);
+    }
+
     /// o = x . p then h += rms(o)*pw, x = rms(h)*nw (unfused r16/DTVB1 + postAddRms beats atomic tail on gfx12).
     fn projectAdd(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64, gemm: bool) !void {
         const d = e.scratch;
@@ -422,7 +439,12 @@ pub const Engine = struct {
             try e.qkKv(li, inv, rows, if (prompt) slot else null);
             try e.attend(li, slot, rows, prompt);
             try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, prompt);
-            try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu, prompt);
+            // Final layer before final_norm -> lm_head stays exact BF16; layers 0..50 use W4A8 INT8 G=128 SwiGLU.
+            if (prompt and li + 1 < c.layers) {
+                try e.projectI8(d.x, &.{ l.mlp_gate, l.mlp_up }, d.act, hidden, rows, .swiglu);
+            } else {
+                try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu, prompt);
+            }
             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
             try e.projectAdd(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, prompt);
             if (e.taps) |t| if (std.mem.indexOfScalar(u32, t.layers, @intCast(li)) != null) {

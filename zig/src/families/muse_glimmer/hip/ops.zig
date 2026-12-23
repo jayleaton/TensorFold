@@ -13,6 +13,7 @@ pub const kv_heads: usize = 2;
 /// One NVFP4 projection on the device as the WMMA kernels' load-time records (nvfp4_wmma.packBytes), its global scale.
 pub const Proj = struct {
     pack: u64,
+    col_scale: u64 = 0,
     global: f32,
     n: usize,
     k: usize,

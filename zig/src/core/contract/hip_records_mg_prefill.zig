@@ -22,4 +22,8 @@ pub const records = [_]Record{
     launch("tf_mg_pre_swiglu_fp8", 256, .{ 191, 42, 16384, 256 }),
     // the FP8 arm's activations: a 256-thread block a row, eight wave maxima in LDS
     launch("tf_mg_pre_quant_rows", 256, .{ 10, 16, 32, 256 }),
+    // the W4A8 INT8 arm: 256 x 128 on 16 waves (8x2), <=192 VGPRs, 16 KiB LDS, G=128 activation quantizer
+    launch("tf_mg_pre_gemm_i8", 512, .{ 192, 44, 16384, 512 }),
+    launch("tf_mg_pre_swiglu_i8", 512, .{ 187, 54, 16384, 512 }),
+    launch("tf_mg_pre_quant_i8_128", 256, .{ 25, 22, 0, 256 }),
 };
