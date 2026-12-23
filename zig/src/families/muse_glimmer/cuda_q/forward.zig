@@ -392,8 +392,8 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             }
         }
 
-        // Prompt: [q | gate] two-term W4A4 + [k | v] W4A16 when TF_MG_ATTN4=qg, else one [q | gate | k | v] GEMM.
-        const use_qg = prompt and k.attn4 == .qg and k.w4a4 != null and l.qg != null and l.kv != null and l.qg.? == .nvfp4 and kern.W4a4.eligible2(l.qg.?.nvfp4);
+        // Prompt: [q|gate] two-term W4A4 + [k|v] W4A16 when TF_MG_ATTN4 splits (qg/qgo), else one [q|gate|k|v] GEMM.
+        const use_qg = prompt and k.attn4.splits() and k.w4a4 != null and l.qg != null and l.kv != null and l.qg.? == .nvfp4 and kern.W4a4.eligible2(l.qg.?.nvfp4);
         const one = if (prompt and !use_qg) l.qkvg else null;
         var ld: [4]usize = .{ qw, kvw, kvw, qw };
         var at: [4]u64 = .{ q_raw, k_raw, v_raw, g_raw };
@@ -494,7 +494,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         } else try p.mlpW4a16(l, mg, mu, rows);
         // Post-FFN norm, residual add, and next input (or final) norm; fuse next two-term [q | gate] quant when active.
         const next_norm = if (li + 1 < w.layers.len) w.layers[li + 1].input_norm else w.final_norm_scaled;
-        const next_qg = if (li + 1 < w.layers.len and prompt and k.attn4 == .qg and k.w4a4 != null) blk: {
+        const next_qg = if (li + 1 < w.layers.len and prompt and k.attn4.splits() and k.w4a4 != null) blk: {
             const nl = w.layers[li + 1];
             break :blk nl.qg != null and nl.kv != null and nl.qg.? == .nvfp4 and kern.W4a4.eligible2(nl.qg.?.nvfp4);
         } else false;
