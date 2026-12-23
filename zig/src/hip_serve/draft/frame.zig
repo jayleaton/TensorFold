@@ -310,10 +310,13 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
     const top_vals = try o.arena.of(u16, rows * c.topk);
     if (narrow) {
         if (shortlist.headSlices(net.m.head)) |sl| {
-            const head_logits = try o.project(x, sl.head, rows, false);
+            var outs: [4]Tensor = undefined;
+            const head_logits, const tail_logits = if (try o.projectGroup(x, &.{ sl.head, sl.tail }, rows, &outs))
+                .{ outs[0], outs[1] }
+            else
+                .{ try o.project(x, sl.head, rows, false), try o.project(x, sl.tail, rows, false) };
             try o.topkRows(head_logits, rows, sl.head.n, dev + l.ks, c.topk, top_ids, top_vals);
-            const tail_logits = try o.project(x, sl.tail, rows, false);
-            try o.topkMergeTail(tail_logits, rows, sl.tail.n, shortlist.tail_lo, dev + l.ks, c.topk, top_ids, top_vals);
+            try o.topkMergeTail(tail_logits, rows, sl.tail.n, sl.tail_lo, dev + l.ks, c.topk, top_ids, top_vals);
         } else {
             const logits = try o.project(x, net.m.head, rows, false);
             try o.topkRows(logits, rows, net.m.head.n, dev + l.ks, c.topk, top_ids, top_vals);
