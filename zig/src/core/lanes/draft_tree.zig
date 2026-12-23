@@ -164,16 +164,45 @@ fn bf32(h: u16) f32 {
     return @bitCast(@as(u32, h) << 16);
 }
 
+fn prefetchRow(ptr: [*]const u16, rank: usize) void {
+    var off: usize = 0;
+    while (off < rank) : (off += 32) @prefetch(ptr + off, .{ .rw = .read, .locality = 1, .cache = .data });
+}
+
 /// Row `r`'s `rank`th candidate after `pred`, optionally writing the pick's top-k softmax share to `share`.
 fn choiceShare(c: Candidates, r: usize, pred: u32, rank: usize, share: ?*f64) !u32 {
     try checkRow(c, r);
     if (rank >= c.topk) return error.ProposalNonfinite;
-    const row = if (c.table) tableRow(c, r, pred) else null;
     var scores: [lp_top]f32 = undefined;
-    for (0..c.topk) |j| {
-        const s: f32 = @floatCast(drawn(c, r, idAt(c, r, j), try score(c, r, pred, row, j, 1)));
-        if (std.math.isNan(s) or s == std.math.inf(f32)) return error.ProposalNonfinite;
-        scores[j] = s;
+    if (!c.table and c.rank > 0 and c.rank <= 512) {
+        if (@as(usize, pred) >= c.predecessor.len / c.rank) return error.ProposalNonfinite;
+        const succ_vocab = c.successor.len / c.rank;
+        const ahead = @min(@as(usize, 4), c.topk);
+        var ids_r: [lp_top]u32 = undefined;
+        for (0..c.topk) |j| {
+            ids_r[j] = idAt(c, r, j);
+            if (@as(usize, ids_r[j]) >= succ_vocab) return error.ProposalNonfinite;
+            if (j < ahead) prefetchRow(c.successor.ptr + @as(usize, ids_r[j]) * c.rank, c.rank);
+        }
+        var ph: [512]f32 = undefined;
+        const pred_row = c.predecessor[@as(usize, pred) * c.rank ..][0..c.rank];
+        if (c.apart) |a| {
+            for (pred_row, a.projected[r * c.rank ..][0..c.rank], ph[0..c.rank]) |p, h, *o| o.* = bf32(p) * h;
+        } else for (pred_row, std.mem.bytesAsSlice(u16, c.projected[r * c.rank * 2 ..][0 .. c.rank * 2]), ph[0..c.rank]) |p, h, *o| o.* = bf32(p) * bf32(h);
+        for (0..c.topk) |j| {
+            if (j + ahead < c.topk) prefetchRow(c.successor.ptr + @as(usize, ids_r[j + ahead]) * c.rank, c.rank);
+            const unary: f64 = logitAt(c, r, j);
+            if (std.math.isNan(unary) or unary == std.math.inf(f64)) return error.ProposalNonfinite;
+            var edge: f32 = 0;
+            for (ph[0..c.rank], c.successor[@as(usize, ids_r[j]) * c.rank ..][0..c.rank]) |p, s16| edge += p * bf32(s16);
+            if (!std.math.isFinite(edge)) return error.ProposalNonfinite;
+            scores[j] = @floatCast(drawn(c, r, ids_r[j], @as(f32, @floatCast(unary)) + edge));
+            if (std.math.isNan(scores[j]) or scores[j] == std.math.inf(f32)) return error.ProposalNonfinite;
+        }
+    } else for (0..c.topk) |j| {
+        const row = if (c.table) tableRow(c, r, pred) else null;
+        scores[j] = @floatCast(drawn(c, r, idAt(c, r, j), try score(c, r, pred, row, j, 1)));
+        if (std.math.isNan(scores[j]) or scores[j] == std.math.inf(f32)) return error.ProposalNonfinite;
     }
     var taken: [lp_top]bool = @splat(false);
     var pick: usize = 0;

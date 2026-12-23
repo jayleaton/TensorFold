@@ -196,8 +196,9 @@ const Rig = struct {
     const Run = struct { e: *eng.Engine, segments: []const eng.Segment, rows: usize };
 
     fn once(x: Run) anyerror!void {
-        _ = try x.e.forward(x.segments, false, x.rows);
+        _ = try x.e.forwardWithArgmax(x.segments, false, x.rows, true);
         try x.e.stream.synchronize();
+        x.e.meta_busy = false;
     }
 
     pub fn time(r: *Rig, widths: []const usize) !f64 {

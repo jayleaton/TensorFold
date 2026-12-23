@@ -23,6 +23,9 @@ pub const TargetModel = struct {
 /// The drafter's head width (qkRope rotates all of it).
 const head = dops.head;
 
+/// Ring slots for asynchronous absorb position uploads so back-to-back absorbs need not sync the stream.
+pub const absorb_slots: usize = 4;
+
 /// The scalars a frame or absorb uploads and a frame downloads, by byte offset in one pinned and one device buffer.
 pub const Layout = struct {
     ids: usize, // u32 a frame row
@@ -30,7 +33,7 @@ pub const Layout = struct {
     mask: usize, // u32 a frame row: block keys visible when causal
     ks: usize, // i32 a draft row: the selector's top-k
     segs: usize, // a Segment a stream
-    absorb: usize, // i32 an absorbed row's position, `window` rows
+    absorb: usize, // i32 an absorbed row's position, `absorb_slots * window` rows
     top_ids: usize, // i32 (draft rows, topk), downloaded
     top_vals: usize, // 16-bit logits (draft rows, topk)
     hp: usize, // 16-bit selector rows (draft rows, rank)
@@ -47,7 +50,7 @@ pub const Layout = struct {
         l.ks = l.mask + 4 * rows;
         l.segs = a(usize, l.ks + 4 * drafts, 8);
         l.absorb = l.segs + @sizeOf(context.Segment) * streams;
-        l.top_ids = a(usize, l.absorb + 4 * c.window, 8);
+        l.top_ids = a(usize, l.absorb + 4 * absorb_slots * c.window, 8);
         l.top_vals = l.top_ids + 4 * drafts * c.topk;
         l.hp = a(usize, l.top_vals + 2 * drafts * c.topk, 8);
         l.total = a(usize, l.hp + 2 * drafts * c.rank, 256);

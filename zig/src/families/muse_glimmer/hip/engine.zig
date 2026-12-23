@@ -65,6 +65,8 @@ pub const Engine = struct {
     drawer: serve.draw.Drawer,
     scratch: Scratch,
     meta: hip.HostBuffer,
+    /// Metadata H2D copies from the previous forward may still read `meta` until the stream synchronizes.
+    meta_busy: bool = false,
     kv: kv.Kv,
     /// Whether `size` has made the scratch, the metadata buffer and the pages.
     sized: bool = false,
@@ -179,6 +181,7 @@ pub const Engine = struct {
         if (pages <= e.kv.plan.pages) return 0;
         const had = e.kv.plan.pages;
         try e.stream.synchronize();
+        e.meta_busy = false;
         try e.kv.grow(e.gpa, &e.driver, @intCast(pages));
         // captured graphs hold the old pages' addresses
         e.graphs.deinit();
@@ -256,8 +259,11 @@ pub const Engine = struct {
 
     /// The rows' ids, positions, table rows and verify groups to the device; the round's plan per layer kind.
     fn uploadMeta(e: *Engine, segments: []const Segment, rows: usize, prompt: bool, use_wide: bool) !void {
-        // the previous forward's copies read this host buffer: they finish before it is rewritten
-        try e.stream.synchronize();
+        // the previous forward's copies read this host buffer: wait only if they have not yet been synced
+        if (e.meta_busy) {
+            try e.stream.synchronize();
+            e.meta_busy = false;
+        }
         const host = e.meta.slice(u8);
         const m = metaViews(host, e.chunk);
         var at: usize = 0;
@@ -276,6 +282,7 @@ pub const Engine = struct {
         try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.pos), h + e.chunk * 4, rows * 4, e.stream.handle));
         try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.slot), h + e.chunk * 8, rows * 4, e.stream.handle));
         try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.meta), h + e.chunk * 12, rows * 8, e.stream.handle));
+        e.meta_busy = true;
         if (prompt) return;
         const n = try attn.buildGroups(m.rows[0..rows], m.groups);
         e.round = .{ .groups = @intCast(n), .verify = n < rows };
@@ -356,7 +363,7 @@ pub const Engine = struct {
         return rows;
     }
 
-    fn graphKey(e: *const Engine, rows: usize, heads: usize) GraphKey {
+    fn graphKey(e: *const Engine, rows: usize, heads: usize, argmax: bool) GraphKey {
         return .{
             .rows = @intCast(rows),
             .heads = @intCast(heads),
@@ -365,6 +372,7 @@ pub const Engine = struct {
             .chunks = .{ @intCast(e.round.chunks[0]), @intCast(e.round.chunks[1]) },
             .supers = .{ @intCast(e.round.supers[0]), @intCast(e.round.supers[1]) },
             .taps = e.taps != null,
+            .argmax = argmax,
         };
     }
 
@@ -372,13 +380,14 @@ pub const Engine = struct {
         e: *Engine,
         rows: usize,
         heads: usize,
+        argmax: bool,
         fn run(x: Capture) anyerror!void {
-            return x.e.forwardBody(&.{}, x.rows, false, false, x.heads);
+            return x.e.forwardBody(&.{}, x.rows, false, false, x.heads, x.argmax);
         }
     };
 
     /// The decoder kernels after metadata upload: graph-capturable when `!prompt` and no vision splice.
-    fn forwardBody(e: *Engine, segments: []const Segment, rows: usize, prompt: bool, use_wide: bool, heads: usize) !void {
+    fn forwardBody(e: *Engine, segments: []const Segment, rows: usize, prompt: bool, use_wide: bool, heads: usize, argmax: bool) !void {
         const d = e.scratch;
         const s = e.stream;
         const cfg = &e.w.config;
@@ -419,6 +428,10 @@ pub const Engine = struct {
         if (!prompt) {
             const off = rows - heads;
             try e.launcher.nvfp4_fp8.goSoftcap(&e.driver, d.xq + off * hidden, d.xsc + off * 4, heads, hidden, &head_part, .bf16, cfg.final_logit_softcapping, s.handle);
+            if (argmax) {
+                e.arena.reset();
+                try e.drawOps().argmaxRows(.{ .ptr = d.logits, .kind = .bf16 }, heads, c.vocab, e.drawer.argmaxAt());
+            }
             return;
         }
         var hx = d.x + (rows - heads) * hidden * 2;
@@ -436,14 +449,20 @@ pub const Engine = struct {
 
     /// Decoder forward over segments: K/V written; logits [heads, vocab] of the last rows (or one per prompt seg).
     pub fn forward(e: *Engine, segments: []const Segment, prompt: bool, heads: usize) !?u64 {
+        return e.forwardWithArgmax(segments, prompt, heads, false);
+    }
+
+    /// Like `forward`, optionally folding greedy `argmaxRows` into the decode/verify graph body.
+    pub fn forwardWithArgmax(e: *Engine, segments: []const Segment, prompt: bool, heads: usize, argmax: bool) !?u64 {
         const rows = try e.validate(segments, prompt);
         if (heads > rows or heads > round_rows) return error.Invalid;
         if (prompt and segments.len > 1 and heads != 0 and heads != segments.len) return error.Invalid;
+        const do_argmax = !prompt and heads > 0 and argmax;
         const use_wide = prompt and segments.len == 1 and !e.fitsRing(segments[0]);
         try e.uploadMeta(segments, rows, prompt, use_wide);
         const can_graph = !prompt and !e.round.split and e.graphs_on and !hasSplice(segments) and (e.taps == null or e.taps.?.takePlan != null);
         if (can_graph) {
-            const entry = try e.graphs.find(e.graphKey(rows, heads));
+            const entry = try e.graphs.find(e.graphKey(rows, heads, do_argmax));
             e.graphs.rounds += 1;
             switch (entry.state) {
                 .ready => {
@@ -451,17 +470,22 @@ pub const Engine = struct {
                     e.graphs.replayed += 1;
                 },
                 .seen => {
-                    try e.stream.synchronize();
-                    if (try Graphs.record(e.stream, Capture{ .e = e, .rows = rows, .heads = heads }, Capture.run)) |rec| {
-                        if (e.graphs.keep(entry, rec.graph, e.stream, {})) {
-                            try entry.exec.?.launchOn(e.stream);
-                        } else |_| try e.forwardBody(segments, rows, false, false, heads);
+                    if (entry.hits < 2) {
+                        try e.forwardBody(segments, rows, false, false, heads, do_argmax);
                     } else {
-                        entry.state = .failed;
-                        try e.forwardBody(segments, rows, false, false, heads);
+                        try e.stream.synchronize();
+                        e.meta_busy = false;
+                        if (try Graphs.record(e.stream, Capture{ .e = e, .rows = rows, .heads = heads, .argmax = do_argmax }, Capture.run)) |rec| {
+                            if (e.graphs.keep(entry, rec.graph, e.stream, {})) {
+                                try entry.exec.?.launchOn(e.stream);
+                            } else |_| try e.forwardBody(segments, rows, false, false, heads, do_argmax);
+                        } else {
+                            entry.state = .failed;
+                            try e.forwardBody(segments, rows, false, false, heads, do_argmax);
+                        }
                     }
                 },
-                .failed => try e.forwardBody(segments, rows, false, false, heads),
+                .failed => try e.forwardBody(segments, rows, false, false, heads, do_argmax),
             }
         } else if (prompt) {
             if (use_wide) {
@@ -469,15 +493,15 @@ pub const Engine = struct {
                 const seg = segments[0];
                 try e.kv.stage(e.stream, seg.slot, seg.p0);
                 errdefer e.kv.wide_slot = null;
-                try e.forwardBody(segments, rows, true, true, heads);
+                try e.forwardBody(segments, rows, true, true, heads, false);
                 try e.kv.unstage(e.stream, seg.slot, seg.p0 + rows);
             } else {
                 for (segments) |seg| if (e.kv.wide_slot == seg.slot) {
                     e.kv.wide_slot = null;
                 };
-                try e.forwardBody(segments, rows, true, false, heads);
+                try e.forwardBody(segments, rows, true, false, heads, false);
             }
-        } else try e.forwardBody(segments, rows, false, false, heads);
+        } else try e.forwardBody(segments, rows, false, false, heads, do_argmax);
         return if (heads == 0) null else e.scratch.logits;
     }
 };
@@ -498,7 +522,7 @@ pub fn cacheAsked(gib: ?f64) !?usize {
     return @intFromFloat(g * (1 << 30));
 }
 
-const GraphKey = struct { rows: u16, heads: u16, groups: u16, verify: bool, chunks: [2]u16, supers: [2]u16, taps: bool };
+const GraphKey = struct { rows: u16, heads: u16, groups: u16, verify: bool, chunks: [2]u16, supers: [2]u16, taps: bool, argmax: bool };
 const Graphs = hip.graph_cache.Cache(GraphKey, void);
 
 fn hasSplice(segments: []const Segment) bool {

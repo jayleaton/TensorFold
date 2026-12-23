@@ -273,6 +273,7 @@ pub const Hip = struct {
         var token: [1]u32 = undefined;
         h.e.arena.reset();
         try h.e.drawer.draw(h.e.drawOps(), h.e.stream, .{ .ptr = logits, .kind = .bf16 }, &.{request}, &token, false);
+        h.e.meta_busy = false;
         return token[0];
     }
 
@@ -341,6 +342,7 @@ pub const Hip = struct {
         const logits = (try h.e.forward(segments[0..ss.len], true, ss.len)).?;
         h.e.arena.reset();
         try h.e.drawer.draw(h.e.drawOps(), h.e.stream, .{ .ptr = logits, .kind = .bf16 }, reqs[0..ss.len], drawn[0..ss.len], false);
+        h.e.meta_busy = false;
         for (ss, lane_ptrs, 0..) |s, lane, i| {
             const prompt = s.prompt();
             const from = lane.len;
@@ -469,9 +471,11 @@ pub const Hip = struct {
             glue.requests(w, reqs[total..]);
             total += n;
         }
-        const logits = (try h.e.forward(segments[0..windows.len], false, total)).?;
+        const argmaxed = serve.draw.needsArgmax(reqs[0..total]);
+        const logits = (try h.e.forwardWithArgmax(segments[0..windows.len], false, total, argmaxed)).?;
         h.e.arena.reset();
-        try h.e.drawer.draw(h.e.drawOps(), h.e.stream, .{ .ptr = logits, .kind = .bf16 }, reqs[0..total], drawn[0..total], false);
+        try h.e.drawer.draw(h.e.drawOps(), h.e.stream, .{ .ptr = logits, .kind = .bf16 }, reqs[0..total], drawn[0..total], argmaxed);
+        h.e.meta_busy = false;
         if (windows.len > 1 and windows.len > h.max_shared) {
             h.max_shared = windows.len;
             std.log.info("muse_glimmer HIP shared verify: {d} streams, {d} rows", .{ windows.len, total });

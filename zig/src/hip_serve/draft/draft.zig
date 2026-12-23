@@ -89,8 +89,9 @@ pub const Draft = struct {
     layout: frame.Layout,
     scalars: hip.HostBuffer,
     scalars_dev: hip.DeviceBuffer,
-    /// An absorb's positions went up and the stream has not been waited on since.
+    /// An absorb's positions went up and the stream has not been waited on since; ring of upload slots.
     queued: bool = false,
+    absorb_ring: absorbs.Ring = .{},
     /// One zero tap row: what the warmups absorb.
     blank: hip.DeviceBuffer,
     /// A frame's downloads widened: top logits and selector rows.
@@ -194,7 +195,7 @@ pub const Draft = struct {
             owned.ctx.clear();
             const t0 = std.Io.Clock.awake.now(io);
             try absorbs.run(d, &.{d.blankRow(&owned.ctx)});
-            try d.t.stream.synchronize();
+            try d.syncClear();
             abs_best = @min(abs_best, ms(io, t0));
         }
         d.absorb_ms = abs_best;
@@ -243,7 +244,7 @@ pub const Draft = struct {
         var o = d.t.ops(&arena);
         o.stream = hip.counting;
         const fake = arena.base;
-        try frame.absorb(o, d.net(), &.{.{ .taps = fake, .tap_rows = 1, .start = 0, .rows = null, .n = absorbs.most_rows, .put = 0, .ring = fake }}, fake);
+        try frame.absorb(o, d.net(), &.{.{ .taps = fake, .tap_rows = 1, .start = 0, .rows = null, .n = absorbs.limit(d.frame_streams, d.c.block), .put = 0, .ring = fake }}, fake);
         const most = arena.peak;
         arena.reset();
         _ = try frame.forward(o, d.net(), d.layout, fake, d.frame_streams, d.c.block, false);
@@ -373,14 +374,11 @@ pub const Draft = struct {
         const shape: context.Shape = .{ .block = block, .vocab = c.vocab, .mask = c.mask, .max_depth = @max(block - 1, d.tree_nodes) };
         try context.stage(shape, items, contexts, @alignCast(ids), @alignCast(pos), @alignCast(segs));
         const s = d.t.stream.handle;
-        try hip.raw.upload(d.scalars_dev, l.ids, st[l.ids..][0 .. 4 * B], s);
-        try hip.raw.upload(d.scalars_dev, l.pos, st[l.pos..][0 .. 4 * B], s);
+        for ([_]struct { usize, usize }{ .{ l.ids, 4 * B }, .{ l.pos, 4 * B }, .{ l.segs, @sizeOf(context.Segment) * items.len } }) |u| try hip.raw.upload(d.scalars_dev, u[0], st[u[0]..][0..u[1]], s);
         if (c.causal) {
-            const mask = std.mem.bytesAsSlice(u32, st[l.mask..][0 .. 4 * B]);
-            try context.causalMask(block, @alignCast(mask));
+            try context.causalMask(block, @alignCast(std.mem.bytesAsSlice(u32, st[l.mask..][0 .. 4 * B])));
             try hip.raw.upload(d.scalars_dev, l.mask, st[l.mask..][0 .. 4 * B], s);
         }
-        try hip.raw.upload(d.scalars_dev, l.segs, st[l.segs..][0 .. @sizeOf(context.Segment) * items.len], s);
         d.queued = true;
         const narrow = d.isNarrow(contexts);
         if (narrow) d.times.narrow_frames += 1 else d.times.wide_frames += 1;
@@ -399,8 +397,7 @@ pub const Draft = struct {
         try d.fetch(l.top_ids, out.top_ids, 4 * rows * c.topk);
         try d.fetch(l.top_vals, out.top_vals, 2 * rows * c.topk);
         try d.fetch(l.hp, out.hp, 2 * rows * c.rank);
-        try d.t.stream.synchronize();
-        d.queued = false;
+        try d.syncClear();
         const top_ids = std.mem.bytesAsSlice(u32, st[l.top_ids..][0 .. 4 * rows * c.topk]);
         const act = d.t.act;
         widen(act, std.mem.bytesAsSlice(u16, st[l.top_vals..][0 .. 2 * rows * c.topk]), d.logits[0 .. rows * c.topk]);
@@ -408,11 +405,7 @@ pub const Draft = struct {
         const per = block - 1;
         for (items, contexts, 0..) |it, ctx, i| {
             const cand: select.Candidates = .{
-                .apart = .{
-                    .ids = @alignCast(top_ids[i * per * c.topk ..][0 .. per * c.topk]),
-                    .logits = d.logits[i * per * c.topk ..][0 .. per * c.topk],
-                    .projected = d.projected[i * per * c.rank ..][0 .. per * c.rank],
-                },
+                .apart = .{ .ids = @alignCast(top_ids[i * per * c.topk ..][0 .. per * c.topk]), .logits = d.logits[i * per * c.topk ..][0 .. per * c.topk], .projected = d.projected[i * per * c.rank ..][0 .. per * c.rank] },
                 .topk = c.topk,
                 .rank = c.rank,
                 .predecessor = d.w.predecessor,
@@ -425,11 +418,17 @@ pub const Draft = struct {
                 ctx.grown = if (limit > 0) try select.grow(context.most_held + 1, cand, it.pending, per, limit, &ctx.held, &ctx.parents, &ctx.own) else 0;
                 ctx.held_n = ctx.grown;
             } else {
-                try select.chainProbs(cand, it.pending, ctx.held[0..per], ctx.probs[0..per]);
                 ctx.held_n = @min(it.depth, per);
+                try select.chainProbs(cand, it.pending, ctx.held[0..ctx.held_n], ctx.probs[0..ctx.held_n]);
                 ctx.greedy = it.sampling == null;
             }
         }
+    }
+
+    fn syncClear(d: *Draft) !void {
+        try d.t.stream.synchronize();
+        d.queued = false;
+        d.absorb_ring.queued = 0;
     }
 
     /// `n` device bytes at `src` into the pinned scalars at `at`, queued on the stream.
