@@ -228,18 +228,21 @@ pub const Engine = struct {
         try e.pre.gemm(&e.driver, a, e.stream.handle);
     }
 
-    /// W4A8 INT8 prompt projection: quantizes bf16 `x` into dead `d.q` scratch (G=128) and runs INT8 WMMA.
-    fn projectI8(e: *Engine, x: u64, projs: []const ops.Proj, out: u64, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !void {
-        const d = e.scratch;
-        const q_buf = d.q;
+    fn i8Scratch(e: *const Engine, k: usize, rows: usize) struct { q: u64, xsc: u64 } {
+        const q_buf = e.scratch.q;
         const xsc_buf = std.mem.alignForward(u64, q_buf + rows * k, 256);
         const need = (xsc_buf - q_buf) + (k / @as(usize, @intCast(pre.k_i8_group))) * rows * 4;
         std.debug.assert(need <= e.chunk * c.q_width * 2);
-        try e.pre.quantI8_128(&e.driver, x, @intCast(k), @intCast(rows), @intCast(k), q_buf, xsc_buf, e.stream.handle);
+        return .{ .q = q_buf, .xsc = xsc_buf };
+    }
+
+    /// W4A8 INT8 prompt projection over pre-quantized `(q_buf, xsc_buf)` in dead `d.q` scratch.
+    fn projectI8Quantized(e: *Engine, projs: []const ops.Proj, out: u64, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !void {
+        const s = e.i8Scratch(k, rows);
         var parts: [2]hip.nvfp4_wmma.Part = undefined;
         for (projs, 0..) |p, i| parts[i] = p.part(out);
-        var a = try gemmArgs(q_buf, parts[0..projs.len], k, rows, epi);
-        a.xsc = xsc_buf;
+        var a = try gemmArgs(s.q, parts[0..projs.len], k, rows, epi);
+        a.xsc = s.xsc;
         for (projs, 0..) |p, i| a.seg[i].c = p.col_scale;
         if (epi == .swiglu) return e.pre.swigluI8(&e.driver, a, e.stream.handle);
         try e.pre.gemmI8(&e.driver, a, e.stream.handle);
@@ -251,6 +254,15 @@ pub const Engine = struct {
         const cfg = &e.w.config;
         try e.project(x, &.{p.part(d.o)}, k, rows, .bf16, gemm);
         try e.ops.postAddRms(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, rows, c.hidden);
+    }
+
+    /// o = x . p then fused h += rms(o)*pw and G=128 int8 quantization of rms(h)*nw into dead `d.q` scratch.
+    fn projectAddQuantI8(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64) !void {
+        const d = e.scratch;
+        const cfg = &e.w.config;
+        const s = e.i8Scratch(c.hidden, rows);
+        try e.project(x, &.{p.part(d.o)}, k, rows, .bf16, true);
+        try e.ops.postAddRmsQuantI8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, s.q, s.xsc, rows);
     }
 
     /// The rows' ids, positions, table rows and verify groups to the device; the round's plan per layer kind.
@@ -438,11 +450,12 @@ pub const Engine = struct {
             const inv = if (l.sliding) e.w.inv else 0;
             try e.qkKv(li, inv, rows, if (prompt) slot else null);
             try e.attend(li, slot, rows, prompt);
-            try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, prompt);
-            // Final layer before final_norm -> lm_head stays exact BF16; layers 0..50 use W4A8 INT8 G=128 SwiGLU.
+            // Final layer before final_norm -> lm_head stays exact BF16; layers 0..50 fuse post-add norm + G=128 int8 quant for SwiGLU.
             if (prompt and li + 1 < c.layers) {
-                try e.projectI8(d.x, &.{ l.mlp_gate, l.mlp_up }, d.act, hidden, rows, .swiglu);
+                try e.projectAddQuantI8(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm);
+                try e.projectI8Quantized(&.{ l.mlp_gate, l.mlp_up }, d.act, hidden, rows, .swiglu);
             } else {
+                try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, prompt);
                 try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu, prompt);
             }
             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;

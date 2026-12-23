@@ -137,6 +137,98 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms(const 
     for (int i = threadIdx.x; i < n; i += kThreads) x[base + i] = B(float(h[base + i]) * inv2 * nw[i]);
 }
 
+// Fused tf_mg_post_add_rms + tf_mg_pre_quant_i8_128 for kHidden (6656): exact same sum order as post_add_held<26>,
+// producing bit-identical h, xq (m, 6656) int8, and xsc_t (52, m) fp32 without materializing intermediate bf16 x.
+extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms_quant_i8_128(
+    const B* __restrict__ o, B* __restrict__ h, const float* __restrict__ pw, float peps, const float* __restrict__ nw,
+    float neps, int8_t* __restrict__ xq, float* __restrict__ xsc_t, int m) {
+#if TF_DEVICE_WMMA_GFX12
+    constexpr int P = kHidden / kThreads;
+    constexpr int G = kHidden / 128;
+    __shared__ float red[kThreads / 32];
+    __shared__ float gmax[G][4];
+    __shared__ uint32_t gbad[G][4];
+    const int r = blockIdx.x;
+    const long long base = static_cast<long long>(r) * kHidden;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int half = wave >> 2;
+    const int w4 = wave & 3;
+
+    float ov[P], hv[P], pv[P], nv[P];
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+        const int i = tid + j * kThreads;
+        ov[j] = float(o[base + i]);
+        hv[j] = float(h[base + i]);
+        pv[j] = pw[i];
+        nv[j] = nw[i];
+    }
+    float sq = 0.f;
+#pragma unroll
+    for (int j = 0; j < P; ++j) sq += ov[j] * ov[j];
+    const float inv = rsqrtf(block_sum(sq, red) / static_cast<float>(kHidden) + peps);
+    float sq2 = 0.f;
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+        const float rv = float(B(ov[j] * inv * pv[j]));
+        const float v = float(B(hv[j] + rv));
+        h[base + tid + j * kThreads] = B(v);
+        hv[j] = v;
+        sq2 += v * v;
+    }
+    const float inv2 = rsqrtf(block_sum(sq2, red) / static_cast<float>(kHidden) + neps);
+
+    float xv[P];
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+        const float v = float(B(hv[j] * inv2 * nv[j]));
+        xv[j] = v;
+        float wm = fabsf(v);
+        uint32_t wb = static_cast<uint32_t>(v != v);
+#pragma unroll
+        for (int s = 16; s > 0; s >>= 1) {
+            wm = fmaxf(wm, __shfl_xor(wm, s, 32));
+            wb |= __shfl_xor(wb, s, 32);
+        }
+        if (lane == 0) {
+            gmax[2 * j + half][w4] = wm;
+            gbad[2 * j + half][w4] = wb;
+        }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+        const int g = 2 * j + half;
+        const float am = fmaxf(fmaxf(gmax[g][0], gmax[g][1]), fmaxf(gmax[g][2], gmax[g][3]));
+        const uint32_t bad = gbad[g][0] | gbad[g][1] | gbad[g][2] | gbad[g][3];
+        const bool fin = (bad == 0) && isfinite(am);
+        const float sc = bad ? __uint_as_float(0x7fc00000u) : (am > 0.f ? am * (1.f / 127.f) : 1.f);
+        const float qinv = (fin && am > 0.f) ? (127.f / am) : 0.f;
+        if ((tid & 127) == 0) xsc_t[static_cast<long long>(g) * m + r] = sc;
+        int qi = 0;
+        if (fin && am > 0.f) {
+            qi = __float2int_rn(xv[j] * qinv);
+            qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+        }
+        xq[base + tid + j * kThreads] = static_cast<int8_t>(qi);
+    }
+#else
+    (void)o;
+    (void)h;
+    (void)pw;
+    (void)peps;
+    (void)nw;
+    (void)neps;
+    (void)xq;
+    (void)xsc_t;
+    (void)m;
+    __builtin_trap();
+#endif
+}
+
 // o or down with tf_mg_post_add_rms inside: after a ticket each, the last min(rows, grid) run the tail once all stored.
 struct TailArgs {  // decode and verify rows only (at most 32): the 128-row tile leaves no LDS for the tail
     B* h;

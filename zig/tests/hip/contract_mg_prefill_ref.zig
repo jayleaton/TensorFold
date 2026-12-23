@@ -166,10 +166,11 @@ pub fn build(a: std.mem.Allocator, shape: c.Shape, arm: Arm, pair: bool, fill: g
                 .exact => code * scale,
                 .fp8 => toE4m3(code * @as(f64, scale * (1 / w.fold[col]))),
                 .i8 => blk: {
-                    const s_mul: f32 = scale * (1.0 / w.fold[col]);
-                    const e2: f32 = @floatCast(code);
-                    const k_rnd: f32 = 12582912.0;
-                    break :blk @as(f64, @mulAdd(f32, e2, s_mul, k_rnd) - k_rnd);
+                    if (code == 0) break :blk 0.0;
+                    const s_mul: f16 = @floatCast(scale * (1.0 / w.fold[col]));
+                    const e2: f16 = @floatCast(code);
+                    const k_rnd: f16 = 1536.0;
+                    break :blk @as(f64, @floatCast(@mulAdd(f16, e2, s_mul, k_rnd) - k_rnd));
                 },
             };
         };

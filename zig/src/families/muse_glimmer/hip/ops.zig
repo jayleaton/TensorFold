@@ -83,6 +83,7 @@ pub const Ops = struct {
     embed_norm: Function,
     rms_fn: Function,
     post_add: Function,
+    post_add_quant_i8: Function,
     qk_fn: Function,
     qk_kv_fn: Function,
     qk_kv_row_fn: Function,
@@ -104,6 +105,7 @@ pub const Ops = struct {
             .embed_norm = try module.function("tf_mg_embed_norm"),
             .rms_fn = try module.function("tf_mg_rms"),
             .post_add = try module.function("tf_mg_post_add_rms"),
+            .post_add_quant_i8 = try module.function("tf_mg_post_add_rms_quant_i8_128"),
             .qk_fn = try module.function("tf_mg_qk"),
             .qk_kv_fn = try module.function("tf_mg_qk_kv"),
             .qk_kv_row_fn = try module.function("tf_mg_qk_kv_row"),
@@ -145,6 +147,12 @@ pub const Ops = struct {
     /// h += rmsnorm(o) * pw; x = rmsnorm(h) * nw.
     pub fn postAddRms(o: *const Ops, s: Stream, out: u64, h: u64, pw: u64, peps: f32, nw: u64, neps: f32, x: u64, rows: usize, n: usize) !void {
         try go(o.post_add, s, .{ .x = @intCast(rows) }, threads, .{ out, h, pw, peps, nw, neps, x, @as(c_int, @intCast(n)) });
+    }
+
+    /// h += rmsnorm(o) * pw; (xq, xsc_t) = quant_i8_128(rmsnorm(h) * nw) for tail_width rows (gfx12 only).
+    pub fn postAddRmsQuantI8(o: *const Ops, s: Stream, out: u64, h: u64, pw: u64, peps: f32, nw: u64, neps: f32, xq: u64, xsc_t: u64, rows: usize) !void {
+        if (!o.gfx12 or rows == 0) return error.Invalid;
+        try go(o.post_add_quant_i8, s, .{ .x = @intCast(rows) }, threads, .{ out, h, pw, peps, nw, neps, xq, xsc_t, @as(c_int, @intCast(rows)) });
     }
 
     /// Per-head QK norms and RoPE where `inv` is set: the q rows into `q_out`, the k rows into `k_out` (may be `k`).

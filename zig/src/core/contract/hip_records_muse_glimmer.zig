@@ -19,6 +19,12 @@ pub const records = [_]Record{
         .{ .vgprs = 124, .sgprs = 24, .lds = 32, .private = 0, .bound = 256, .wave = 32 },
         .{ .vgprs = 122, .sgprs = 26, .lds = 32, .private = 0, .bound = 256, .wave = 32 },
     } },
+    .{ .launch = .{ .name = "Muse Glimmer tf_mg_post_add_rms_quant_i8_128", .symbol = "tf_mg_post_add_rms_quant_i8_128", .image = "muse_glimmer", .threads = 256 }, .usage = .{
+        .{ .vgprs = 0, .served = false },
+        .{ .vgprs = 0, .served = false },
+        .{ .vgprs = 0, .served = false },
+        .{ .vgprs = 122, .sgprs = 15, .lds = 1696, .private = 0, .bound = 256, .wave = 32 },
+    } },
     .{ .launch = .{ .name = "Muse Glimmer tf_mg_qk", .symbol = "tf_mg_qk", .image = "muse_glimmer", .threads = 128 }, .usage = .{
         .{ .vgprs = 20, .sgprs = 21, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
         .{ .vgprs = 28, .sgprs = 21, .lds = 528, .private = 0, .bound = 128, .wave = 32 },

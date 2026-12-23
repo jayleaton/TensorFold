@@ -510,20 +510,26 @@ __device__ __forceinline__ i32x8 make_rnd_i32x8() {
     return i32x8{k, k, k, k, k, k, k, k};
 }
 
-// 8 NVFP4 codes scaled by s_mul = e4m3_scale / col_scale, rounded to signed int8 via 2^23 + 2^22 magic add.
+typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
+
+// 8 NVFP4 codes scaled by s_mul = e4m3_scale / col_scale, rounded to signed int8 via packed FP16 1536.0 magic add.
 __device__ __forceinline__ u32x2 dq8_i8_fast(unsigned v, float s_mul) {
-    constexpr unsigned L0 = 0x3C383000u, L1 = 0x4C484440u;
-    constexpr float kRnd = 12582912.f;
-    const unsigned eb = __builtin_amdgcn_perm(L1, L0, v & 0x07070707u) | ((v << 4) & 0x80808080u);
-    const unsigned ob = __builtin_amdgcn_perm(L1, L0, (v >> 4) & 0x07070707u) | (v & 0x80808080u);
-    const f32x2 e0 = __builtin_amdgcn_cvt_pk_f32_fp8(eb, false), e1 = __builtin_amdgcn_cvt_pk_f32_fp8(eb, true);
-    const f32x2 o0 = __builtin_amdgcn_cvt_pk_f32_fp8(ob, false), o1 = __builtin_amdgcn_cvt_pk_f32_fp8(ob, true);
-    const unsigned we0 = __float_as_uint(fmaf(e0[0], s_mul, kRnd)), wo0 = __float_as_uint(fmaf(o0[0], s_mul, kRnd));
-    const unsigned we1 = __float_as_uint(fmaf(e0[1], s_mul, kRnd)), wo1 = __float_as_uint(fmaf(o0[1], s_mul, kRnd));
-    const unsigned we2 = __float_as_uint(fmaf(e1[0], s_mul, kRnd)), wo2 = __float_as_uint(fmaf(o1[0], s_mul, kRnd));
-    const unsigned we3 = __float_as_uint(fmaf(e1[1], s_mul, kRnd)), wo3 = __float_as_uint(fmaf(o1[1], s_mul, kRnd));
-    const unsigned lo = __builtin_amdgcn_perm(wo0, we0, 0x0c0c0400u) | __builtin_amdgcn_perm(wo1, we1, 0x04000c0cu);
-    const unsigned hi = __builtin_amdgcn_perm(wo2, we2, 0x0c0c0400u) | __builtin_amdgcn_perm(wo3, we3, 0x04000c0cu);
+    constexpr unsigned H0 = 0x3E3C3800u, H1 = 0x46444240u;
+    const f16x2 kRnd16 = __builtin_bit_cast(f16x2, 0x66006600u);
+    const _Float16 sh = static_cast<_Float16>(s_mul);
+    const f16x2 s_f16{sh, sh};
+    const unsigned eb = __builtin_amdgcn_perm(H1, H0, v & 0x07070707u) | ((v << 4) & 0x80808080u);
+    const unsigned ob = __builtin_amdgcn_perm(H1, H0, (v >> 4) & 0x07070707u) | (v & 0x80808080u);
+    const f16x2 f01 = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(ob, eb, 0x040c000cu));
+    const f16x2 f23 = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(ob, eb, 0x050c010cu));
+    const f16x2 f45 = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(ob, eb, 0x060c020cu));
+    const f16x2 f67 = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(ob, eb, 0x070c030cu));
+    const unsigned r01 = __builtin_bit_cast(unsigned, __builtin_elementwise_fma(f01, s_f16, kRnd16));
+    const unsigned r23 = __builtin_bit_cast(unsigned, __builtin_elementwise_fma(f23, s_f16, kRnd16));
+    const unsigned r45 = __builtin_bit_cast(unsigned, __builtin_elementwise_fma(f45, s_f16, kRnd16));
+    const unsigned r67 = __builtin_bit_cast(unsigned, __builtin_elementwise_fma(f67, s_f16, kRnd16));
+    const unsigned lo = __builtin_amdgcn_perm(r23, r01, 0x06040200u);
+    const unsigned hi = __builtin_amdgcn_perm(r67, r45, 0x06040200u);
     return u32x2{lo, hi};
 }
 
