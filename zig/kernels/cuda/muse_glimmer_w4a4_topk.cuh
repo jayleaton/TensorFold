@@ -15,10 +15,11 @@ struct TopkState {
     uint32_t ti[128 * 16];
     uint16_t min_v[128];
     uint32_t min_i[128];
+    float raw_th[128];
     uint8_t bad[128];
 };
 constexpr int TOPK_SMEM = TOPK_TILE_BYTES + static_cast<int>(sizeof(TopkState));
-static_assert(TOPK_TILE_BYTES == 34816 && TOPK_TILE_BYTES >= Pair1Topk::BAR && TOPK_SMEM == 48128 &&
+static_assert(TOPK_TILE_BYTES == 34816 && TOPK_TILE_BYTES >= Pair1Topk::BAR && TOPK_SMEM == 48640 &&
               TOPK_SMEM <= 49152);
 
 __device__ __forceinline__ float bf16_u16_f32(uint16_t b) { return __uint_as_float(static_cast<uint32_t>(b) << 16); }
@@ -73,6 +74,7 @@ __device__ __forceinline__ void gemm_p1_topk16(const uint8_t* __restrict__ codes
         if (tid < BM) {
             ts0->min_v[tid] = 0xff80u;
             ts0->min_i[tid] = 0x7fffffffu;
+            ts0->raw_th[tid] = -INFINITY;
             ts0->bad[tid] = 0u;
         }
     }
@@ -219,19 +221,32 @@ __device__ __forceinline__ void gemm_p1_topk16(const uint8_t* __restrict__ codes
             if (row < M && ts->bad[r_loc] == 0u) {
                 const float mv = bf16_u16_f32(ts->min_v[r_loc]);
                 const uint32_t mi = ts->min_i[r_loc];
+                const float rth = cap > 0.0f ? ts->raw_th[r_loc] : -INFINITY;
                 bool hit = false, bad = false;
+                uint8_t skip = 0u;
                 const int toff = r_loc * TOPK_TILE_LD + k * 8;
+                const uint4 vec = *reinterpret_cast<const uint4*>(tile + toff);
+                uint16_t bv8[8];
+                *reinterpret_cast<uint4*>(bv8) = vec;
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
                     const int col = col0 + e;
                     if (col < N) {
-                        uint16_t b = tile[toff + e];
+                        uint16_t b = bv8[e];
                         if (cap > 0.0f) {
-                            b = f32_bf16_u16(softcap_bf16(bf16_u16_f32(b), cap));
-                            tile[toff + e] = b;
+                            const float x = bf16_u16_f32(b);
+                            if (x < rth) {
+                                skip |= static_cast<uint8_t>(1u << e);
+                                continue;
+                            }
+                            b = f32_bf16_u16(softcap_bf16(x, cap));
+                            bv8[e] = b;
                         }
                         if ((b & 0x7f80u) == 0x7f80u) bad = true;
                         else if (topk_beats(bf16_u16_f32(b), static_cast<uint32_t>(col), mv, mi)) hit = true;
+                        else skip |= static_cast<uint8_t>(1u << e);
+                    } else {
+                        skip |= static_cast<uint8_t>(1u << e);
                     }
                 }
                 if (__any_sync(hmask, bad)) {
@@ -239,7 +254,7 @@ __device__ __forceinline__ void gemm_p1_topk16(const uint8_t* __restrict__ codes
                 } else if (__any_sync(hmask, hit)) {
                     float cur_v = bf16_u16_f32(ts->tv[r_loc * 16 + k]);
                     uint32_t cur_i = ts->ti[r_loc * 16 + k];
-                    uint8_t used = 0u;
+                    uint8_t used = skip;
 #pragma unroll 1
                     for (int iter = 0; iter < 16; ++iter) {
                         float bv = -INFINITY;
@@ -249,8 +264,7 @@ __device__ __forceinline__ void gemm_p1_topk16(const uint8_t* __restrict__ codes
                         for (int e = 0; e < 8; ++e) {
                             if (used & (1u << e)) continue;
                             const int col = col0 + e;
-                            if (col >= N) continue;
-                            const float v = bf16_u16_f32(tile[toff + e]);
+                            const float v = bf16_u16_f32(bv8[e]);
                             if (topk_beats(v, static_cast<uint32_t>(col), bv, bi)) {
                                 bv = v;
                                 bi = static_cast<uint32_t>(col);
@@ -288,6 +302,7 @@ __device__ __forceinline__ void gemm_p1_topk16(const uint8_t* __restrict__ codes
                     if (k == 15) {
                         ts->min_v[r_loc] = f32_bf16_u16(cur_v);
                         ts->min_i[r_loc] = cur_i;
+                        if (cap > 0.0f && cur_v > -INFINITY) ts->raw_th[r_loc] = softcap_raw_thresh(cur_v, cap);
                     }
                 }
             }

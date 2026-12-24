@@ -86,7 +86,7 @@ pub const W4a4 = struct {
     /// One-term per-token rows, Pair1 / Pair1Swi (2 blocks/SM, 128-col tile) and Pair1Topk (fused top-16).
     pub const smem_p1: u32 = 4 * (bm * 32 + bm * 4 + 2 * (2048 + 256)) + 4 * 16;
     pub const smem_p1_swi: u32 = smem_p1;
-    pub const smem_p1_topk: u32 = 48128;
+    pub const smem_p1_topk: u32 = 48640;
     /// Two-term rows, stages of `ks` steps: 2 x `bm_t` rows (36 B/row), `tiles` weights (2304 B), 2 mbarriers.
     fn shared2BM(bm_t: u32, stages: u32, ks: u32, tiles: u32) u32 {
         return stages * ks * (2 * (bm_t * 32 + bm_t * 4) + tiles * (2048 + 256)) + stages * 16;
@@ -459,7 +459,7 @@ pub const W4a4 = struct {
         a.add(int(width));
         a.add(eps);
         for ([_]u64{ codes, sf, inv }) |v| a.add(v);
-        try goDep(q.add_rms_quant2, s, .{ rows, 1, 1 }, 256, 0, &a, true);
+        try goDep(q.add_rms_quant2, s, .{ rows, 1, 1 }, 256, @intCast(width * 2), &a, true);
     }
 
     /// rms(o, wb, eps_b) as norms.rms stores it, then addRmsQuant2(that branch, r, ...) in one launch, the same bytes.
@@ -474,7 +474,7 @@ pub const W4a4 = struct {
         a.add(int(width));
         a.add(eps);
         for ([_]u64{ codes, sf, inv }) |v| a.add(v);
-        try goDep(q.rms_add_rms_quant2, s, .{ rows, 1, 1 }, 256, 0, &a, true);
+        try goDep(q.rms_add_rms_quant2, s, .{ rows, 1, 1 }, 256, @intCast(width * 2), &a, true);
     }
 
     /// x [rows, k] bf16 to NVFP4 codes and e4m3 scales in the GEMMs' 128-row tiles, and (token) fp32 inv [rows].

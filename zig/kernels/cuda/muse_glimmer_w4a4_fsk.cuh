@@ -201,9 +201,8 @@ __device__ __forceinline__ void gemm2_fsk(const uint8_t* __restrict__ codes, con
         const int u = grp - c0;
         split_id = u / c1;
         n0 = z_col + (u % c1) * BN;
-        const int chunk = steps / splits;
-        step_beg = split_id * chunk;
-        step_end = step_beg + chunk;
+        step_beg = (split_id * steps) / splits;
+        step_end = ((split_id + 1) * steps) / splits;
     }
     float acc[MT][NT][4];
     if (!mainloop_range<G, B1>(Operands{codes, xs, w, ws, nullptr, nullptr, M, N, K}, m0, n0, step_beg, step_end, acc))
@@ -295,8 +294,9 @@ __device__ __forceinline__ float softcap_raw_thresh(float best_sc, float cap) {
                             ? 0x8001u
                             : ((b & 0x8000u) ? static_cast<uint16_t>(b + 1u) : static_cast<uint16_t>(b - 1u));
     const float lo_sc = __uint_as_float(static_cast<uint32_t>(bp) << 16);
-    const float th_lo = (lo_sc / cap) - 0.02f;
+    float th_lo = (lo_sc / cap) - 0.02f;
     if (th_lo <= -0.999f) return -INFINITY;
+    if (th_lo > 0.99f) th_lo = 0.99f;
     return cap * atanhf(th_lo) - 0.5f;
 }
 

@@ -41,7 +41,7 @@ fn canW4a41(self: *const Drafter, w: cuda.qmmf.Weight, rows: usize) bool {
 fn project1(self: *const Drafter, w: wts.Proj, x_in: u64, out: u64, rows: usize) !void {
     if (w == .nvfp4 and canW4a41(self, w.nvfp4, rows)) {
         const ms = self.m.s;
-        return kern.W4a4.draft.rows1(&self.tk.w4a4.?, self.s, w.nvfp4, x_in, ms.q4_codes, ms.q4_scales, ms.q4_inv, out, rows);
+        return kern.W4a4.draft.rows1Sk(&self.tk.w4a4.?, self.s, w.nvfp4, x_in, ms.q4_codes, ms.q4_scales, ms.q4_inv, out, ms.q4_sk, rows);
     }
     try project(self, w, x_in, out, rows, true);
 }

@@ -35,12 +35,20 @@ pub fn rows1(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64,
     try rows1Pre(q, s, w, codes, sf, inv, w.scale, out, rows);
 }
 
-/// One-term per-token GEMM with Fixed-Zone Split-K on drafter MLP down (6656 x 19968, z_col=6144, splits=6).
+/// One-term per-token GEMM with Fixed-Zone Split-K on drafter shapes (down, o_proj).
 pub fn rows1Sk(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, out: u64, partials: u64, rows: usize) !void {
     try quantize1(q, s, x, w.k, w.k, rows, codes, sf, inv);
-    if (partials != 0 and w.n == 6656 and w.k == 19968) {
-        const z_col: usize = 6144;
-        const splits: usize = 6;
+    const fsk: ?struct { usize, usize } = if (partials == 0)
+        null
+    else if (w.n == 6656 and w.k == 19968)
+        .{ 6144, 6 }
+    else if (w.n == 6656 and w.k == 4096 and rows > 128)
+        .{ 6144, 4 }
+    else
+        null;
+    if (fsk) |cfg| {
+        const z_col: usize = cfg[0];
+        const splits: usize = cfg[1];
         const c0 = z_col / 128;
         const c1 = (w.n - z_col + 127) / 128;
         const split_w = w.n - z_col;

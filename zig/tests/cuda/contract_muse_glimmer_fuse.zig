@@ -168,7 +168,7 @@ pub const Fuse = struct {
             a.add(@as(c_int, @intCast(width)));
             a.add(eps);
             for (self.dev[5..8]) |p| a.add(p);
-            try cuda.launch.launch(self.f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, self.rig.s, &a);
+            try cuda.launch.launch(self.f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 }, .shared = @intCast(width * 2) }, self.rig.s, &a);
         }
         try self.rig.s.synchronize();
     }

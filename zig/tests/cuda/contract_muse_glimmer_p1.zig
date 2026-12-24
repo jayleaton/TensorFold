@@ -497,7 +497,7 @@ pub const P1TopkCase = struct {
         a.add(if (self.control) @as(f32, 0.25) else self.cap);
         for ([_]u64{ self.dev_pv, self.dev_pi, self.dev_pbad }) |p| a.add(p);
         for ([_]usize{ x.rows, x.n, x.k, n_chunks }) |v| a.add(@as(c_int, @intCast(v)));
-        try cuda.launch.launch(self.fused_f, .{ .grid = .{ .x = @intCast(rows_t * n_chunks) }, .block = .{ .x = 288 }, .shared = 48128 }, self.rig.s, &a);
+        try cuda.launch.launch(self.fused_f, .{ .grid = .{ .x = @intCast(rows_t * n_chunks) }, .block = .{ .x = 288 }, .shared = 48640 }, self.rig.s, &a);
         var ma: cuda.Args = .{};
         for ([_]u64{ self.dev_pv, self.dev_pi, self.dev_pbad }) |p| ma.add(p);
         ma.add(@as(c_int, @intCast(n_chunks)));
@@ -568,7 +568,7 @@ pub const Set = struct {
         try swi_f.allowDynamicShared(36928);
         try swi_ref.allowDynamicShared(82992);
         try fsk_f.allowDynamicShared(36928);
-        try topk_f.allowDynamicShared(48128);
+        try topk_f.allowDynamicShared(48640);
         try p1_f.allowDynamicShared(36928);
         for (&self.swi, 0..) |*x, i| {
             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = swi_f, .ref_f = swi_ref, .pack = &self.pack.?, .control = i == 1 };
