@@ -68,7 +68,11 @@ pub const Kind = enum {
     f64_w128_pair,
     f96,
     f96_pair,
-    f96_w96_6w,
+    f96_b144_18w,
+    f160_b144_10w,
+    f192_b144_12w,
+    f224_b144_14w,
+    f256_b144_16w,
     f96_w128_12w,
     f96_w128_12w_pair,
     f128,
@@ -85,6 +89,8 @@ pub const Kind = enum {
     f192_w128_pair,
     f256,
     f256_pair,
+    f256_w128_16w,
+    f256_w128_16w_pair,
     f16_b256,
     f32_b256,
     f64_b256_w32,
@@ -93,6 +99,10 @@ pub const Kind = enum {
     f128_b256,
     f128_b256_w64,
     f128_b256_k256,
+    f160_b112_10w_b256,
+    f192_b112_12w_b256,
+    f224_b112_14w_b256,
+    f256_b112_16w_b256,
 };
 
 /// Picks pipelined 128-K A-in-LDS for narrow non-pair M<=32 and BN=128 LUT DTVB for wide projections.
@@ -102,28 +112,24 @@ pub fn choose(m: usize, epi: Epi) Kind {
         if (m <= 64) return .f64_w128_pair;
         if (m <= 96) return .f96_w128_12w_pair;
         if (m <= 128) return .f128_w128_pair;
-        if (m <= 192) return .f192_w128_pair;
-        if (m <= 208) return .f256_pair;
-        return .f128_w128_pair;
+        return .f256_w128_16w_pair;
     }
     if (m <= 16) return .f16;
     if (m <= 32) return .f32;
     if (m <= 64) return .f64_w128;
     if (m <= 96) return .f96_w128_12w;
     if (m <= 128) return .f128_w128;
-    if (m <= 192) return .f192_w128;
-    return .f128_w128;
+    return .f256_w128_16w;
 }
 
 /// Picks row-scaled FP8 WMMA kernel, specializing narrow non-pair N<=10240.
 pub fn chooseFor(m: usize, epi: Epi, tiles: u32) Kind {
     if (epi != .swiglu and tiles <= 640) {
-        if (m > 32 and m <= 64) return .f64_w32;
-        if (m > 64 and m <= 96) return .f96_w96_6w;
-        if (m > 96 and m <= 128) return .f128_k256_1x4;
-        if (m > 128 and m <= 176) return .f64;
-        if (m > 176 and m <= 192) return .f64_4w;
-        if (m > 192) return .f128_k256_1x4;
+        if (m > 32 and m <= 96) return .f96_b144_18w;
+        if (m > 96 and m <= 160) return .f160_b144_10w;
+        if (m > 160 and m <= 192) return .f192_b144_12w;
+        if (m > 192 and m <= 224) return .f224_b144_14w;
+        if (m > 224) return .f256_b144_16w;
     }
     return choose(m, epi);
 }
@@ -133,16 +139,16 @@ pub fn chooseBlk256For(m: usize, kdim: usize) Kind {
     if (m <= 16) return .f16_b256;
     if (m <= 32) return .f32_b256;
     if (m <= 64) return .f64_b256_w32;
+    if (m <= 160) return .f160_b112_10w_b256;
     if (kdim <= 8192) {
-        if (m <= 88) return .f128_b256_w64;
-        if (m <= 128) return .f64_b256;
+        if (m <= 176) return .f192_b112_12w_b256;
         if (m <= 192) return .f64_w128_b256;
+        if (m <= 200) return .f256_b112_16w_b256;
         return .f64_b256;
     }
-    if (m <= 112) return .f128_b256;
-    if (m <= 128) return .f128_b256_k256;
-    if (m <= 192) return .f64_w128_b256;
-    return .f128_b256_k256;
+    if (m <= 192) return .f192_b112_12w_b256;
+    if (m <= 224) return .f224_b112_14w_b256;
+    return .f256_b112_16w_b256;
 }
 
 /// Picks default block-256 activation-scaled FP8 WMMA kernel for deep-K projections.
@@ -174,7 +180,11 @@ pub const Kernels = struct {
                 .f64_w128_pair = try mod.function("tf_nv4_f64_w128_pair"),
                 .f96 = try mod.function("tf_nv4_f96"),
                 .f96_pair = try mod.function("tf_nv4_f96_pair"),
-                .f96_w96_6w = try mod.function("tf_nv4_f96_w96_6w"),
+                .f96_b144_18w = try mod.function("tf_nv4_f96_b144_18w"),
+                .f160_b144_10w = try mod.function("tf_nv4_f160_b144_10w"),
+                .f192_b144_12w = try mod.function("tf_nv4_f192_b144_12w"),
+                .f224_b144_14w = try mod.function("tf_nv4_f224_b144_14w"),
+                .f256_b144_16w = try mod.function("tf_nv4_f256_b144_16w"),
                 .f96_w128_12w = try mod.function("tf_nv4_f96_w128_12w"),
                 .f96_w128_12w_pair = try mod.function("tf_nv4_f96_w128_12w_pair"),
                 .f128 = try mod.function("tf_nv4_f128"),
@@ -191,6 +201,8 @@ pub const Kernels = struct {
                 .f192_w128_pair = try mod.function("tf_nv4_f192_w128_pair"),
                 .f256 = try mod.function("tf_nv4_f256"),
                 .f256_pair = try mod.function("tf_nv4_f256_pair"),
+                .f256_w128_16w = try mod.function("tf_nv4_f256_w128_16w"),
+                .f256_w128_16w_pair = try mod.function("tf_nv4_f256_w128_16w_pair"),
                 .f16_b256 = try mod.function("tf_nv4_f16_b256"),
                 .f32_b256 = try mod.function("tf_nv4_f32_b256"),
                 .f64_b256_w32 = try mod.function("tf_nv4_f64_b256_w32"),
@@ -199,6 +211,10 @@ pub const Kernels = struct {
                 .f128_b256 = try mod.function("tf_nv4_f128_b256"),
                 .f128_b256_w64 = try mod.function("tf_nv4_f128_b256_w64"),
                 .f128_b256_k256 = try mod.function("tf_nv4_f128_b256_k256"),
+                .f160_b112_10w_b256 = try mod.function("tf_nv4_f160_b112_10w_b256"),
+                .f192_b112_12w_b256 = try mod.function("tf_nv4_f192_b112_12w_b256"),
+                .f224_b112_14w_b256 = try mod.function("tf_nv4_f224_b112_14w_b256"),
+                .f256_b112_16w_b256 = try mod.function("tf_nv4_f256_b112_16w_b256"),
             }),
             .col_fold_fn = try mod.function("tf_nv4_col_fold"),
             .quant_x_fn = try mod.function("tf_nv4_quant_x"),
@@ -266,9 +282,20 @@ pub const Kernels = struct {
             .f64_w128_b256 => .{ .x = ceilDiv(tiles, 8), .y = ceilDiv(@intCast(m), 64) },
             .f128_b256 => .{ .x = ceilDiv(tiles, 2), .y = ceilDiv(@intCast(m), 128) },
             .f128_b256_w64, .f128_b256_k256 => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 128) },
+            .f160_b112_10w_b256 => .{ .x = ceilDiv(tiles, 7), .y = ceilDiv(@intCast(m), 160) },
+            .f192_b112_12w_b256 => .{ .x = ceilDiv(tiles, 7), .y = ceilDiv(@intCast(m), 192) },
+            .f224_b112_14w_b256 => .{ .x = ceilDiv(tiles, 7), .y = ceilDiv(@intCast(m), 224) },
+            .f256_b112_16w_b256 => .{ .x = ceilDiv(tiles, 7), .y = ceilDiv(@intCast(m), 256) },
             else => unreachable,
         };
-        const blk: hl.Dim3 = .{ .x = if (kind == .f64_b256_w32) 128 else 256 };
+        const blk: hl.Dim3 = .{ .x = switch (kind) {
+            .f64_b256_w32 => 128,
+            .f160_b112_10w_b256 => 320,
+            .f192_b112_12w_b256 => 384,
+            .f224_b112_14w_b256 => 448,
+            .f256_b112_16w_b256 => 512,
+            else => 256,
+        } };
         try go_(r, k.fns.get(kind), g, blk, s, &la);
     }
 
@@ -293,7 +320,11 @@ pub const Kernels = struct {
             .f64_w128_pair => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 64) },
             .f96 => .{ .x = ceilDiv(tiles, 8) * ceilDiv(@intCast(m), 96) },
             .f96_pair => .{ .x = ceilDiv(tiles, 4) * ceilDiv(@intCast(m), 96) },
-            .f96_w96_6w => .{ .x = ceilDiv(tiles, 6), .y = ceilDiv(@intCast(m), 96) },
+            .f96_b144_18w => .{ .x = ceilDiv(tiles, 9), .y = ceilDiv(@intCast(m), 96) },
+            .f160_b144_10w => .{ .x = ceilDiv(tiles, 9), .y = ceilDiv(@intCast(m), 160) },
+            .f192_b144_12w => .{ .x = ceilDiv(tiles, 9), .y = ceilDiv(@intCast(m), 192) },
+            .f224_b144_14w => .{ .x = ceilDiv(tiles, 9), .y = ceilDiv(@intCast(m), 224) },
+            .f256_b144_16w => .{ .x = ceilDiv(tiles, 9), .y = ceilDiv(@intCast(m), 256) },
             .f96_w128_12w => .{ .x = ceilDiv(tiles, 8), .y = ceilDiv(@intCast(m), 96) },
             .f96_w128_12w_pair => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 96) },
             .f128, .f128_2x2, .f128_k256_2x2, .f128_k256_1x4 => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 128) },
@@ -307,12 +338,17 @@ pub const Kernels = struct {
             .f192_w128_pair => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 192) },
             .f256 => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 256) },
             .f256_pair => .{ .x = ceilDiv(tiles, 2), .y = ceilDiv(@intCast(m), 256) },
+            .f256_w128_16w => .{ .x = ceilDiv(tiles, 8), .y = ceilDiv(@intCast(m), 256) },
+            .f256_w128_16w_pair => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 256) },
             else => unreachable,
         };
         const blk: hl.Dim3 = .{ .x = switch (kind) {
             .f64_w32, .f64_4w => 128,
-            .f96_w96_6w => 192,
-            .f96_w128_12w, .f96_w128_12w_pair => 384,
+            .f160_b144_10w => 320,
+            .f96_w128_12w, .f96_w128_12w_pair, .f192_b144_12w => 384,
+            .f224_b144_14w => 448,
+            .f256_b144_16w, .f256_w128_16w, .f256_w128_16w_pair => 512,
+            .f96_b144_18w => 576,
             else => 256,
         } };
         try go_(r, k.fns.get(kind), g, blk, s, &la);
@@ -379,38 +415,42 @@ test "nvfp4_fp8 chooses pipelined A-in-LDS and LUT DTVB across all row counts" {
     try std.testing.expectEqual(Kind.f96_w128_12w_pair, choose(96, .swiglu));
     try std.testing.expectEqual(Kind.f128_w128, choose(128, .bf16));
     try std.testing.expectEqual(Kind.f128_w128_pair, choose(112, .swiglu));
-    try std.testing.expectEqual(Kind.f192_w128, choose(160, .bf16));
-    try std.testing.expectEqual(Kind.f192_w128_pair, choose(129, .swiglu));
-    try std.testing.expectEqual(Kind.f192_w128_pair, choose(160, .swiglu));
-    try std.testing.expectEqual(Kind.f192_w128_pair, choose(192, .swiglu));
-    try std.testing.expectEqual(Kind.f256_pair, choose(193, .swiglu));
-    try std.testing.expectEqual(Kind.f128_w128_pair, choose(224, .swiglu));
-    try std.testing.expectEqual(Kind.f128_w128, choose(208, .bf16));
-    try std.testing.expectEqual(Kind.f128_w128, choose(240, .bf16));
-    try std.testing.expectEqual(Kind.f128_w128_pair, choose(256, .swiglu));
-    try std.testing.expectEqual(Kind.f64_w32, chooseFor(48, .bf16, 544));
-    try std.testing.expectEqual(Kind.f96_w96_6w, chooseFor(65, .bf16, 544));
-    try std.testing.expectEqual(Kind.f96_w96_6w, chooseFor(80, .bf16, 544));
-    try std.testing.expectEqual(Kind.f96_w96_6w, chooseFor(96, .bf16, 544));
-    try std.testing.expectEqual(Kind.f128_k256_1x4, chooseFor(128, .bf16, 544));
-    try std.testing.expectEqual(Kind.f64, chooseFor(160, .bf16, 544));
-    try std.testing.expectEqual(Kind.f64_4w, chooseFor(192, .bf16, 544));
-    try std.testing.expectEqual(Kind.f128_k256_1x4, chooseFor(193, .bf16, 544));
+    try std.testing.expectEqual(Kind.f256_w128_16w, choose(160, .bf16));
+    try std.testing.expectEqual(Kind.f256_w128_16w_pair, choose(129, .swiglu));
+    try std.testing.expectEqual(Kind.f256_w128_16w_pair, choose(160, .swiglu));
+    try std.testing.expectEqual(Kind.f256_w128_16w_pair, choose(192, .swiglu));
+    try std.testing.expectEqual(Kind.f256_w128_16w_pair, choose(193, .swiglu));
+    try std.testing.expectEqual(Kind.f256_w128_16w_pair, choose(224, .swiglu));
+    try std.testing.expectEqual(Kind.f256_w128_16w, choose(208, .bf16));
+    try std.testing.expectEqual(Kind.f256_w128_16w, choose(240, .bf16));
+    try std.testing.expectEqual(Kind.f256_w128_16w_pair, choose(256, .swiglu));
+    try std.testing.expectEqual(Kind.f96_b144_18w, chooseFor(48, .bf16, 544));
+    try std.testing.expectEqual(Kind.f96_b144_18w, chooseFor(65, .bf16, 544));
+    try std.testing.expectEqual(Kind.f96_b144_18w, chooseFor(80, .bf16, 544));
+    try std.testing.expectEqual(Kind.f96_b144_18w, chooseFor(96, .bf16, 544));
+    try std.testing.expectEqual(Kind.f160_b144_10w, chooseFor(128, .bf16, 544));
+    try std.testing.expectEqual(Kind.f160_b144_10w, chooseFor(160, .bf16, 544));
+    try std.testing.expectEqual(Kind.f192_b144_12w, chooseFor(192, .bf16, 544));
+    try std.testing.expectEqual(Kind.f224_b144_14w, chooseFor(193, .bf16, 544));
     try std.testing.expectEqual(Kind.f96_w128_12w, chooseFor(96, .f32, 12628));
-    try std.testing.expectEqual(Kind.f128_k256_1x4, chooseFor(256, .bf16, 544));
+    try std.testing.expectEqual(Kind.f256_b144_16w, chooseFor(256, .bf16, 544));
     try std.testing.expectEqual(Kind.f16_b256, chooseBlk256(16));
     try std.testing.expectEqual(Kind.f32_b256, chooseBlk256(32));
     try std.testing.expectEqual(Kind.f64_b256_w32, chooseBlk256(64));
-    try std.testing.expectEqual(Kind.f128_b256, chooseBlk256(65));
-    try std.testing.expectEqual(Kind.f128_b256, chooseBlk256(96));
-    try std.testing.expectEqual(Kind.f128_b256_k256, chooseBlk256(128));
-    try std.testing.expectEqual(Kind.f64_w128_b256, chooseBlk256(160));
-    try std.testing.expectEqual(Kind.f64_w128_b256, chooseBlk256(192));
-    try std.testing.expectEqual(Kind.f128_b256_k256, chooseBlk256(256));
-    try std.testing.expectEqual(Kind.f128_b256_w64, chooseBlk256For(65, 4096));
-    try std.testing.expectEqual(Kind.f64_b256, chooseBlk256For(96, 4096));
-    try std.testing.expectEqual(Kind.f64_b256, chooseBlk256For(128, 4096));
-    try std.testing.expectEqual(Kind.f64_w128_b256, chooseBlk256For(160, 4096));
+    try std.testing.expectEqual(Kind.f160_b112_10w_b256, chooseBlk256(65));
+    try std.testing.expectEqual(Kind.f160_b112_10w_b256, chooseBlk256(96));
+    try std.testing.expectEqual(Kind.f160_b112_10w_b256, chooseBlk256(128));
+    try std.testing.expectEqual(Kind.f160_b112_10w_b256, chooseBlk256(160));
+    try std.testing.expectEqual(Kind.f192_b112_12w_b256, chooseBlk256(192));
+    try std.testing.expectEqual(Kind.f224_b112_14w_b256, chooseBlk256(193));
+    try std.testing.expectEqual(Kind.f256_b112_16w_b256, chooseBlk256(256));
+    try std.testing.expectEqual(Kind.f160_b112_10w_b256, chooseBlk256For(65, 4096));
+    try std.testing.expectEqual(Kind.f160_b112_10w_b256, chooseBlk256For(96, 4096));
+    try std.testing.expectEqual(Kind.f160_b112_10w_b256, chooseBlk256For(128, 4096));
+    try std.testing.expectEqual(Kind.f160_b112_10w_b256, chooseBlk256For(160, 4096));
+    try std.testing.expectEqual(Kind.f192_b112_12w_b256, chooseBlk256For(176, 4096));
+    try std.testing.expectEqual(Kind.f64_w128_b256, chooseBlk256For(192, 4096));
+    try std.testing.expectEqual(Kind.f256_b112_16w_b256, chooseBlk256For(193, 4096));
     try std.testing.expectEqual(Kind.f64_b256, chooseBlk256For(256, 4096));
 }
 
