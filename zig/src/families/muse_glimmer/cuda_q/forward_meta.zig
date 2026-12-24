@@ -2,6 +2,7 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const c = @import("config.zig");
+const kern = @import("kernels.zig");
 const mdl = @import("model.zig");
 
 const Stream = cuda.Stream;
@@ -66,32 +67,11 @@ pub fn uploadMeta(m: *const Model, s: Stream, chains: []const Chain, rows: usize
     }
 }
 
-/// Record tapped hidden states for each chain into its per-slot tap ring.
-pub fn recordTap(m: *const Model, s: Stream, chains: []const Chain, layer_idx: usize, h: u64) !void {
+/// Scatter tapped hidden states for all rows into their per-slot tap rings in one launch.
+pub fn recordTap(m: *const Model, k: *const kern.Kernels, s: Stream, rows: usize, layer_idx: usize, h: u64) !void {
     const ti = std.mem.indexOfScalar(u32, m.taps[0..m.n_taps], @intCast(layer_idx)) orelse return;
-    const h_bytes: usize = c.hidden * 2;
-    const dst_pitch: usize = m.tapRowBytes();
-    const col_off: usize = ti * h_bytes;
-    var row0: usize = 0;
-    for (chains) |ch| {
-        const ring_base = m.tapRing(ch.slot) orelse return error.NoTaps;
-        var done: usize = 0;
-        while (done < ch.tokens.len) {
-            const at = (ch.p0 + done) % tap_rows;
-            const n = @min(ch.tokens.len - done, tap_rows - at);
-            const cp: cuda.abi.Memcpy2D = .{
-                .src = h + (row0 + done) * h_bytes,
-                .src_pitch = h_bytes,
-                .dst = ring_base + at * dst_pitch + col_off,
-                .dst_pitch = dst_pitch,
-                .width = h_bytes,
-                .height = n,
-            };
-            try m.d.check(m.d.api.cuMemcpy2DAsync_v2(&cp, s.handle), "cuMemcpy2DAsync");
-            done += n;
-        }
-        row0 += ch.tokens.len;
-    }
+    const tb = m.tap_buf orelse return error.NoTaps;
+    try k.tapScatter(s, h, m.s.slot, m.s.pos, tb.ptr, rows, c.hidden, tap_rows, m.n_taps, ti);
 }
 
 /// Copy staged tap_out [rows, n_taps * hidden] into slot tapRing at positions [p0, p0 + rows).

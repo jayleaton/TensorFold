@@ -10,6 +10,7 @@ const kv8_k = @import("contract_muse_glimmer_kv8.zig");
 const draft_k = @import("contract_muse_glimmer_draft.zig");
 const tree_k = @import("contract_muse_glimmer_tree.zig");
 const keep_k = @import("contract_muse_glimmer_keep.zig");
+const batch_k = @import("contract_muse_glimmer_batch.zig");
 const fsk_k = @import("contract_muse_glimmer_fsk.zig");
 const q2_k = @import("contract_muse_glimmer_q2.zig");
 const p1_k = @import("contract_muse_glimmer_p1.zig");
@@ -170,6 +171,7 @@ pub const Set = struct {
     draft: draft_k.Set = .{},
     tree: tree_k.Set = .{},
     keep: keep_k.Set = .{},
+    batch: batch_k.Set = .{},
     fsk: fsk_k.Set = .{},
     q2: q2_k.Set = .{},
     p1: p1_k.Set = .{},
@@ -197,6 +199,7 @@ pub const Set = struct {
         try self.draft.add(gpu, s, ctl_mod, kernels);
         try self.tree.add(gpu, s, kernels);
         try self.keep.add(gpu, s, self.mod.?, kernels);
+        try self.batch.add(gpu, s, self.mod.?, kernels);
         try self.fsk.add(gpu, s, kernels);
         try self.q2.add(gpu, s, kernels);
         try self.p1.add(gpu, s, kernels);
@@ -208,6 +211,7 @@ pub const Set = struct {
         self.p1.deinit();
         self.q2.deinit();
         self.fsk.deinit();
+        self.batch.deinit();
         self.keep.deinit();
         self.tree.deinit();
         self.draft.deinit();

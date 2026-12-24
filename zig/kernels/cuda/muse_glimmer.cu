@@ -8,9 +8,24 @@
 namespace tf_muse_glimmer {
 
 constexpr int NT = 256;
+constexpr int KEEP_BATCH = 16;
 
 struct KeepPath {
     uint32_t r[16];
+};
+
+struct KeepSwaBatch {
+    int slot[KEEP_BATCH];
+    int base[KEEP_BATCH];
+    int keep_len[KEEP_BATCH];
+    uint8_t r[KEEP_BATCH][16];
+};
+
+struct KeepI8Batch {
+    const int* pt[KEEP_BATCH];
+    int base[KEEP_BATCH];
+    int keep_len[KEEP_BATCH];
+    uint8_t r[KEEP_BATCH][16];
 };
 
 __device__ __forceinline__ float e2m1(uint32_t nib) {
@@ -111,5 +126,99 @@ extern "C" __global__ void __launch_bounds__(32) tf_mg_keep_i8(
             reinterpret_cast<float*>(db + 2 * cb + sb)[static_cast<int64_t>(din) * kv_heads + j] =
                 reinterpret_cast<const float*>(sb_p + 2 * cb + sb)[static_cast<int64_t>(sin) * kv_heads + j];
         }
+    }
+}
+
+// Batched forward in-place SWA KV ring compaction across up to 16 streams (grid.y = items).
+extern "C" __global__ void __launch_bounds__(32) tf_mg_keep_swa_batch(
+    __nv_bfloat16* __restrict__ rings, int slots, int ring_len, int kv_width, KeepSwaBatch batch) {
+    const int plane = blockIdx.x;
+    const int item = blockIdx.y;
+    const int slot = batch.slot[item];
+    const int base = batch.base[item];
+    const int keep_len = batch.keep_len[item];
+    const int vecs = kv_width >> 3;
+    uint4* p = reinterpret_cast<uint4*>(
+        rings + (static_cast<int64_t>(plane) * slots + slot) * ring_len * kv_width);
+    for (int i = 0; i < keep_len; ++i) {
+        const int sr = static_cast<int>(batch.r[item][i]);
+        if (sr == i) continue;
+        const int dp = (base + i) % ring_len;
+        const int sp = (base + sr) % ring_len;
+        for (int j = threadIdx.x; j < vecs; j += 32) {
+            p[static_cast<int64_t>(dp) * vecs + j] = p[static_cast<int64_t>(sp) * vecs + j];
+        }
+    }
+}
+
+// Batched forward in-place paged i8_wht KV compaction across up to 16 streams (grid.y = items).
+extern "C" __global__ void __launch_bounds__(32) tf_mg_keep_i8_batch(
+    uint8_t* __restrict__ arena, long long page_bytes, long long layer_page_bytes,
+    int page_len, int kv_width, int kv_heads, KeepI8Batch batch) {
+    const int layer = blockIdx.x;
+    const int item = blockIdx.y;
+    const int* __restrict__ pt = batch.pt[item];
+    const int base = batch.base[item];
+    const int keep_len = batch.keep_len[item];
+    const int64_t cb = static_cast<int64_t>(page_len) * kv_width;
+    const int64_t sb = static_cast<int64_t>(page_len) * kv_heads * 4;
+    const int vecs = kv_width >> 4;
+    for (int i = 0; i < keep_len; ++i) {
+        const int sr = static_cast<int>(batch.r[item][i]);
+        if (sr == i) continue;
+        const int dp = base + i;
+        const int sp = base + sr;
+        const int dpg = pt[dp / page_len], din = dp % page_len;
+        const int spg = pt[sp / page_len], sin = sp % page_len;
+        uint8_t* db = arena + static_cast<int64_t>(dpg) * page_bytes + static_cast<int64_t>(layer) * layer_page_bytes;
+        const uint8_t* sb_p =
+            arena + static_cast<int64_t>(spg) * page_bytes + static_cast<int64_t>(layer) * layer_page_bytes;
+        for (int j = threadIdx.x; j < vecs; j += 32) {
+            reinterpret_cast<uint4*>(db + static_cast<int64_t>(din) * kv_width)[j] =
+                reinterpret_cast<const uint4*>(sb_p + static_cast<int64_t>(sin) * kv_width)[j];
+            reinterpret_cast<uint4*>(db + cb + static_cast<int64_t>(din) * kv_width)[j] =
+                reinterpret_cast<const uint4*>(sb_p + cb + static_cast<int64_t>(sin) * kv_width)[j];
+        }
+        for (int j = threadIdx.x; j < kv_heads; j += 32) {
+            reinterpret_cast<float*>(db + 2 * cb)[static_cast<int64_t>(din) * kv_heads + j] =
+                reinterpret_cast<const float*>(sb_p + 2 * cb)[static_cast<int64_t>(sin) * kv_heads + j];
+            reinterpret_cast<float*>(db + 2 * cb + sb)[static_cast<int64_t>(din) * kv_heads + j] =
+                reinterpret_cast<const float*>(sb_p + 2 * cb + sb)[static_cast<int64_t>(sin) * kv_heads + j];
+        }
+    }
+}
+
+// Scatter tapped hidden rows h[rows, hidden] into tap_buf[slot, pos % tap_rows, ti, :], hidden % 8 == 0.
+extern "C" __global__ void __launch_bounds__(NT) tf_mg_tap_scatter(
+    const __nv_bfloat16* __restrict__ h,
+    const int* __restrict__ slot_ptr,
+    const int* __restrict__ pos_ptr,
+    __nv_bfloat16* __restrict__ tap_buf,
+    int hidden, int tap_rows, int n_taps, int ti) {
+    const int64_t row = blockIdx.x;
+    const int64_t slot = slot_ptr[row];
+    const int64_t at = pos_ptr[row] % tap_rows;
+    const int64_t dst_row = (slot * tap_rows + at) * n_taps + ti;
+    const int vecs = hidden >> 3;
+    const uint4* src = reinterpret_cast<const uint4*>(h + row * hidden);
+    uint4* dst = reinterpret_cast<uint4*>(tap_buf + dst_row * hidden);
+    for (int j = blockIdx.y * NT + threadIdx.x; j < vecs; j += gridDim.y * NT) {
+        dst[j] = src[j];
+    }
+}
+
+// Gather tapped rows tap_buf[src_rows[r], :] into out[r, :], width in bf16 elements (width % 8 == 0).
+extern "C" __global__ void __launch_bounds__(NT) tf_mg_tap_gather(
+    const __nv_bfloat16* __restrict__ tap_buf,
+    const uint32_t* __restrict__ src_rows,
+    __nv_bfloat16* __restrict__ out,
+    int width) {
+    const int64_t r = blockIdx.x;
+    const int64_t sr = src_rows[r];
+    const int vecs = width >> 3;
+    const uint4* src = reinterpret_cast<const uint4*>(tap_buf + sr * width);
+    uint4* dst = reinterpret_cast<uint4*>(out + r * width);
+    for (int j = blockIdx.y * NT + threadIdx.x; j < vecs; j += gridDim.y * NT) {
+        dst[j] = src[j];
     }
 }

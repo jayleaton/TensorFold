@@ -12,8 +12,9 @@ __device__ __forceinline__ void wgqa_tree_segs_rows(const WgqaSegs& sg, const __
                                                     int win, int ring) {
     constexpr int D = 128, C = 16, K16 = 8, WARPS = WGQA_HEADS, THREADS = 32 * WARPS, ITEM = BN * C;
     extern __shared__ uint4 wsmem[];
-    __shared__ float tbuf[WARPS][16][16];
-    __shared__ int8_t pklut[WARPS][16][16];
+    // Slot 1 [16384..20480): tile whole+1 rows 0..15; row 80 [20480..20736): zero sentinel; [24576..29696): tbuf/pklut.
+    float (*tbuf)[16][16] = reinterpret_cast<float (*)[16][16]>(reinterpret_cast<char*>(wsmem) + 24576);
+    int8_t (*pklut)[16][16] = reinterpret_cast<int8_t (*)[16][16]>(reinterpret_cast<char*>(wsmem) + 28672);
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, qd = lane % 4, mt = lane / 8;
     const int flat = static_cast<int>(blockIdx.y) * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x);
     const int hy = flat % static_cast<int>(gridDim.y), seg = flat / static_cast<int>(gridDim.y);
@@ -26,16 +27,20 @@ __device__ __forceinline__ void wgqa_tree_segs_rows(const WgqaSegs& sg, const __
 
     const int t0 = win > 0 ? max(p0 - win + 1, 0) / BN : 0;
     const int whole = p0 / BN;
+    const int rem = p0 - whole * BN;
+    const bool has_t1 = (rem + W_init) > BN;
     const int r0 = g, r1 = g + 8;
 
-    auto stage_tile = [&](int tile, int is_v, int slot_idx, auto check_limit) {
+    auto stage_tile = [&](int tile, int is_v, int slot_idx, auto check_limit, auto rows16_only) {
         constexpr bool CHK = decltype(check_limit)::value;
+        constexpr bool R16 = decltype(rows16_only)::value;
+        constexpr int NITEMS = R16 ? (16 * C) : ITEM;
         const int key0 = tile * BN;
         const int base = ring > 0 ? key0 % ring : key0;
         const __nv_bfloat16* src = (is_v ? vc : kc) + static_cast<int64_t>(slot) * ring * HK * D;
         const int lim = p0 + W_init;
 #pragma unroll
-        for (int j = 0; j < ITEM / THREADS; ++j) {
+        for (int j = 0; j < NITEMS / THREADS; ++j) {
             const int i = threadIdx.x + j * THREADS, r = i / C, c = i % C;
             int row = base + r;
             if (ring > 0 && row >= ring) row -= ring;
@@ -64,15 +69,16 @@ __device__ __forceinline__ void wgqa_tree_segs_rows(const WgqaSegs& sg, const __
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
 
     // 1. Whole prefix tiles [t0 .. whole - 1]: keys < p0 have identical physical and logical indices.
+    bool prefetched_k = false;
     if (t0 < whole) {
-        stage_tile(t0, 0, 0, std::false_type{});
+        stage_tile(t0, 0, 0, std::false_type{}, std::false_type{});
         commit();
         auto step_pref = [&](int t, auto masked) {
             constexpr bool MASK = decltype(masked)::value;
             float sc[8][4];
             cp_wait<0>();
             __syncthreads();
-            stage_tile(t, 1, 1, std::false_type{});
+            stage_tile(t, 1, 1, std::false_type{}, std::false_type{});
             commit();
             const uint4* ks = wsmem;
 #pragma unroll
@@ -113,7 +119,12 @@ __device__ __forceinline__ void wgqa_tree_segs_rows(const WgqaSegs& sg, const __
             }
             cp_wait<0>();
             __syncthreads();
-            if (t + 1 < whole) stage_tile(t + 1, 0, 0, std::false_type{});
+            if (t + 1 < whole) {
+                stage_tile(t + 1, 0, 0, std::false_type{}, std::false_type{});
+            } else {
+                stage_tile(whole, 0, 0, std::true_type{}, std::false_type{});
+                prefetched_k = true;
+            }
             commit();
             const uint4* vs = wsmem + ITEM;
 #pragma unroll
@@ -132,17 +143,15 @@ __device__ __forceinline__ void wgqa_tree_segs_rows(const WgqaSegs& sg, const __
         int t = t0;
         for (; t < wlo; ++t) step_pref(t, std::true_type{});
         for (; t < whole; ++t) step_pref(t, std::false_type{});
-        cp_wait<0>();
-        __syncthreads();
     }
 
-    const int rem = p0 - whole * BN;
-    const bool has_t1 = (rem + W_init) > BN;
-
     // 2. Tail Q*K scores on physical tile `whole + 1` (if rem + W_init > 64) then `whole`, keeping peak regs minimal.
-    stage_tile(whole, 0, 0, std::true_type{});
-    if (has_t1) stage_tile(whole + 1, 0, 1, std::true_type{});
-    commit();
+    if (!prefetched_k) stage_tile(whole, 0, 0, std::true_type{}, std::false_type{});
+    if (has_t1) {
+        if (prefetched_k) __syncthreads();
+        stage_tile(whole + 1, 0, 1, std::true_type{}, std::true_type{});
+    }
+    if (!prefetched_k || has_t1) commit();
     cp_wait<0>();
     __syncthreads();
 
@@ -207,10 +216,12 @@ __device__ __forceinline__ void wgqa_tree_segs_rows(const WgqaSegs& sg, const __
     }
     __syncthreads();
 
-    // Stage V of physical tile `whole` into slot 0 (and `whole + 1` into slot 1 if has_t1).
-    stage_tile(whole, 1, 0, std::true_type{});
-    if (has_t1) stage_tile(whole + 1, 1, 1, std::true_type{});
+    // Stage V of physical tile `whole` into slot 0 (and `whole + 1` rows 0..15 into slot 1 if has_t1).
+    stage_tile(whole, 1, 0, std::true_type{}, std::false_type{});
+    if (has_t1) stage_tile(whole + 1, 1, 1, std::true_type{}, std::true_type{});
     commit();
+    // Zero row 80 (256 B) as branchless sentinel for unmapped tree slots.
+    if (threadIdx.x < 16) wsmem[80 * 16 + threadIdx.x] = make_uint4(0u, 0u, 0u, 0u);
     if (lane < 16) {
         const uint32_t wmask = (W_init >= 16) ? 0xffffu : ((1u << W_init) - 1u);
         uint32_t m = (lane < W_init)
@@ -243,19 +254,22 @@ __device__ __forceinline__ void wgqa_tree_segs_rows(const WgqaSegs& sg, const __
         return pk >= 0 ? (rem + pk) : -1;
     };
     auto accum_tree_chunk = [&](int col0, const uint32_t (&paj)[4]) {
+        const int m0_0 = map_k(r0, col0 + 2 * qd), m0_1 = map_k(r0, col0 + 2 * qd + 1);
+        const int m0_2 = map_k(r0, col0 + 8 + 2 * qd), m0_3 = map_k(r0, col0 + 8 + 2 * qd + 1);
+        const int m1_0 = map_k(r1, col0 + 2 * qd), m1_1 = map_k(r1, col0 + 2 * qd + 1);
+        const int m1_2 = map_k(r1, col0 + 8 + 2 * qd), m1_3 = map_k(r1, col0 + 8 + 2 * qd + 1);
         uint32_t todo = (W_init >= 16) ? 0xffffu : ((1u << W_init) - 1u);
         while (todo) {
-            const int r = __ffs(static_cast<int>(todo)) - 1;
-            const int k0 = map_k(r, col0 + 2 * qd);
-            const int k1 = map_k(r, col0 + 2 * qd + 1);
-            const int k2 = map_k(r, col0 + 8 + 2 * qd);
-            const int k3 = map_k(r, col0 + 8 + 2 * qd + 1);
-            uint32_t eq0 = ((todo >> r0) & 1u) && (k0 == map_k(r0, col0 + 2 * qd)) &&
-                           (k1 == map_k(r0, col0 + 2 * qd + 1)) && (k2 == map_k(r0, col0 + 8 + 2 * qd)) &&
-                           (k3 == map_k(r0, col0 + 8 + 2 * qd + 1));
-            uint32_t eq1 = ((todo >> r1) & 1u) && (k0 == map_k(r1, col0 + 2 * qd)) &&
-                           (k1 == map_k(r1, col0 + 2 * qd + 1)) && (k2 == map_k(r1, col0 + 8 + 2 * qd)) &&
-                           (k3 == map_k(r1, col0 + 8 + 2 * qd + 1));
+            const int r = 31 - __clz(todo);
+            const int src_lane = (r & 7) * 4 + qd;
+            const int k0 = __shfl_sync(0xffffffffu, r < 8 ? m0_0 : m1_0, src_lane);
+            const int k1 = __shfl_sync(0xffffffffu, r < 8 ? m0_1 : m1_1, src_lane);
+            const int k2 = __shfl_sync(0xffffffffu, r < 8 ? m0_2 : m1_2, src_lane);
+            const int k3 = __shfl_sync(0xffffffffu, r < 8 ? m0_3 : m1_3, src_lane);
+            uint32_t eq0 = ((todo >> r0) & 1u) && (m0_0 < 0 || m0_0 == k0) && (m0_1 < 0 || m0_1 == k1) &&
+                           (m0_2 < 0 || m0_2 == k2) && (m0_3 < 0 || m0_3 == k3);
+            uint32_t eq1 = ((todo >> r1) & 1u) && (m1_0 < 0 || m1_0 == k0) && (m1_1 < 0 || m1_1 == k1) &&
+                           (m1_2 < 0 || m1_2 == k2) && (m1_3 < 0 || m1_3 == k3);
             eq0 &= __shfl_xor_sync(0xffffffffu, eq0, 1);
             eq0 &= __shfl_xor_sync(0xffffffffu, eq0, 2);
             eq1 &= __shfl_xor_sync(0xffffffffu, eq1, 1);
@@ -263,13 +277,19 @@ __device__ __forceinline__ void wgqa_tree_segs_rows(const WgqaSegs& sg, const __
             const uint32_t matched = __reduce_or_sync(0xffffffffu, (eq0 ? (1u << r0) : 0u) | (eq1 ? (1u << r1) : 0u));
             todo &= ~matched;
             if (__all_sync(0xffffffffu, k0 < 0 && k1 < 0 && k2 < 0 && k3 < 0)) continue;
-            auto v16 = [&](int k, int col_i) -> uint32_t {
-                return (k < 0) ? 0u : static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(wsmem + sw<D>(k, col_i))[g]);
-            };
+            const int rk0 = k0 < 0 ? 80 : k0, rk1 = k1 < 0 ? 80 : k1;
+            const int rk2 = k2 < 0 ? 80 : k2, rk3 = k3 < 0 ? 80 : k3;
+            const uint16_t* p0p = reinterpret_cast<const uint16_t*>(wsmem + rk0 * 16) + g;
+            const uint16_t* p1p = reinterpret_cast<const uint16_t*>(wsmem + rk1 * 16) + g;
+            const uint16_t* p2p = reinterpret_cast<const uint16_t*>(wsmem + rk2 * 16) + g;
+            const uint16_t* p3p = reinterpret_cast<const uint16_t*>(wsmem + rk3 * 16) + g;
+            const int x0 = rk0 & 7, x1 = rk1 & 7, x2 = rk2 & 7, x3 = rk3 & 7;
 #pragma unroll
             for (int i = 0; i < C; ++i) {
-                const uint32_t b0 = v16(k0, i) | (v16(k1, i) << 16);
-                const uint32_t b1 = v16(k2, i) | (v16(k3, i) << 16);
+                const uint32_t b0 =
+                    static_cast<uint32_t>(p0p[(i ^ x0) * 8]) | (static_cast<uint32_t>(p1p[(i ^ x1) * 8]) << 16);
+                const uint32_t b1 =
+                    static_cast<uint32_t>(p2p[(i ^ x2) * 8]) | (static_cast<uint32_t>(p3p[(i ^ x3) * 8]) << 16);
                 float tmp[4] = {o[i][0], o[i][1], o[i][2], o[i][3]};
                 mma(tmp, paj, b0, b1);
                 if (eq0) {

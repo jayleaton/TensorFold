@@ -150,20 +150,15 @@ pub fn absorbFn(ptr: *anyopaque, items: []const dr.Absorb) anyerror!void {
         if (f.space != .device or f.dtype != .bf16 or f.row_bytes != width) return error.DraftFeaturesUnsupported;
         if (it.start > l.end or l.end == 0) l.from = it.start;
         const slot: u32 = @intCast((f.buffer - tap_base) / ring_stride);
-        const ring_base = self.m.tapRing(slot) orelse return error.NoTaps;
+        _ = self.m.tapRing(slot) orelse return error.NoTaps;
         if (it.rows) |rs| {
             if (rs.len > block) return error.DraftFeaturesUnsupported;
             if (rs.len > 0) {
                 if (self.abs_rows + rs.len > absorb_rows or self.pieces.items.len == max_pieces) try flushAbsorb(self);
                 const piece_begin = self.abs_rows;
                 for (rs) |r| {
-                    const row: usize = @intCast((f.offset + r) % mdl.tap_rows);
-                    try self.d.check(self.d.api.cuMemcpyDtoDAsync_v2(
-                        self.tap_in + self.abs_rows * width,
-                        ring_base + row * width,
-                        width,
-                        self.s.handle,
-                    ), "cuMemcpyDtoDAsync");
+                    const row: u32 = @intCast((f.offset + r) % mdl.tap_rows);
+                    self.abs_src[self.abs_rows] = slot * @as(u32, mdl.tap_rows) + row;
                     self.abs_rows += 1;
                 }
                 self.pieces.appendAssumeCapacity(.{ .lane = l, .begin = piece_begin, .pos = it.start });
@@ -181,12 +176,9 @@ pub fn absorbFn(ptr: *anyopaque, items: []const dr.Absorb) anyerror!void {
             const row: usize = @intCast((f.offset + (at - it.start)) % mdl.tap_rows);
             const n: usize = @intCast(@min(end - at, @min(mdl.tap_rows - row, absorb_rows)));
             if (self.abs_rows + n > absorb_rows or self.pieces.items.len == max_pieces) try flushAbsorb(self);
-            try self.d.check(self.d.api.cuMemcpyDtoDAsync_v2(
-                self.tap_in + self.abs_rows * width,
-                ring_base + row * width,
-                n * width,
-                self.s.handle,
-            ), "cuMemcpyDtoDAsync");
+            for (0..n) |k| {
+                self.abs_src[self.abs_rows + k] = slot * @as(u32, mdl.tap_rows) + @as(u32, @intCast(row + k));
+            }
             self.pieces.appendAssumeCapacity(.{ .lane = l, .begin = self.abs_rows, .pos = at });
             self.abs_rows += n;
             at += n;
@@ -200,6 +192,9 @@ pub fn absorbFn(ptr: *anyopaque, items: []const dr.Absorb) anyerror!void {
 fn flushAbsorb(self: *Drafter) !void {
     const rows = self.abs_rows;
     if (rows == 0) return;
+    const tap_base = if (self.m.tap_buf) |b| b.ptr else return error.NoTaps;
+    try cuda.copy_source.enqueue(self.d, self.tap_gather_idx, std.mem.sliceAsBytes(self.abs_src[0..rows]), self.s);
+    try self.tk.tapGather(self.s, tap_base, self.tap_gather_idx, self.tap_in, rows, num_taps * self.cfg.hidden);
     const ps = self.pieces.items;
     if (rows > 32) {
         try project1(self, self.fc, self.tap_in, self.fcx, rows);

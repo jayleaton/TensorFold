@@ -251,13 +251,20 @@ pub const Backend = struct {
 
     pub fn tokens(x: *Backend, at: usize, out: []u32) !void {
         try x.s.synchronize();
-        var picks: [round_rows]Pick = undefined;
-        try x.tok.download(at * 4, std.mem.sliceAsBytes(out));
-        try x.picks.download(at * @sizeOf(Pick), std.mem.sliceAsBytes(picks[0..out.len]));
-        for (out, picks[0..out.len], x.greedy[at..][0..out.len]) |*t, p, g| if (g) {
-            if (p.nonfinite != 0) return error.NonFiniteLogits;
-            t.* = p.token;
-        };
+        var any_greedy = false;
+        var any_sampled = false;
+        for (x.greedy[at..][0..out.len]) |g| {
+            if (g) any_greedy = true else any_sampled = true;
+        }
+        if (any_sampled) try x.tok.download(at * 4, std.mem.sliceAsBytes(out));
+        if (any_greedy) {
+            var picks: [round_rows]Pick = undefined;
+            try x.picks.download(at * @sizeOf(Pick), std.mem.sliceAsBytes(picks[0..out.len]));
+            for (out, picks[0..out.len], x.greedy[at..][0..out.len]) |*t, p, g| if (g) {
+                if (p.nonfinite != 0) return error.NonFiniteLogits;
+                t.* = p.token;
+            };
+        }
     }
 
     pub fn saveState(x: *Backend, owner: ?*anyopaque, at: u32) !*snap.Saved {

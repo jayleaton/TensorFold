@@ -387,7 +387,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
                         try m.d.check(m.d.api.cuMemcpy2DAsync_v2(&cp, s.handle), "cuMemcpy2DAsync");
                     }
                 } else {
-                    try fmeta.recordTap(m, s, chains, li - 1, x.h);
+                    try fmeta.recordTap(m, k, s, rows, li - 1, x.h);
                 }
             }
         }

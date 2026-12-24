@@ -307,7 +307,7 @@ __device__ __forceinline__ void gemm2_argmax_sc(const uint8_t* __restrict__ code
                                                 const uint8_t* __restrict__ ws, float alpha, float cap,
                                                 TilePick* __restrict__ tp, int M, int N, int K, int group) {
     using G = Pair2;
-    constexpr int BM = G::BM, BN = G::BN, MT = G::MT, NT = G::NT;
+    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, WN = G::WN, MT = G::MT, NT = G::NT;
     (void)group;
     float acc[MT][NT][4];
     {
@@ -326,14 +326,14 @@ __device__ __forceinline__ void gemm2_argmax_sc(const uint8_t* __restrict__ code
     const int col_t = bx_ep / rows_t;
     const int m0 = (bx_ep % rows_t) * BM;
     const int n0 = col_t * BN;
-    const int lane = tid & 31, wn = tid >> 5, g = lane >> 2, t = lane & 3;
+    const int lane = tid & 31, warp = tid >> 5, wm = warp / WN, wn = warp % WN, g = lane >> 2, t = lane & 3;
     extern __shared__ __align__(128) unsigned char smem_raw[];
-    // Total SMEM: 32768 + 4096 + 2048 + 1024 + 1536 = 41472 B <= smem(Pair2) (41520 B).
+    // Total SMEM: 32768 + WN*BM*(4+2+1) + 1536 <= 41472 B <= smem(Pair2) (41520 B).
     uint32_t* s_raw = reinterpret_cast<uint32_t*>(smem_raw);
     uint32_t* s_id = s_raw + 32 * 256;
-    uint16_t* s_val = reinterpret_cast<uint16_t*>(s_id + 8 * BM);
-    uint8_t* s_msk = reinterpret_cast<uint8_t*>(s_val + 8 * BM);
-    float* s_sc = reinterpret_cast<float*>(s_msk + 8 * BM);
+    uint16_t* s_val = reinterpret_cast<uint16_t*>(s_id + WN * BM);
+    uint8_t* s_msk = reinterpret_cast<uint8_t*>(s_val + WN * BM);
+    float* s_sc = reinterpret_cast<float*>(s_msk + WN * BM);
     float* s_th = s_sc + BM;
     uint32_t* s_tie = reinterpret_cast<uint32_t*>(s_th + BM);
 
@@ -341,7 +341,7 @@ __device__ __forceinline__ void gemm2_argmax_sc(const uint8_t* __restrict__ code
     for (int i = 0; i < MT; ++i)
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            const int row = m0 + i * 16 + g + h * 8;
+            const int row = m0 + wm * (BM / WM) + i * 16 + g + h * 8;
             if (row >= M) continue;
             const float sc = alpha * (inv ? inv[row] : 1.0f);
 #pragma unroll
@@ -355,7 +355,7 @@ __device__ __forceinline__ void gemm2_argmax_sc(const uint8_t* __restrict__ code
     for (int i = 0; i < MT; ++i)
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            const int r_loc = i * 16 + g + h * 8;
+            const int r_loc = wm * (BM / WM) + i * 16 + g + h * 8;
             const int row = m0 + r_loc;
             float best = -INFINITY;
             uint32_t id = 0xffffffffu, msk = 0u;
@@ -407,7 +407,7 @@ __device__ __forceinline__ void gemm2_argmax_sc(const uint8_t* __restrict__ code
         uint32_t id = s_id[tid];
         uint32_t msk = s_msk[tid];
 #pragma unroll
-        for (int w_i = 1; w_i < 8; ++w_i) {
+        for (int w_i = 1; w_i < WN; ++w_i) {
             const float ov = __bfloat162float(__ushort_as_bfloat16(s_val[w_i * BM + tid]));
             const uint32_t oi = s_id[w_i * BM + tid];
             if (oi != 0xffffffffu && (id == 0xffffffffu || ov > best || (ov == best && oi < id))) {
@@ -427,7 +427,7 @@ __device__ __forceinline__ void gemm2_argmax_sc(const uint8_t* __restrict__ code
     for (int i = 0; i < MT; ++i)
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            const int r_loc = i * 16 + g + h * 8;
+            const int r_loc = wm * (BM / WM) + i * 16 + g + h * 8;
             const int row = m0 + r_loc;
             if (row >= M) continue;
             const float th = s_th[r_loc];

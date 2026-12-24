@@ -124,6 +124,8 @@ pub const WattnSegsCase = struct {
     pub fn prepare(self: *WattnSegsCase, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
         if (shape.rows == 0 or shape.rows > 16 or shape.n != q_heads or shape.k > 700) return false;
         self.rig.reset();
+        if (self.r) |*rr| rr.deinit();
+        self.r = null;
         if (self.arena) |*a| a.deinit();
         self.arena = .init(self.rig.gpu.gpa);
         const a = self.arena.?.allocator();
@@ -184,8 +186,6 @@ pub const WattnSegsCase = struct {
             const p0 = self.p0s[0];
             self.vc[((p0 % ring_len) * kv_heads) * head_dim + 7] = c.toBf16(std.math.inf(f32));
         }
-        if (self.r) |*rr| rr.deinit();
-        self.r = null;
         self.r = try attn.Ref.init(a, head_dim, win_len + 16);
         self.dev_q = try self.rig.input(std.mem.sliceAsBytes(self.q));
         self.dev_kc = try self.rig.input(std.mem.sliceAsBytes(self.kc));

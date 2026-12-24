@@ -189,7 +189,11 @@ using Decode = Geo<128, 128, 1, 8, 3, 2>;
 using Pair1 = Geo<128, 128, 1, 8, 4, 1, 1, true, true, false>;
 using Pair1Swi = Geo<128, 128, 1, 8, 4, 1, 1, true, true, false>;
 using Narrow2 = Geo<128, 192, 1, 8, 5, 1, 2>;
+#if TF_QMM_FRAG
+using Pair2 = Geo<128, 128, 2, 4, 3, 1, 2, true, true, false>;
+#else
 using Pair2 = Geo<128, 128, 1, 8, 3, 1, 2, true, true, false>;
+#endif
 // Decode and verify two-term tiles for 1 to 256 rows: the same sums in the same order as Narrow2 and Pair2.
 using Dec2Swi16 = Geo<16, 128, 1, 4, 4, 2, 2>;
 using Dec2Swi64 = Geo<64, 128, 1, 8, 4, 1, 2, false, false, false>;
@@ -399,7 +403,7 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
                                      int M, int N, int K, int group, uint32_t* __restrict__ row_amax = nullptr) {
     constexpr int BM = G::BM, BN = G::BN, WM = G::WM, MT = G::MT, NT = G::NT, NB = G::NB;
     static_assert(OUT != SWIGLU || NT % 2 == 0, "SwiGLU pairs half a warp's fragments with the other half");
-    static_assert(!AMAX || (WM == 1 && OUT == SWIGLU), "AMAX assumes 1xWN SwiGLU tile");
+    static_assert(!AMAX || OUT == SWIGLU, "AMAX assumes SwiGLU tile");
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
     const int wm = warp / G::WN, wn = warp % G::WN;
     constexpr int TN = OUT == SWIGLU ? BN / 2 : BN;

@@ -68,6 +68,10 @@ pub const Kernels = struct {
     embed_nvfp4: Function,
     keep_swa: Function,
     keep_i8: Function,
+    keep_swa_batch: Function,
+    keep_i8_batch: Function,
+    tap_scatter: Function,
+    tap_gather: Function,
     kv8: kv8_mod.Kv8,
     kv_fmt: KvFmt = .i8_wht,
     w4a4: ?W4a4 = null,
@@ -100,6 +104,10 @@ pub const Kernels = struct {
         k.embed_nvfp4 = try m[4].function("tf_mg_embed_nvfp4");
         k.keep_swa = try m[4].function("tf_mg_keep_swa");
         k.keep_i8 = try m[4].function("tf_mg_keep_i8");
+        k.keep_swa_batch = try m[4].function("tf_mg_keep_swa_batch");
+        k.keep_i8_batch = try m[4].function("tf_mg_keep_i8_batch");
+        k.tap_scatter = try m[4].function("tf_mg_tap_scatter");
+        k.tap_gather = try m[4].function("tf_mg_tap_gather");
         const cap_major = (try ctx.capability()) / 10;
         k.frag = cap_major == 12;
         k.lane = try cuda.qmmf.Lane.loadImage(d, cap_major, if (k.frag) cuda.kernels.qmmf_frag else cuda.kernels.qmmf);
@@ -166,6 +174,20 @@ pub const Kernels = struct {
 
     pub const KeepPath = extern struct { r: [16]u32 = @splat(0) };
 
+    pub const KeepSwaBatch = extern struct {
+        slot: [16]c_int = @splat(0),
+        base: [16]c_int = @splat(0),
+        keep_len: [16]c_int = @splat(0),
+        r: [16][16]u8 = @splat(@splat(0)),
+    };
+
+    pub const KeepI8Batch = extern struct {
+        pt: [16]u64 = @splat(0),
+        base: [16]c_int = @splat(0),
+        keep_len: [16]c_int = @splat(0),
+        r: [16][16]u8 = @splat(@splat(0)),
+    };
+
     /// Forward in-place compaction of sliding-window KV rings across all (layer, K/V) planes for one slot.
     pub fn keepSwa(k: *const Kernels, s: Stream, rings: u64, slots: usize, ring_len: usize, kv_w: usize, slot: usize, base: usize, path: KeepPath, keep_len: usize, sliding_layers: usize) !void {
         if (keep_len == 0) return;
@@ -175,6 +197,16 @@ pub const Kernels = struct {
         a.add(path);
         a.add(int(keep_len));
         try go(k.keep_swa, s, .{ 2 * sliding_layers, 1, 1 }, 32, 0, &a);
+    }
+
+    /// Batched forward in-place compaction of sliding-window KV rings for up to 16 streams.
+    pub fn keepSwaBatch(k: *const Kernels, s: Stream, rings: u64, slots: usize, ring_len: usize, kv_w: usize, batch: KeepSwaBatch, n_items: usize, sliding_layers: usize) !void {
+        if (n_items == 0) return;
+        var a: Args = .{};
+        a.add(rings);
+        for ([_]usize{ slots, ring_len, kv_w }) |v| a.add(int(v));
+        a.add(batch);
+        try go(k.keep_swa_batch, s, .{ 2 * sliding_layers, n_items, 1 }, 32, 0, &a);
     }
 
     /// Forward in-place compaction of paged i8_wht global KV caches across all full layers for one stream.
@@ -188,6 +220,42 @@ pub const Kernels = struct {
         a.add(path);
         a.add(int(keep_len));
         try go(k.keep_i8, s, .{ full_layers, 1, 1 }, 32, 0, &a);
+    }
+
+    /// Batched forward in-place compaction of paged i8_wht global KV caches for up to 16 streams.
+    pub fn keepI8Batch(k: *const Kernels, s: Stream, arena: u64, page_bytes: usize, layer_page_bytes: usize, page_len: usize, kv_w: usize, kv_h: usize, batch: KeepI8Batch, n_items: usize, full_layers: usize) !void {
+        if (n_items == 0) return;
+        var a: Args = .{};
+        a.add(arena);
+        a.add(@as(i64, @intCast(page_bytes)));
+        a.add(@as(i64, @intCast(layer_page_bytes)));
+        for ([_]usize{ page_len, kv_w, kv_h }) |v| a.add(int(v));
+        a.add(batch);
+        try go(k.keep_i8_batch, s, .{ full_layers, n_items, 1 }, 32, 0, &a);
+    }
+
+    /// Scatter tapped hidden rows h[rows, hidden] into tap_buf[slot, pos % tap_rows, ti, :].
+    pub fn tapScatter(k: *const Kernels, s: Stream, h: u64, slot_ptr: u64, pos_ptr: u64, tap_buf: u64, rows: usize, hidden: usize, tap_rows: usize, n_taps: usize, ti: usize) !void {
+        if (hidden % 8 != 0) return error.RowShape;
+        if (rows == 0) return;
+        const vecs = hidden / 8;
+        const gy: usize = if (rows >= 48) 1 else @min((vecs + 255) / 256, 4);
+        var a: Args = .{};
+        for ([_]u64{ h, slot_ptr, pos_ptr, tap_buf }) |v| a.add(v);
+        for ([_]usize{ hidden, tap_rows, n_taps, ti }) |v| a.add(int(v));
+        try go(k.tap_scatter, s, .{ rows, gy, 1 }, 256, 0, &a);
+    }
+
+    /// Gather tapped rows tap_buf[src_rows[r], :] into out[r, :], width in bf16 elements.
+    pub fn tapGather(k: *const Kernels, s: Stream, tap_buf: u64, src_rows: u64, out: u64, rows: usize, width: usize) !void {
+        if (width % 8 != 0) return error.RowShape;
+        if (rows == 0) return;
+        const vecs = width / 8;
+        const gy: usize = @min((vecs + 255) / 256, 4);
+        var a: Args = .{};
+        for ([_]u64{ tap_buf, src_rows, out }) |v| a.add(v);
+        a.add(int(width));
+        try go(k.tap_gather, s, .{ rows, gy, 1 }, 256, 0, &a);
     }
 
     /// Write rows of interleaved [k, v] (width 2 * kv_width) into paged KV caches.
@@ -319,6 +387,8 @@ test "W4A4 prompt tile shared bytes match muse_glimmer_w4a4.cu" {
     try std.testing.expectEqualSlices(u32, &.{ 82992, 92224, 36928, 36928, 48640, 41520, 80720, 46144, 36928, 27712, 27712, 92224, 27696, 36928, 48432, 55344 }, &got);
     try std.testing.expectEqual(@as(usize, 16), c.query_heads / c.kv_heads);
     try std.testing.expectEqual(@as(usize, 304), @sizeOf(AttnSegs));
+    try std.testing.expectEqual(@as(usize, 448), @sizeOf(Kernels.KeepSwaBatch));
+    try std.testing.expectEqual(@as(usize, 512), @sizeOf(Kernels.KeepI8Batch));
     try std.testing.expectEqual(@as(u32, 32768), pattn_smem);
     try std.testing.expectEqual(@as(usize, 0), (c.query_heads / c.kv_heads) % pattn_heads);
     try std.testing.expectEqual(@as(usize, 0), c.hidden % 64);

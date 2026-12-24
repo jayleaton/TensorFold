@@ -124,6 +124,9 @@ pub fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) a
 
 pub fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
     const x = Backend.self(ptr);
+    var swa_b: kern.Kernels.KeepSwaBatch = .{};
+    var i8_b: kern.Kernels.KeepI8Batch = .{};
+    var n_b: usize = 0;
     for (windows, paths) |w, path| {
         const l = x.lanes.getPtr(w.stream) orelse return error.UnknownStream;
         if (path.len == 0 or path.len > l.rows.items.len) return error.BadKeepPath;
@@ -137,11 +140,27 @@ pub fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const 
         }
         if (!is_prefix) {
             if (x.m.kv_fmt != .i8_wht) return error.ChainsOnly;
-            var kp: kern.Kernels.KeepPath = .{};
-            @memcpy(kp.r[0..path.len], path);
-            try x.k.keepSwa(x.s, x.m.rings, x.m.slots, mdl.ring, x.m.w.kv_width, l.slot, @intCast(l.base), kp, path.len, mdl.sliding_layers);
-            try x.k.keepI8(x.s, x.m.arena, x.m.tableOf(l.slot), x.m.pageBytes(), x.m.layerPageBytes(), kern.page, x.m.w.kv_width, x.m.w.kv_heads, @intCast(l.base), kp, path.len, mdl.full_layers);
+            if (n_b == 16) {
+                try x.k.keepSwaBatch(x.s, x.m.rings, x.m.slots, mdl.ring, x.m.w.kv_width, swa_b, n_b, mdl.sliding_layers);
+                try x.k.keepI8Batch(x.s, x.m.arena, x.m.pageBytes(), x.m.layerPageBytes(), kern.page, x.m.w.kv_width, x.m.w.kv_heads, i8_b, n_b, mdl.full_layers);
+                n_b = 0;
+            }
+            swa_b.slot[n_b] = @intCast(l.slot);
+            swa_b.base[n_b] = @intCast(l.base);
+            swa_b.keep_len[n_b] = @intCast(path.len);
+            i8_b.pt[n_b] = x.m.tableOf(l.slot);
+            i8_b.base[n_b] = @intCast(l.base);
+            i8_b.keep_len[n_b] = @intCast(path.len);
+            for (path, 0..) |idx, i| {
+                swa_b.r[n_b][i] = @intCast(idx);
+                i8_b.r[n_b][i] = @intCast(idx);
+            }
+            n_b += 1;
         }
         l.len = l.base + path.len;
+    }
+    if (n_b > 0) {
+        try x.k.keepSwaBatch(x.s, x.m.rings, x.m.slots, mdl.ring, x.m.w.kv_width, swa_b, n_b, mdl.sliding_layers);
+        try x.k.keepI8Batch(x.s, x.m.arena, x.m.pageBytes(), x.m.layerPageBytes(), kern.page, x.m.w.kv_width, x.m.w.kv_heads, i8_b, n_b, mdl.full_layers);
     }
 }
