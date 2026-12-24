@@ -366,6 +366,19 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Head2_128_192::THREADS, 1)
     tf_mg4::gemm2_head128<tf_mg4::Head2_128_192>(codes, xs, inv_head, w, ws, alpha, out, M, N, K, group);
 }
 
+#define TF_MG4_HEAD_FSK(name, G, B)                                                                                 \
+    extern "C" __global__ void __launch_bounds__(tf_mg4::G::THREADS, B)                                             \
+        name(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs, const float* __restrict__ inv_head, \
+             const uint32_t* __restrict__ w, const uint8_t* __restrict__ ws, float alpha,                           \
+             __nv_bfloat16* __restrict__ out, float* __restrict__ partials, int M, int N, int K, int z_col,         \
+             int splits) {                                                                                          \
+        tf_mg4::gemm2_head128_fsk<tf_mg4::G>(codes, xs, inv_head, w, ws, alpha, out, partials, M, N, K, z_col,      \
+                                             splits);                                                               \
+    }
+TF_MG4_HEAD_FSK(tf_mg4_gemm2_head128_64_fsk, Head2_64_64, 3)
+TF_MG4_HEAD_FSK(tf_mg4_gemm2_head128_128_fsk, Head2_128_64, 2)
+TF_MG4_HEAD_FSK(tf_mg4_gemm2_head128_192_fsk, Head2_192_64, 1)
+
 extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
     tf_mg4_gemm2_swiglu_amax(TF_MG4_ARGS, uint32_t* __restrict__ row_amax) {
     tf_mg4::gemm<tf_mg4::Pair2, tf_mg4::SWIGLU, false, true>(TF_MG4_PASS, row_amax);
@@ -382,6 +395,7 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
     }
 TF_MG4_FSK(tf_mg4_gemm2_d16_fsk, Dec2Out16, 1)
 TF_MG4_FSK(tf_mg4_gemm2_d64_fsk, Dec2Out64, 1)
+TF_MG4_FSK(tf_mg4_gemm2_d192_fsk, Dec2Out192, 1)
 TF_MG4_FSK(tf_mg4_gemm2_fsk, Pair2, 2)
 
 extern "C" __global__ void __launch_bounds__(256)

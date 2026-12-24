@@ -149,16 +149,21 @@ __device__ __forceinline__ void bulk(uint32_t dst, const void* src, int bytes, u
         "l"(src), "r"(bytes), "r"(bar), "l"(pol)
         : "memory");
 }
+__device__ __forceinline__ uint64_t l2_evict_normal() {
+    uint64_t policy = 0;
+    asm volatile("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;\n" : "=l"(policy));
+    return policy;
+}
 
 // Tile geometry: BMxBN, WMxWN compute warps (+1 copy warp when COPY), STAGES of KS 64-input steps, PAIR A planes.
 template <int BM_, int BN_, int WM_, int WN_, int STAGES_, int KS_ = 2, int PAIR_ = 1, bool COPY_ = false,
-          bool DB_A_ = false>
+          bool DB_A_ = false, bool EVICT_B_ = true>
 struct Geo {
     static constexpr int BM = BM_, BN = BN_, WM = WM_, WN = WN_, STAGES = STAGES_, KS = KS_, PAIR = PAIR_;
-    static constexpr bool COPY = COPY_, DB_A = DB_A_;
+    static constexpr bool COPY = COPY_, DB_A = DB_A_, EVICT_B = EVICT_B_;
     static constexpr int WARPS = WM * WN, THREADS = (WARPS + (COPY ? 1 : 0)) * 32;
     static constexpr int MT = BM / WM / 16, NT = BN / WN / 8, NB = BN / 64;
-    static constexpr int AH = BM == 256 ? 2 : 1, A_BM = BM / AH;  // BM 256: two 128-row tiles
+    static constexpr int AH = BM == 256 ? 2 : 1, A_BM = BM / AH;  // BM 256: two 128-row tiles; BM 192: unified [192]
     struct Stage {
         uint4 a[AH][KS * PAIR][A_BM][2];  // PAIR 2: a 64-input step's hi then lo rows
         uint32_t sa[AH][KS * PAIR][A_BM];
@@ -173,9 +178,9 @@ struct Geo {
     }
     static constexpr int SMEM = BAR + 2 * STAGES * 8;
     static_assert(BYTES == KS * (PAIR * BM * 36 + NB * 2304), "a stage is exactly its bulk copies");
-    static_assert(((BM <= 128 && 128 % BM == 0) || BM == 256) && BM >= 16 && STAGES >= 3 &&
-                      (BM == 128 || PAIR == 2) && (BM != 256 || KS == 1) && (BM == 128 || (!COPY && !DB_A)),
-                  "tf_mg4_quant 128-row blocks: BM < 128 slices one, BM 256 pairs two; a stage refilled before use");
+    static_assert(((BM <= 128 && 128 % BM == 0) || BM == 192 || BM == 256) && BM >= 16 && STAGES >= 3 &&
+                      (BM == 128 || PAIR == 2) && (BM <= 128 || KS == 1) && (BM == 128 || (!DB_A && (BM == 192 || !COPY))),
+                  "tf_mg4_quant 128-row blocks: BM < 128 slices one, BM 192/256 spans two; a stage refilled before use");
 };
 
 using Wide = Geo<128, 256, 1, 8, 3, 2>;
@@ -192,10 +197,12 @@ using Dec2Swi256 = Geo<256, 128, 2, 4, 4, 1, 2>;
 using Dec2Out16 = Geo<16, 64, 1, 4, 4, 2, 2>;
 using Dec2Out64 = Geo<64, 64, 2, 2, 4, 1, 2>;
 using Dec2Out64W = Geo<64, 128, 1, 8, 4, 1, 2>;
+using Dec2Out192 = Geo<192, 128, 3, 4, 5, 1, 2, true, false>;
 static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Decode::SMEM == 55344 && Pair1::SMEM == 36928 &&
               Pair1Swi::SMEM == 55344 && Narrow2::SMEM == 80720 && Pair2::SMEM == 41520 && Pair2::THREADS == 288);
 static_assert(Dec2Swi16::SMEM == 46144 && Dec2Swi64::SMEM == 36928 && Dec2Swi256::SMEM == 92224 &&
-              Dec2Out16::SMEM == 27712 && Dec2Out64::SMEM == 27712 && Dec2Out64W::SMEM == 36928);
+              Dec2Out16::SMEM == 27712 && Dec2Out64::SMEM == 27712 && Dec2Out64W::SMEM == 36928 &&
+              Dec2Out192::SMEM == 92240 && Dec2Out192::THREADS == 416);
 
 struct Operands {
     const uint8_t* codes;
@@ -284,7 +291,7 @@ struct Mainloop {
                 src = (sc ? (second ? ws2 : ws) : reinterpret_cast<const uint8_t*>(second ? w2 : w)) +
                       static_cast<size_t>(tile) * KG * stride;
                 dst = sc ? offsetof(Stage, sb) + bt * KS * 256 : offsetof(Stage, b) + bt * KS * 2048;
-                pol = tf_common::l2_evict_first_policy();
+                pol = G::EVICT_B ? tf_common::l2_evict_first_policy() : l2_evict_normal();
             }
         }
         auto issue = [&](int s, int step) {

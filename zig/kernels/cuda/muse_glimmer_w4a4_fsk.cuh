@@ -39,7 +39,7 @@ __device__ __forceinline__ bool mainloop_range(const Operands& o, int m0, int n0
     }
     __syncthreads();
     tf_common::pdl_wait();
-    constexpr int A_PIECES = BM == 128 ? 2 : (BM == 256 ? 4 : 2 * KS * PAIR);
+    constexpr int A_PIECES = BM == 128 ? 2 : (BM == 256 ? 4 : (BM == 192 ? 12 : 2 * KS * PAIR));
     constexpr int PROD = G::COPY ? G::WARPS : 0, PIECES = A_PIECES + 2 * NB;
     const uint8_t* src = nullptr;
     uint32_t dst = 0, stride = 0, xfer = 0;
@@ -51,6 +51,16 @@ __device__ __forceinline__ bool mainloop_range(const Operands& o, int m0, int n0
                 xfer = KS * stride;
                 src = (lane == 0 ? codes : xs) + static_cast<size_t>(rt) * KG * stride;
                 dst = lane == 0 ? offsetof(Stage, a) : offsetof(Stage, sa);
+            } else if constexpr (BM == 192) {
+                const bool is_sa = lane >= 6;
+                const int idx = is_sa ? lane - 6 : lane, c = idx >> 1, h = idx & 1;
+                const int rc = m0 + c * 64, tr = min(rc >> 7, (o.M - 1) >> 7), ro = rc & 127;
+                const int chunk = is_sa ? 512 : 4096;
+                stride = chunk * PAIR;
+                xfer = is_sa ? 256 : 2048;
+                src = (is_sa ? xs : codes) + static_cast<size_t>(tr) * KG * stride + static_cast<size_t>(h) * chunk +
+                      static_cast<size_t>(ro) * (is_sa ? 4 : 32);
+                dst = (is_sa ? offsetof(Stage, sa) + h * 768 : offsetof(Stage, a) + h * 6144) + c * xfer;
             } else {
                 const bool is_sa = lane >= KS * PAIR;
                 const int uh = is_sa ? lane - KS * PAIR : lane, chunk = is_sa ? 512 : 4096;
@@ -68,7 +78,7 @@ __device__ __forceinline__ bool mainloop_range(const Operands& o, int m0, int n0
             xfer = KS * stride;
             src = (sc ? ws : reinterpret_cast<const uint8_t*>(w)) + static_cast<size_t>(tile) * KG * stride;
             dst = sc ? offsetof(Stage, sb) + bt * KS * 256 : offsetof(Stage, b) + bt * KS * 2048;
-            pol = tf_common::l2_evict_first_policy();
+            pol = G::EVICT_B ? tf_common::l2_evict_first_policy() : l2_evict_normal();
         }
     }
     auto issue = [&](int s, int step) {

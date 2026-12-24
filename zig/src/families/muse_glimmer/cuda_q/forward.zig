@@ -476,12 +476,12 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             }
         }
 
-        // Elementwise sigmoid attention gate + o_proj (per-head 128-col two-term W4A4 on layers > 0; L0 stays W4A16)
+        // Attention gate + o_proj (per-head 128-col two-term W4A4 FSK on layers > 0; L0 stays W4A16)
         const use_o_head2 = li > 0 and (k.attn4 == .qg or k.attn4 == .qkvg_head2) and k.w4a4 != null and l.o == .nvfp4 and kern.W4a4.eligibleHead2(l.o.nvfp4);
         if (use_o_head2) {
             const o_in = if (ag == null) x.att else x.y;
             const o_gate: u64 = if (ag == null) at[3] else 0;
-            try k.w4a4.?.oHead2(s, o_in, o_gate, ld[3], l.o.nvfp4, x.q4_codes, x.q4_scales, x.xs, x.o, rows);
+            try k.w4a4.?.oHead2Sk(s, o_in, o_gate, ld[3], l.o.nvfp4, x.q4_codes, x.q4_scales, x.xs, x.o, x.q4_sk, rows);
         } else {
             if (ag == null) try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
             try p.attnProject(l.o, false, x.y, x.o, rows);

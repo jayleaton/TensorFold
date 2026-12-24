@@ -47,8 +47,12 @@ pub const W4a4 = struct {
     gemm2_head128_s3: Function,
     gemm2_head128_s4: Function,
     gemm2_head128_n192: Function,
+    gemm2_head128_64_fsk: Function,
+    gemm2_head128_128_fsk: Function,
+    gemm2_head128_192_fsk: Function,
     gemm2_d16_fsk: Function,
     gemm2_d64_fsk: Function,
+    gemm2_d192_fsk: Function,
     gemm2_fsk: Function,
     fixup_fsk: Function,
     gemm2_argmax_sc: Function,
@@ -61,6 +65,7 @@ pub const W4a4 = struct {
     const bm = 128;
     const threads = 256;
     const threads2 = 288;
+    const threads192 = 416;
     /// Row tiles a band of the raster, so a wave of tiles shares its weight and row loads in L2.
     const band = 8;
     /// Down takes 192-column tiles up to this many row tiles, where they fill the waves better than 256.
@@ -85,12 +90,16 @@ pub const W4a4 = struct {
     /// Decode and verify tiles for 1 to 256 rows: the same bits as Pair2 and Narrow2.
     pub const smem2_d16: u32 = shared2BM(16, 4, 2, 2);
     pub const smem2_d64: u32 = shared2BM(64, 4, 1, 2);
+    pub const smem2_d192: u32 = shared2BM(192, 5, 1, 2);
     pub const smem2_d256: u32 = shared2BM(256, 4, 1, 2);
     pub const smem2_d16n: u32 = shared2BM(16, 4, 2, 1);
     pub const smem2_d64n: u32 = shared2BM(64, 4, 1, 1);
     pub const smem2_h64s3: u32 = shared2BM(64, 3, 1, 2);
     pub const smem2_h64s4: u32 = shared2BM(64, 4, 1, 2);
     pub const smem2_h128n192: u32 = shared2BM(128, 3, 1, 3);
+    pub const smem2_h64_64: u32 = shared2BM(64, 4, 1, 1);
+    pub const smem2_h128_64: u32 = shared2BM(128, 4, 1, 1);
+    pub const smem2_h192_64: u32 = shared2BM(192, 5, 1, 1);
     /// Decode gate|up: 128-column tiles (64 SwiGLU features), three stages.
     pub const smem_decode: u32 = shared(3, 2);
 
@@ -127,8 +136,12 @@ pub const W4a4 = struct {
             .gemm2_head128_s3 = try mod.function("tf_mg4_gemm2_head128_s3"),
             .gemm2_head128_s4 = try mod.function("tf_mg4_gemm2_head128_s4"),
             .gemm2_head128_n192 = try mod.function("tf_mg4_gemm2_head128_n192"),
+            .gemm2_head128_64_fsk = try mod.function("tf_mg4_gemm2_head128_64_fsk"),
+            .gemm2_head128_128_fsk = try mod.function("tf_mg4_gemm2_head128_128_fsk"),
+            .gemm2_head128_192_fsk = try mod.function("tf_mg4_gemm2_head128_192_fsk"),
             .gemm2_d16_fsk = try mod.function("tf_mg4_gemm2_d16_fsk"),
             .gemm2_d64_fsk = try mod.function("tf_mg4_gemm2_d64_fsk"),
+            .gemm2_d192_fsk = try mod.function("tf_mg4_gemm2_d192_fsk"),
             .gemm2_fsk = try mod.function("tf_mg4_gemm2_fsk"),
             .fixup_fsk = try mod.function("tf_mg4_fixup_fsk"),
             .gemm2_argmax_sc = try mod.function("tf_mg4_gemm2_argmax_sc"),
@@ -156,8 +169,12 @@ pub const W4a4 = struct {
         try q.gemm2_head128_s3.allowDynamicShared(smem2_h64s3);
         try q.gemm2_head128_s4.allowDynamicShared(smem2_h64s4);
         try q.gemm2_head128_n192.allowDynamicShared(smem2_h128n192);
+        try q.gemm2_head128_64_fsk.allowDynamicShared(smem2_h64_64);
+        try q.gemm2_head128_128_fsk.allowDynamicShared(smem2_h128_64);
+        try q.gemm2_head128_192_fsk.allowDynamicShared(smem2_h192_64);
         try q.gemm2_d16_fsk.allowDynamicShared(smem2_d16n);
         try q.gemm2_d64_fsk.allowDynamicShared(smem2_d64n);
+        try q.gemm2_d192_fsk.allowDynamicShared(smem2_d192);
         try q.gemm2_fsk.allowDynamicShared(smem2);
         try q.gemm2_argmax_sc.allowDynamicShared(smem2);
         return q;
@@ -178,6 +195,11 @@ pub const W4a4 = struct {
 
     /// Fused output gate (when gate != 0) + per-head 128-col two-term W4A4 o_proj; bit-exact across row counts.
     pub fn oHead2(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: usize, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv_head: u64, out: u64, rows: usize) !void {
+        return q.oHead2Sk(s, att, gate, gate_ld, w, codes, sf, inv_head, out, 0, rows);
+    }
+
+    /// Per-head 128-col two-term W4A4 o_proj with Fixed-Zone Split-K (z_col=6144, splits=8) when `partials != 0`.
+    pub fn oHead2Sk(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: usize, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv_head: u64, out: u64, partials: u64, rows: usize) !void {
         if (rows == 0) return;
         const pdl = rows <= 256;
         var qa: Args = .{};
@@ -188,6 +210,43 @@ pub const W4a4 = struct {
         for ([_]u64{ codes, sf, inv_head }) |v| qa.add(v);
         const head_blocks = (w.k / 128 + 7) / 8;
         try goDep(q.gate_quant2_head128, s, .{ rows, head_blocks, 1 }, 256, 0, &qa, pdl);
+        if (partials != 0 and w.n == 6656 and w.k == 4096) {
+            const z_col: usize = 6144;
+            const splits: usize = 8;
+            const bn_t: usize = 64;
+            const c0 = z_col / bn_t;
+            const c1 = (w.n - z_col + bn_t - 1) / bn_t;
+            const split_w = w.n - z_col;
+            const n_heads = w.k / 128;
+            var r0: usize = 0;
+            while (r0 < rows) : (r0 += 256) {
+                const n = @min(256, rows - r0);
+                const bm_t: usize = if (n <= 64) 64 else if (n <= 128) 128 else if (n <= 192) 192 else 128;
+                const thr: usize = if (n <= 64) 128 else if (n <= 128) threads else if (n <= 192) threads192 else threads;
+                const sm: u32 = if (n <= 64) smem2_h64_64 else if (n <= 128) smem2_h128_64 else if (n <= 192) smem2_h192_64 else smem2_h128_64;
+                const f = if (n <= 64) q.gemm2_head128_64_fsk else if (n <= 128) q.gemm2_head128_128_fsk else if (n <= 192) q.gemm2_head128_192_fsk else q.gemm2_head128_128_fsk;
+                const rows_t = (n + bm_t - 1) / bm_t;
+                const c_ptr = codes + r0 * w.k;
+                const s_ptr = sf + r0 * (w.k / 8);
+                const ih_ptr = inv_head + r0 * n_heads * 4;
+                const o_ptr = out + r0 * w.n * 2;
+                var ga: Args = .{};
+                for ([_]u64{ c_ptr, s_ptr, ih_ptr, w.codes, w.scales }) |v| ga.add(v);
+                ga.add(w.scale);
+                ga.add(o_ptr);
+                ga.add(partials);
+                for ([_]usize{ n, w.n, w.k, z_col, splits }) |v| ga.add(int(v));
+                try goDep(f, s, .{ rows_t * (c0 + c1 * splits), 1, 1 }, thr, sm, &ga, true);
+                var fa: Args = .{};
+                fa.add(partials);
+                fa.add(@as(u64, 0));
+                fa.add(w.scale);
+                fa.add(o_ptr);
+                for ([_]usize{ n, w.n, z_col, splits }) |v| fa.add(int(v));
+                try goDep(q.fixup_fsk, s, .{ (n * (split_w / 2) + 255) / 256, 1, 1 }, 256, 0, &fa, true);
+            }
+            return;
+        }
         const use_n192 = rows > 64 and rows <= 128;
         const bm_t: usize = if (use_n192) 128 else 64;
         const bn_t: usize = if (use_n192) 192 else 128;
@@ -223,11 +282,12 @@ pub const W4a4 = struct {
 
     fn rows2PreFskChunk(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, partials: u64, rows: usize, pl: FskPlan) !void {
         const pdl = true;
-        const bm_t: usize = if (rows <= 16) 16 else if (rows <= 64) 64 else bm;
+        const use_d192 = rows > 128 and rows <= 192 and w.n == 8704 and w.k == 6656;
+        const bm_t: usize = if (rows <= 16) 16 else if (rows <= 64) 64 else if (use_d192) 192 else bm;
         const bn_t: usize = if (rows <= 64) 64 else 128;
-        const thr: usize = if (rows <= 64) 128 else threads2;
-        const sm: u32 = if (rows <= 16) smem2_d16n else if (rows <= 64) smem2_d64n else smem2;
-        const f = if (rows <= 16) q.gemm2_d16_fsk else if (rows <= 64) q.gemm2_d64_fsk else q.gemm2_fsk;
+        const thr: usize = if (rows <= 64) 128 else if (use_d192) threads192 else threads2;
+        const sm: u32 = if (rows <= 16) smem2_d16n else if (rows <= 64) smem2_d64n else if (use_d192) smem2_d192 else smem2;
+        const f = if (rows <= 16) q.gemm2_d16_fsk else if (rows <= 64) q.gemm2_d64_fsk else if (use_d192) q.gemm2_d192_fsk else q.gemm2_fsk;
         const rows_t = (rows + bm_t - 1) / bm_t;
         const c0 = pl.z_col / bn_t;
         const c1 = (w.n - pl.z_col + bn_t - 1) / bn_t;
@@ -318,12 +378,12 @@ pub const W4a4 = struct {
         try gateUp2Rows(q, s, gate, up, y, codes, sf, inv, rows);
     }
 
-    /// gateUp2 on quantized rows (addRmsQuant2): Dec2Swi64 through 128 rows, Pair2 64-feature tiles past.
+    /// gateUp2 on quantized rows (addRmsQuant2): Dec2Swi64 through 128, Pair2 past.
     pub fn gateUp2Rows(q: *const W4a4, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
         if (rows <= 16 and gate.k % 128 == 0) {
             try productTile(s, q.gemm2_swiglu_d16, 16, 128, smem2_d16, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, true);
         } else if (rows <= 128) {
-            try productTile(s, q.gemm2_swiglu_d64, 64, 256, smem2_d64, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, true);
+            try productTile(s, q.gemm2_swiglu_d64, 64, threads, smem2_d64, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, true);
         } else try productEx(s, q.gemm2_swiglu, threads2, smem2, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, rows <= 256);
     }
 
@@ -346,7 +406,8 @@ pub const W4a4 = struct {
     /// gateUp2Rows plus bit-exact per-row abs max into `row_amax` (u32[rows]) for 1-pass down quantization.
     pub fn gateUp2RowsAmax(q: *const W4a4, d: *const cuda.Driver, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, row_amax: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
         try d.check(d.api.cuMemsetD32Async(row_amax, 0, rows, s.handle), "cuMemsetD32Async");
-        const bm_t: usize = if (rows <= 128) 64 else bm;
+        const use_d64 = rows <= 128;
+        const bm_t: usize = if (use_d64) 64 else bm;
         const rows_t = (rows + bm_t - 1) / bm_t;
         var a: Args = .{};
         for ([_]u64{ codes, sf, inv, gate.codes, gate.scales }) |v| a.add(v);
@@ -357,9 +418,9 @@ pub const W4a4 = struct {
         a.add(y);
         for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, band) }) |v| a.add(int(v));
         a.add(row_amax);
-        const f = if (rows <= 128) q.gemm2_swiglu_d64_amax else q.gemm2_swiglu_amax;
-        const thr: usize = if (rows <= 128) threads else threads2;
-        const sm = if (rows <= 128) smem2_d64 else smem2;
+        const f = if (use_d64) q.gemm2_swiglu_d64_amax else q.gemm2_swiglu_amax;
+        const thr: usize = if (use_d64) threads else threads2;
+        const sm = if (use_d64) smem2_d64 else smem2;
         try goDep(f, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, thr, sm, &a, rows <= 256);
     }
 
