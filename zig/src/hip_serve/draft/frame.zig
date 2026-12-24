@@ -144,48 +144,79 @@ pub fn absorb(o: Ops, net: Net, parts: []const Part, pos: u64) !void {
         try o.rms(th, net.w.hidden_norm, thn, n, c.hidden, c.eps);
     }
     const kvw = c.kvWidth();
-    for (net.w.layers, 0..) |l, i| {
+    const layers = net.w.layers;
+    const use_q8 = layers.len > 0 and net.act == .bf16 and o.nvfp4CanGroupFp8(&.{ layers[0].k, layers[0].v }, n);
+    const xq: u64 = if (use_q8) try o.arena.take(n * c.hidden) else 0;
+    const xsc: u64 = if (use_q8) try o.arena.of(f32, n) else 0;
+    if (use_q8) {
+        o.l.nvfp4_fp8.quantX(o.l.r, thn.ptr, c.hidden, n, c.hidden, xq, xsc, o.stream) catch |err|
+            return if (err == error.Invalid) error.BadShape else error.HipFailed;
+    }
+    var i: usize = 0;
+    while (i < layers.len) {
         const mark = o.arena.mark();
         defer o.arena.release(mark);
+        const pair_n: usize = if (i + 1 < layers.len) 2 else 1;
         var outs: [4]Tensor = undefined;
-        const keys, const values = if (try o.projectGroup(thn, &.{ l.k, l.v }, n, &outs))
-            .{ outs[0], outs[1] }
-        else
-            .{ try o.project(thn, l.k, n, false), try o.project(thn, l.v, n, false) };
-        const k32 = try o.arena.of(f32, n * kvw);
-        try o.qkRope(keys, kvw, head, l.k_norm, c.eps, n, c.kv_heads, head, head, c.theta, pos, k32, null, 0);
-        if (parts.len > 1) {
-            at = 0;
-            var pi: usize = 0;
-            while (pi < parts.len) {
-                const take_n = @min(dops.batch_max, parts.len - pi);
-                var batch: dops.RingPutBatch = .{ .count = @intCast(take_n) };
-                var sub_rows: usize = 0;
-                for (parts[pi..][0..take_n], 0..) |p, bi| {
-                    const r = rings(c, p.ring, i);
-                    batch.items[bi] = .{
-                        .rk = r[0],
-                        .rv = r[1],
-                        .pos0 = @intCast(p.put),
-                        .in_row = @intCast(sub_rows),
-                        .n = @intCast(p.n),
-                    };
-                    sub_rows += p.n;
-                }
-                const v: Tensor = .{ .ptr = values.ptr + at * kvw * values.kind.size(), .kind = values.kind };
-                try dops.ringPutBatch(o, k32 + at * kvw * 4, v, batch, sub_rows, kvw, c.ringRows());
-                at += sub_rows;
-                pi += take_n;
+        if (pair_n == 2) {
+            const l0 = layers[i];
+            const l1 = layers[i + 1];
+            const ps = [_]hip.quant.Projection{ l0.k, l0.v, l1.k, l1.v };
+            if (use_q8 and o.nvfp4CanGroupFp8(&ps, n)) {
+                try o.projectGroupQ(xq, xsc, &ps, n, &outs);
+            } else if (!(try o.projectGroup(thn, &ps, n, &outs))) {
+                for (&ps, outs[0..4]) |pr, *out| out.* = try o.project(thn, pr, n, false);
             }
         } else {
-            at = 0;
-            for (parts) |p| {
-                const r = rings(c, p.ring, i);
-                const v: Tensor = .{ .ptr = values.ptr + at * kvw * values.kind.size(), .kind = values.kind };
-                try dops.ringPut(o, k32 + at * kvw * 4, v, r[0], r[1], p.n, kvw, p.put, c.ringRows());
-                at += p.n;
+            const l0 = layers[i];
+            const ps = [_]hip.quant.Projection{ l0.k, l0.v };
+            if (use_q8 and o.nvfp4CanGroupFp8(&ps, n)) {
+                try o.projectGroupQ(xq, xsc, &ps, n, &outs);
+            } else if (!(try o.projectGroup(thn, &ps, n, &outs))) {
+                outs[0] = try o.project(thn, l0.k, n, false);
+                outs[1] = try o.project(thn, l0.v, n, false);
             }
         }
+        const k32 = try o.arena.of(f32, n * kvw);
+        for (0..pair_n) |li| {
+            const layer_idx = i + li;
+            const keys = outs[li * 2];
+            const values = outs[li * 2 + 1];
+            try o.qkRope(keys, kvw, head, layers[layer_idx].k_norm, c.eps, n, c.kv_heads, head, head, c.theta, pos, k32, null, 0);
+            if (parts.len > 1) {
+                at = 0;
+                var pi: usize = 0;
+                while (pi < parts.len) {
+                    const take_n = @min(dops.batch_max, parts.len - pi);
+                    var batch: dops.RingPutBatch = .{ .count = @intCast(take_n) };
+                    var sub_rows: usize = 0;
+                    for (parts[pi..][0..take_n], 0..) |p, bi| {
+                        const r = rings(c, p.ring, layer_idx);
+                        batch.items[bi] = .{
+                            .rk = r[0],
+                            .rv = r[1],
+                            .pos0 = @intCast(p.put),
+                            .in_row = @intCast(sub_rows),
+                            .n = @intCast(p.n),
+                        };
+                        sub_rows += p.n;
+                    }
+                    const v: Tensor = .{ .ptr = values.ptr + at * kvw * values.kind.size(), .kind = values.kind };
+                    try dops.ringPutBatch(o, k32 + at * kvw * 4, v, batch, sub_rows, kvw, c.ringRows());
+                    at += sub_rows;
+                    pi += take_n;
+                }
+            } else {
+                at = 0;
+                for (parts) |p| {
+                    const r = rings(c, p.ring, layer_idx);
+                    const v: Tensor = .{ .ptr = values.ptr + at * kvw * values.kind.size(), .kind = values.kind };
+                    try dops.ringPut(o, k32 + at * kvw * 4, v, r[0], r[1], p.n, kvw, p.put, c.ringRows());
+                    at += p.n;
+                }
+            }
+        }
+        i += pair_n;
     }
 }
 

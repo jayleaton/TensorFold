@@ -318,10 +318,16 @@ pub const Engine = struct {
         for (if (e.round.split) e.round.parts[0..e.round.subs] else (&whole)[0..1]) |p| {
             const q = @as(u64, p.r0) * c.q_width * 2;
             const r: attn.Rows = .{ .q = d.qn + q, .meta = d.meta + @as(u64, p.r0) * 8, .tables = table, .table_ld = ld, .rows = p.r1 - p.r0, .window = window, .max_chunks = p.chunks[k], .part_o = d.part_o, .part_ml = d.part_ml };
-            if (p.g1 - p.g0 < p.r1 - p.r0) {
-                try attn.verify(&e.launcher, pool, r, d.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, p.supers[k], softmax_scale, s);
-            } else try attn.decode(&e.launcher, pool, r, softmax_scale, s);
-            try attn.mergeQ8For(&e.launcher, pool.cache, r, .{ .gate = d.g + q, .xq = d.xq + @as(u64, p.r0) * c.q_width, .xsc = d.xsc + @as(u64, p.r0) * (c.q_width / 256) * 4 }, s);
+            const mq8: attn.MergeQ8 = .{ .gate = d.g + q, .xq = d.xq + @as(u64, p.r0) * c.q_width, .xsc = d.xsc + @as(u64, p.r0) * (c.q_width / 256) * 4 };
+            const is_verify = p.g1 - p.g0 < p.r1 - p.r0;
+            if (is_verify and p.chunks[k] == 1 and (pool.cache == .bf16 or pool.cache == .i8_wht) and (window == 0 or window >= 256)) {
+                try attn.verifyQ8(&e.launcher, pool, r, mq8, d.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, softmax_scale, s);
+            } else {
+                if (is_verify) {
+                    try attn.verify(&e.launcher, pool, r, d.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, p.supers[k], softmax_scale, s);
+                } else try attn.decode(&e.launcher, pool, r, softmax_scale, s);
+                try attn.mergeQ8For(&e.launcher, pool.cache, r, mq8, s);
+            }
         }
     }
 

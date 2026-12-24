@@ -80,6 +80,24 @@ struct MergeQ8Args {
     int g_ld, window, max_chunks, rows;
 };
 
+struct DecodeQ8Args {
+    const __bf16* q;  // [rows][q_ld]
+    const __bf16* kpool;
+    const __bf16* vpool;
+    const float* kscale;
+    const float* vscale;
+    const unsigned* tables;  // [seqs][table_ld]
+    const RowMeta* meta;     // [rows]
+    const int2* groups;      // verify: (first row, rows) of consecutive rows of one sequence, at most 16
+    const __bf16* gate;      // optional [rows][g_ld]
+    uint8_t* xq;             // [rows][4096] e4m3
+    float* xsc;              // [16][rows] f32 block-256 scales
+    int q_ld, g_ld, table_ld, wrap;
+    unsigned count;
+    int window, rows;
+    float scale_log2;
+};
+
 struct KvWriteArgs {
     const __bf16* k;  // [rows][ld], KV head h at h * 128
     const __bf16* v;

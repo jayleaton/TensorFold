@@ -315,4 +315,12 @@ __global__ void __launch_bounds__(256) tf_draft_bf16_gemm_128x64(DraftBf16Args a
 #endif
 }
 
+__global__ void __launch_bounds__(256) tf_draft_bf16_gemm_128x128(DraftBf16Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf::rocm::wmma12_gemm_tile<tf::rocm::W12Geo<128, 128, 64, 2, 4>, DraftBf16Act, DraftBf16Epi>(a);
+#else
+    (void)a;
+#endif
+}
+
 }  // extern "C"

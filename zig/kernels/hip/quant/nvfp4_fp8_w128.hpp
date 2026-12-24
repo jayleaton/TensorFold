@@ -9,7 +9,7 @@ namespace tf {
 namespace rocm {
 
 #if TF_DEVICE_WMMA_GFX12
-template <int WM, int WN, int TM, int TN, bool PAIR, int SCHED = 0, int BAND = 4, bool NT = false>
+template <int WM, int WN, int TM, int TN, bool PAIR, int SCHED = 0, int BAND = 4, bool NT = false, bool RX2 = false>
 __device__ __forceinline__ void nv4_fp8_dtvb_w128(const Nv4Fp8Args& a) {
     constexpr int BN_TILES = 8;
     constexpr int NK = 8;
@@ -137,6 +137,12 @@ __device__ __forceinline__ void nv4_fp8_dtvb_w128(const Nv4Fp8Args& a) {
                 Nv4Lut lut{};
 #pragma unroll
                 for (int kk = 0; kk < NK; ++kk) {
+                    nv4f_i32x2 rx_nxt[TM];
+                    if constexpr (RX2) {
+                        const int off = (kk + 1 < NK) ? xoff(rel, kk + 1) : xoff(rel + 1, 0);
+#pragma unroll
+                        for (int i = 0; i < TM; ++i) rx_nxt[i] = *reinterpret_cast<const nv4f_i32x2*>(xrow[i] + off);
+                    }
                     if (has_next) {
                         if (kk == 1) lut = nv4f_make_lut(nv4f_e4m3f(rs & 0xffu) * cfold);
                         else if (kk == 2) lut = nv4f_make_lut(nv4f_e4m3f((rs >> 8) & 0xffu) * cfold);
@@ -166,8 +172,13 @@ __device__ __forceinline__ void nv4_fp8_dtvb_w128(const Nv4Fp8Args& a) {
                             acc[i][jb + 1] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[i], b1, acc[i][jb + 1]);
                         }
                     }
-                    if (kk + 1 < NK) xload_rel(xoff(rel, kk + 1));
-                    else if (has_next) xload_rel(xoff(rel + 1, 0));
+                    if constexpr (RX2) {
+#pragma unroll
+                        for (int i = 0; i < TM; ++i) rx[i] = rx_nxt[i];
+                    } else {
+                        if (kk + 1 < NK) xload_rel(xoff(rel, kk + 1));
+                        else if (has_next) xload_rel(xoff(rel + 1, 0));
+                    }
                     if (kk == 4 && has_w2) wfetch_rel(rel + 2);
                     if constexpr (SCHED == 1) __builtin_amdgcn_sched_barrier(0);
                     else if constexpr (SCHED == 2) {

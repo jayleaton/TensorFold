@@ -579,3 +579,4 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
 #include "quant/nvfp4_fp8_w256.hpp"
 #include "quant/nvfp4_fp8_m22.hpp"
 #include "quant/nvfp4_fp8_wn2.hpp"
+#include "quant/nvfp4_fp8_b256.hpp"

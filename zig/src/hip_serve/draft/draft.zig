@@ -115,6 +115,7 @@ pub const Draft = struct {
     times: Times = .{},
     shortlist_on: bool = false,
     graphs: frame.Graphs = undefined,
+    select_pool: select_pool.Pool = .{},
 
     /// Effective tree node budget for `target_nodes`, strictly validating TF_NO_TREES and TF_DRAFT_NODES.
     pub fn treeNodesFor(target_nodes: usize) !usize {
@@ -206,6 +207,7 @@ pub const Draft = struct {
     }
 
     pub fn deinit(d: *Draft) void {
+        d.select_pool.deinit(d.io);
         d.t.stream.synchronize() catch {};
         if (d.times.holds > 0) std.log.info(
             "dflash2 hip: holds={d} narrow={d} wide={d} widened={d} graphs captured={d} replayed={d} rounds={d}",
@@ -398,31 +400,22 @@ pub const Draft = struct {
         try d.fetch(l.top_vals, out.top_vals, 2 * rows * c.topk);
         try d.fetch(l.hp, out.hp, 2 * rows * c.rank);
         try d.syncClear();
-        const top_ids = std.mem.bytesAsSlice(u32, st[l.top_ids..][0 .. 4 * rows * c.topk]);
-        const act = d.t.act;
-        widen(act, std.mem.bytesAsSlice(u16, st[l.top_vals..][0 .. 2 * rows * c.topk]), d.logits[0 .. rows * c.topk]);
-        widen(act, std.mem.bytesAsSlice(u16, st[l.hp..][0 .. 2 * rows * c.rank]), d.projected[0 .. rows * c.rank]);
-        const per = block - 1;
-        for (items, contexts, 0..) |it, ctx, i| {
-            const cand: select.Candidates = .{
-                .apart = .{ .ids = @alignCast(top_ids[i * per * c.topk ..][0 .. per * c.topk]), .logits = d.logits[i * per * c.topk ..][0 .. per * c.topk], .projected = d.projected[i * per * c.rank ..][0 .. per * c.rank] },
-                .topk = c.topk,
-                .rank = c.rank,
-                .predecessor = d.w.predecessor,
-                .successor = d.w.successor,
-                .sampling = it.sampling,
-                .position = it.position,
-            };
-            if (d.tree_nodes > 0) {
-                const limit = if (it.depth == 0) 0 else d.tree_nodes;
-                ctx.grown = if (limit > 0) try select.grow(context.most_held + 1, cand, it.pending, per, limit, &ctx.held, &ctx.parents, &ctx.own) else 0;
-                ctx.held_n = ctx.grown;
-            } else {
-                ctx.held_n = @min(it.depth, per);
-                try select.chainProbs(cand, it.pending, ctx.held[0..ctx.held_n], ctx.probs[0..ctx.held_n]);
-                ctx.greedy = it.sampling == null;
-            }
-        }
+        try d.select_pool.run(d.io, .{
+            .act = d.t.act,
+            .topk = c.topk,
+            .rank = c.rank,
+            .tree_nodes = d.tree_nodes,
+            .predecessor = d.w.predecessor,
+            .successor = d.w.successor,
+            .logits = d.logits,
+            .projected = d.projected,
+            .items = items,
+            .contexts = contexts,
+            .top_ids = std.mem.bytesAsSlice(u32, st[l.top_ids..][0 .. 4 * rows * c.topk]),
+            .top_vals_raw = std.mem.bytesAsSlice(u16, st[l.top_vals..][0 .. 2 * rows * c.topk]),
+            .hp_raw = std.mem.bytesAsSlice(u16, st[l.hp..][0 .. 2 * rows * c.rank]),
+            .per = block - 1,
+        });
     }
 
     fn syncClear(d: *Draft) !void {
@@ -579,6 +572,7 @@ pub const Draft = struct {
     }
 };
 
+const select_pool = @import("select_pool.zig");
 const util = @import("util.zig");
 pub const absorbStart = util.absorbStart;
 const hold_counts = util.hold_counts;

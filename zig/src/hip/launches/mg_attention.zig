@@ -93,6 +93,10 @@ pub const MergeArgs = extern struct { part_o: u64, part_ml: u64, meta: u64, gate
 /// attention_abi.hpp's MergeQ8Args: fused merge + per-256-K E4M3 quantization into xq [rows][4096], xsc [16][rows].
 pub const MergeQ8Args = extern struct { part_o: u64, part_ml: u64, meta: u64, gate: u64 = 0, xq: u64, xsc: u64, g_ld: c_int, window: c_int, max_chunks: c_int, rows: c_int };
 
+const q8 = @import("mg_attention_q8.zig");
+pub const DecodeQ8Args = q8.DecodeQ8Args;
+pub const verifyQ8 = q8.verifyQ8;
+
 /// attention_abi.hpp's KvWriteArgs: row r's K and V at meta[r].pos into its sequence's pages (kAt, vAt).
 pub const KvWriteArgs = extern struct {
     k: u64,
@@ -128,6 +132,7 @@ pub const Kernels = struct {
     prefill: Function,
     decode: Function,
     verify: Function,
+    verify_q8: Function,
     merge: Function,
     merge_wht: Function,
     merge128: Function,
@@ -142,6 +147,7 @@ pub const Kernels = struct {
     prefill_i8_wht: Function,
     decode_i8: Function,
     verify_i8: Function,
+    verify_i8_q8: Function,
     prefill_f8mm: Function,
     served: bool,
 
@@ -150,6 +156,7 @@ pub const Kernels = struct {
             .prefill = try m.function("tf_mg_attn_prefill_bf16"),
             .decode = try m.function("tf_mg_attn_decode_bf16"),
             .verify = try m.function("tf_mg_attn_verify_bf16"),
+            .verify_q8 = try m.function("tf_mg_attn_verify_bf16_q8"),
             .merge = try m.function("tf_mg_attn_merge"),
             .merge_wht = try m.function("tf_mg_attn_merge_wht"),
             .merge128 = try m.function("tf_mg_attn_merge128"),
@@ -164,6 +171,7 @@ pub const Kernels = struct {
             .prefill_i8_wht = try m.function("tf_mg_attn_prefill_i8_wht"),
             .decode_i8 = try m.function("tf_mg_attn_decode_i8"),
             .verify_i8 = try m.function("tf_mg_attn_verify_i8"),
+            .verify_i8_q8 = try m.function("tf_mg_attn_verify_i8_q8"),
             .prefill_f8mm = try m.function("tf_mg_attn_prefill_f8mm"),
             .served = if (caps.Caps.of(kernels.arch)) |c| c.matrix == .wmma12 else false,
         };
@@ -291,7 +299,7 @@ fn rowsOk(p: u64, ld: u32, width: u32) bool {
     return aligned(p, 16) and ld >= width and ld % 8 == 0 and ld <= std.math.maxInt(c_int);
 }
 
-fn poolOk(pool: Pool, window: u32, rows: u32) bool {
+pub fn poolOk(pool: Pool, window: u32, rows: u32) bool {
     if (!aligned(pool.k, 16) or !aligned(pool.v, 16) or pool.count == 0 or !scalesOk(pool)) return false;
     if (@as(u64, pool.count) * kv_heads * page_elems > std.math.maxInt(i64) / 2) return false;
     return pool.wrap == 0 or (window > 0 and pool.wrap >= ringPages(window, rows) and pool.wrap <= std.math.maxInt(c_int));
@@ -541,31 +549,6 @@ pub fn kvWriteWith(l: *const Launcher, f: Function, pool: Pool, w: Write, s: S) 
     try l.go(f, dim(util.cdiv(@as(usize, w.rows) * 32, 256), 1, 1), dim(256, 1, 1), 0, s, &a);
 }
 
-test "mg attention chunks: 256 keys at fixed positions, 1,024 on full layers from 64K" {
-    try std.testing.expectEqual(@as(u32, 1), rowChunks(0, 0));
-    try std.testing.expectEqual(@as(u32, 12), rowChunks(2999, 0));
-    try std.testing.expectEqual(@as(u32, 65), rowChunks(65536, 0));
-    try std.testing.expectEqual(@as(u32, 9), rowChunks(5000, 2048));
-    try std.testing.expectEqual(@as(u32, 3), rowLo(2050, 2048));
-    const meta = [_]RowMeta{ .{ .pos = 65530, .seq = 0 }, .{ .pos = 65545, .seq = 0 } };
-    try std.testing.expectEqual(@as(u32, 256), maxChunks(&meta, 0));
-    try std.testing.expectEqual(@as(u32, 66), verifySupers(&meta, 0));
-}
-
-test "mg attention groups: consecutive rows of one sequence, at most 16" {
-    var meta: [40]RowMeta = undefined;
-    for (&meta, 0..) |*m, i| m.* = .{ .pos = @intCast(100 + i), .seq = if (i < 20) 0 else if (i < 21) 1 else 2 };
-    var out: [8]Group = undefined;
-    const n = try buildGroups(&meta, &out);
-    try std.testing.expectEqual(@as(usize, 5), n);
-    try std.testing.expectEqual(Group{ .first = 0, .rows = 16 }, out[0]);
-    try std.testing.expectEqual(Group{ .first = 16, .rows = 4 }, out[1]);
-    try std.testing.expectEqual(Group{ .first = 20, .rows = 1 }, out[2]);
-    try std.testing.expectEqual(Group{ .first = 21, .rows = 16 }, out[3]);
-    try std.testing.expectEqual(Group{ .first = 37, .rows = 3 }, out[4]);
-    try std.testing.expectError(error.NoSpaceLeft, buildGroups(&meta, out[0..2]));
-}
-
 test "mg attention workspace and ring sizes" {
     try std.testing.expectEqual(@as(usize, 16 * 32 * 12 * 128 * 4), partOBytes(16, 12));
     try std.testing.expectEqual(@as(usize, 16 * 32 * 12 * 2 * 4), partMlBytes(16, 12));
@@ -584,4 +567,5 @@ test "mg attention workspace and ring sizes" {
     both.kscale = 1024;
     both.vscale = 2048;
     try std.testing.expect(scalesOk(both) and !scalesOk(.{ .k = 256, .v = 512, .count = 1, .kscale = 1024 }));
+    _ = q8;
 }
