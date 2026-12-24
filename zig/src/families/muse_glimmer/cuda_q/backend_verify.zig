@@ -53,12 +53,16 @@ pub fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) a
         }
         break :blk true;
     };
-    try mdl.forwardEx(x.m, x.k, x.s, chains, false, 0, total, fuse_sc);
+    const fuse_head_argmax = fuse_sc and total > 64 and x.k.mlp4 == .two and x.k.w4a4 != null and x.m.w.head == .nvfp4 and kern.W4a4.eligible2(x.m.w.head.nvfp4);
+    const picks_dst = x.picks.ptr + bmod.ring * @sizeOf(Pick);
+    try mdl.forwardEx(x.m, x.k, x.s, chains, false, 0, total, fuse_sc, if (fuse_head_argmax) picks_dst else 0);
     var at: usize = 0;
     if (fuse_sc) {
         @memset(x.greedy[bmod.ring..][0..total], true);
-        const v = c.vocab;
-        try x.k.round.argmaxSoftcap(x.s, x.m.s.logits, x.picks.ptr + bmod.ring * @sizeOf(Pick), total, v, v, x.m.w.config.final_logit_softcapping);
+        if (!fuse_head_argmax) {
+            const v = c.vocab;
+            try x.k.round.argmaxSoftcap(x.s, x.m.s.logits, picks_dst, total, v, v, x.m.w.config.final_logit_softcapping);
+        }
     } else {
         var i: usize = 0;
         while (i < windows.len) {

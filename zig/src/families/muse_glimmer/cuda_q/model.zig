@@ -68,6 +68,7 @@ pub const Scratch = struct {
     q4_codes: u64, // u8 [prompt_rows to 128, intermediate] NVFP4 rows (two-term down: hi + lo), in 128-row tiles
     q4_scales: u64, // fp8_e4m3 [prompt_rows to 128, intermediate / 8]
     q4_inv: u64, // fp32 [prompt_rows] per-token 1 / global scale
+    q4_sk: u64, // fp32 [round_rows * 2 * 2560] Fixed-Zone Split-K partials scratch (5.24 MB)
 };
 
 pub const Model = struct {
@@ -354,6 +355,7 @@ pub const Model = struct {
             .q4_codes = try m.alloc((r + 127) / 128 * 128 * inter),
             .q4_scales = try m.alloc((r + 127) / 128 * 128 * inter / 8),
             .q4_inv = try m.alloc(r * 4),
+            .q4_sk = try m.alloc(round_rows * 2 * 2560 * 4),
         };
         if (m.planned != null) return;
         const inv = inverseFrequencies(m.w.config.rope_theta);

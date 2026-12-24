@@ -2,6 +2,7 @@
 
 #include "muse_glimmer_w4a4_core.cuh"
 #include "muse_glimmer_w4a4_head2.cuh"
+#include "muse_glimmer_w4a4_fsk.cuh"
 
 // Static scale rows (the serving package\x27s input_scale, g = 1 / input_scale), laid out by put() for the GEMMs.
 extern "C" __global__ void __launch_bounds__(128)
@@ -368,6 +369,39 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Head2_128_192::THREADS, 1)
 extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
     tf_mg4_gemm2_swiglu_amax(TF_MG4_ARGS, uint32_t* __restrict__ row_amax) {
     tf_mg4::gemm<tf_mg4::Pair2, tf_mg4::SWIGLU, false, true>(TF_MG4_PASS, row_amax);
+}
+
+// Batch-invariant Fixed-Zone Split-K two-term GEMMs and deterministic fixup.
+#define TF_MG4_FSK(name, G, B)                                                                                    \
+    extern "C" __global__ void __launch_bounds__(tf_mg4::G::THREADS, B)                                           \
+        name(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs, const float* __restrict__ inv,    \
+             const uint32_t* __restrict__ w, const uint8_t* __restrict__ ws, float alpha,                         \
+             __nv_bfloat16* __restrict__ out, float* __restrict__ partials, int M, int N, int K, int z_col,       \
+             int splits) {                                                                                        \
+        tf_mg4::gemm2_fsk<tf_mg4::G>(codes, xs, inv, w, ws, alpha, out, partials, M, N, K, z_col, splits);        \
+    }
+TF_MG4_FSK(tf_mg4_gemm2_d16_fsk, Dec2Out16, 1)
+TF_MG4_FSK(tf_mg4_gemm2_d64_fsk, Dec2Out64, 1)
+TF_MG4_FSK(tf_mg4_gemm2_fsk, Pair2, 2)
+
+extern "C" __global__ void __launch_bounds__(256)
+    tf_mg4_fixup_fsk(const float* __restrict__ partials, const float* __restrict__ inv, float alpha,
+                     __nv_bfloat16* __restrict__ out, int M, int N, int z_col, int splits) {
+    tf_mg4::fixup_fsk(partials, inv, alpha, out, M, N, z_col, splits);
+}
+
+// Fused Pair2 lm_head + softcap + argmax (bit-exact to Pair2 + tf_round_bf16_argmax_softcap) and tile merge.
+extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
+    tf_mg4_gemm2_argmax_sc(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                           const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                           const uint8_t* __restrict__ ws, float alpha, float cap,
+                           tf_mg4::TilePick* __restrict__ tp, int M, int N, int K, int group) {
+    tf_mg4::gemm2_argmax_sc(codes, xs, inv, w, ws, alpha, cap, tp, M, N, K, group);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+    tf_mg4_argmax_merge(const tf_mg4::TilePick* __restrict__ tp, uint32_t* __restrict__ picks, int n_tiles) {
+    tf_mg4::argmax_merge(tp, picks, n_tiles);
 }
 
 // The gate-3 baselines: the same GEMMs with B fragments by frag_b1; the contract wants every output byte equal.

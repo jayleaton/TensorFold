@@ -47,6 +47,12 @@ pub const W4a4 = struct {
     gemm2_head128_s3: Function,
     gemm2_head128_s4: Function,
     gemm2_head128_n192: Function,
+    gemm2_d16_fsk: Function,
+    gemm2_d64_fsk: Function,
+    gemm2_fsk: Function,
+    fixup_fsk: Function,
+    gemm2_argmax_sc: Function,
+    argmax_merge: Function,
     add_rms_quant2: Function,
     rms_add_rms_quant2: Function,
 
@@ -121,6 +127,12 @@ pub const W4a4 = struct {
             .gemm2_head128_s3 = try mod.function("tf_mg4_gemm2_head128_s3"),
             .gemm2_head128_s4 = try mod.function("tf_mg4_gemm2_head128_s4"),
             .gemm2_head128_n192 = try mod.function("tf_mg4_gemm2_head128_n192"),
+            .gemm2_d16_fsk = try mod.function("tf_mg4_gemm2_d16_fsk"),
+            .gemm2_d64_fsk = try mod.function("tf_mg4_gemm2_d64_fsk"),
+            .gemm2_fsk = try mod.function("tf_mg4_gemm2_fsk"),
+            .fixup_fsk = try mod.function("tf_mg4_fixup_fsk"),
+            .gemm2_argmax_sc = try mod.function("tf_mg4_gemm2_argmax_sc"),
+            .argmax_merge = try mod.function("tf_mg4_argmax_merge"),
             .add_rms_quant2 = try mod.function("tf_mg4_add_rms_quant2"),
             .rms_add_rms_quant2 = try mod.function("tf_mg4_rms_add_rms_quant2"),
         };
@@ -144,6 +156,10 @@ pub const W4a4 = struct {
         try q.gemm2_head128_s3.allowDynamicShared(smem2_h64s3);
         try q.gemm2_head128_s4.allowDynamicShared(smem2_h64s4);
         try q.gemm2_head128_n192.allowDynamicShared(smem2_h128n192);
+        try q.gemm2_d16_fsk.allowDynamicShared(smem2_d16n);
+        try q.gemm2_d64_fsk.allowDynamicShared(smem2_d64n);
+        try q.gemm2_fsk.allowDynamicShared(smem2);
+        try q.gemm2_argmax_sc.allowDynamicShared(smem2);
         return q;
     }
 
@@ -194,6 +210,84 @@ pub const W4a4 = struct {
         a.add(int(k));
         for ([_]u64{ codes, sf, inv }) |v| a.add(v);
         try goDep(q.quant_row2, s, .{ rows, 1, 1 }, 256, 0, &a, rows <= 256);
+    }
+
+    /// Fixed-Zone Split-K plan: cols [0, z_col) full K, cols [z_col, N) split K (`splits` chunks); bit-exact across M.
+    pub const FskPlan = struct { z_col: usize, splits: usize };
+
+    pub fn fskPlan(w: cuda.qmmf.Weight) ?FskPlan {
+        if (w.n == 6656 and w.k == 19968) return .{ .z_col = 6144, .splits = 6 };
+        if (w.n == 8704 and w.k == 6656) return .{ .z_col = 6144, .splits = 2 };
+        return null;
+    }
+
+    fn rows2PreFskChunk(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, partials: u64, rows: usize, pl: FskPlan) !void {
+        const pdl = true;
+        const bm_t: usize = if (rows <= 16) 16 else if (rows <= 64) 64 else bm;
+        const bn_t: usize = if (rows <= 64) 64 else 128;
+        const thr: usize = if (rows <= 64) 128 else threads2;
+        const sm: u32 = if (rows <= 16) smem2_d16n else if (rows <= 64) smem2_d64n else smem2;
+        const f = if (rows <= 16) q.gemm2_d16_fsk else if (rows <= 64) q.gemm2_d64_fsk else q.gemm2_fsk;
+        const rows_t = (rows + bm_t - 1) / bm_t;
+        const c0 = pl.z_col / bn_t;
+        const c1 = (w.n - pl.z_col + bn_t - 1) / bn_t;
+        var a: Args = .{};
+        for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
+        a.add(alpha);
+        a.add(out);
+        a.add(partials);
+        for ([_]usize{ rows, w.n, w.k, pl.z_col, pl.splits }) |v| a.add(int(v));
+        try goDep(f, s, .{ rows_t * (c0 + c1 * pl.splits), 1, 1 }, thr, sm, &a, pdl);
+        const split_w = w.n - pl.z_col;
+        var fa: Args = .{};
+        for ([_]u64{ partials, inv }) |v| fa.add(v);
+        fa.add(alpha);
+        fa.add(out);
+        for ([_]usize{ rows, w.n, pl.z_col, pl.splits }) |v| fa.add(int(v));
+        try goDep(q.fixup_fsk, s, .{ (rows * (split_w / 2) + 255) / 256, 1, 1 }, 256, 0, &fa, pdl);
+    }
+
+    /// Two-term GEMM on quantized rows, using Fixed-Zone Split-K when `partials != 0` and shape has a plan.
+    pub fn rows2PreSk(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, partials: u64, rows: usize) !void {
+        if (partials != 0) if (fskPlan(w)) |pl| {
+            var r0: usize = 0;
+            while (r0 < rows) : (r0 += 256) {
+                const n = @min(256, rows - r0);
+                try q.rows2PreFskChunk(s, w, codes + r0 * w.k, sf + r0 * (w.k / 8), inv + r0 * 4, alpha, out + r0 * w.n * 2, partials, n, pl);
+            }
+            return;
+        };
+        try q.rows2Pre(s, w, codes, sf, inv, alpha, out, rows);
+    }
+
+    pub fn rows2Sk(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, out: u64, partials: u64, rows: usize) !void {
+        try q.quantize2(s, x, w.k, w.k, rows, codes, sf, inv);
+        try q.rows2PreSk(s, w, codes, sf, inv, w.scale, out, partials, rows);
+    }
+
+    pub fn rows2AmaxSk(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, row_amax: u64, codes: u64, sf: u64, inv: u64, out: u64, partials: u64, rows: usize) !void {
+        try q.quantize2Amax(s, x, w.k, w.k, row_amax, rows, codes, sf, inv);
+        try q.rows2PreSk(s, w, codes, sf, inv, w.scale, out, partials, rows);
+    }
+
+    /// Fused Pair2 lm_head + softcap + argmax into Pick[rows], staging TilePick[rows, ceil(w.n/128)] in `scratch_tp`.
+    pub fn rows2ArgmaxSoftcap(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, cap: f32, scratch_tp: u64, picks: u64, rows: usize) !void {
+        if (rows == 0) return;
+        try q.quantize2(s, x, w.k, w.k, rows, codes, sf, inv);
+        const rows_t = (rows + bm - 1) / bm;
+        const n_tiles = (w.n + 127) / 128;
+        var a: Args = .{};
+        for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
+        a.add(w.scale);
+        a.add(cap);
+        a.add(scratch_tp);
+        for ([_]usize{ rows, w.n, w.k, @min(rows_t, band) }) |v| a.add(int(v));
+        try goDep(q.gemm2_argmax_sc, s, .{ rows_t * n_tiles, 1, 1 }, threads2, smem2, &a, rows <= 256);
+        var ma: Args = .{};
+        ma.add(scratch_tp);
+        ma.add(picks);
+        ma.add(int(n_tiles));
+        try goDep(q.argmax_merge, s, .{ rows, 1, 1 }, 256, 0, &ma, rows <= 256);
     }
 
     /// out [rows, w.n] = x w^T on two-term rows: Pair2 (2 blocks/SM, 128-col tile; band 4 at K > 8192 for L2 fit).

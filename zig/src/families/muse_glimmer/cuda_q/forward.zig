@@ -64,7 +64,7 @@ const Pass = struct {
     fn mlpDown(p: Pass, l: wts.Layer, rows: usize) !void {
         const x = p.m.s;
         if (p.k.down4 == .two and p.k.w4a4 != null and l.mlp_down == .nvfp4 and kern.W4a4.eligible2(l.mlp_down.nvfp4)) {
-            return p.k.w4a4.?.rows2(p.s, l.mlp_down.nvfp4, x.y, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
+            return p.k.w4a4.?.rows2Sk(p.s, l.mlp_down.nvfp4, x.y, x.q4_codes, x.q4_scales, x.q4_inv, x.o, x.q4_sk, rows);
         }
         const ws = if (p.prompt and p.k.down4 != .off and p.k.w4a4 != null) mlpW4a4(l) else null;
         if (ws) |w| {
@@ -75,7 +75,7 @@ const Pass = struct {
     /// A prompt attention projection (qkvg, else o) on two-term W4A4 rows as TF_MG_ATTN4 takes it, or project().
     fn attnProject(p: Pass, w: wts.Proj, qkvg: bool, x: u64, out: u64, rows: usize) !void {
         if (p.prompt and p.k.attn4.takes(qkvg) and w == .nvfp4 and kern.W4a4.eligible2(w.nvfp4)) {
-            if (p.k.w4a4) |*q| return q.rows2(p.s, w.nvfp4, x, p.m.s.q4_codes, p.m.s.q4_scales, p.m.s.q4_inv, out, rows);
+            if (p.k.w4a4) |*q| return q.rows2Sk(p.s, w.nvfp4, x, p.m.s.q4_codes, p.m.s.q4_scales, p.m.s.q4_inv, out, p.m.s.q4_sk, rows);
         }
         return p.project(w, x, out, rows);
     }
@@ -278,10 +278,10 @@ fn mlpW4a4(l: wts.Layer) ?[3]cuda.qmmf.Weight {
 
 /// Prompts or decode chains; bf16 logits of rows [head0, head0 + heads), or of each of several prompts' last row.
 pub fn forward(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, prompt: bool, head0: usize, heads: usize) !void {
-    return forwardEx(m, k, s, chains, prompt, head0, heads, false);
+    return forwardEx(m, k, s, chains, prompt, head0, heads, false, 0);
 }
 
-pub fn forwardEx(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, prompt: bool, head0: usize, heads: usize, skip_softcap: bool) !void {
+pub fn forwardEx(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, prompt: bool, head0: usize, heads: usize, skip_softcap: bool, fused_picks: u64) !void {
     var rows: usize = 0;
     var any_tree = false;
     for (chains) |ch| {
@@ -301,7 +301,7 @@ pub fn forwardEx(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const C
     try fmeta.uploadMeta(m, s, chains, rows, any_tree);
 
     // Single-chain/tree decode/verify (rows 1..16): replay slot-independent CUDA graph.
-    const use_graph = !prompt and !skip_softcap and chains.len == 1 and head0 == 0 and heads == rows and rows <= 16;
+    const use_graph = !prompt and !skip_softcap and fused_picks == 0 and chains.len == 1 and head0 == 0 and heads == rows and rows <= 16;
     if (use_graph) {
         const ch = chains[0];
         const g_slot = if (any_tree) &m.tree_graphs[rows] else &m.graphs[rows];
@@ -309,10 +309,10 @@ pub fn forwardEx(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const C
         if (g_slot.* == null or m.graph_taps != m.n_taps) {
             if (m.graph_taps != m.n_taps) m.clearGraphs();
             // Warm up once before capturing
-            try forwardBody(m, k, s, chains, rows, false, 0, rows, true, false, any_tree);
+            try forwardBody(m, k, s, chains, rows, false, 0, rows, true, false, 0, any_tree);
             try s.synchronize();
             try cuda.graph.beginCapture(s, .thread_local);
-            forwardBody(m, k, s, chains, rows, false, 0, rows, true, false, any_tree) catch |err| {
+            forwardBody(m, k, s, chains, rows, false, 0, rows, true, false, 0, any_tree) catch |err| {
                 if (cuda.graph.endCapture(s)) |g| {
                     var gg = g;
                     gg.deinit();
@@ -332,10 +332,10 @@ pub fn forwardEx(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const C
         return;
     }
 
-    try forwardBody(m, k, s, chains, rows, prompt, head0, heads, false, skip_softcap, any_tree);
+    try forwardBody(m, k, s, chains, rows, prompt, head0, heads, false, skip_softcap, fused_picks, any_tree);
 }
 
-fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, rows: usize, prompt: bool, head0: usize, heads: usize, graphed: bool, skip_softcap: bool, has_tree: bool) !void {
+fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, rows: usize, prompt: bool, head0: usize, heads: usize, graphed: bool, skip_softcap: bool, fused_picks: u64, has_tree: bool) !void {
     const p: Pass = .{ .m = m, .k = k, .s = s, .chains = chains, .rows = rows, .prompt = prompt, .graphed = graphed, .has_tree = has_tree };
     const x = m.s;
     const w = m.w;
@@ -400,7 +400,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         var at: [4]u64 = .{ q_raw, k_raw, v_raw, g_raw };
         if (use_qkvg) {
             if (!pre_q2) try k.w4a4.?.quantize2(s, x.x, c.hidden, c.hidden, rows, x.q4_codes, x.q4_scales, x.q4_inv);
-            try k.w4a4.?.rows2Pre(s, l.qkvg.?.nvfp4, x.q4_codes, x.q4_scales, x.q4_inv, l.qkvg.?.nvfp4.scale, x.wide, rows);
+            try k.w4a4.?.rows2PreSk(s, l.qkvg.?.nvfp4, x.q4_codes, x.q4_scales, x.q4_inv, l.qkvg.?.nvfp4.scale, x.wide, x.q4_sk, rows);
             ld = @splat(qkvg_w);
             at = .{ x.wide, x.wide + 2 * qw * 2, x.wide + (2 * qw + kvw) * 2, x.wide + qw * 2 };
         } else if (use_qg) {
@@ -501,7 +501,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             // prompt or >16 verify rows: gate|up + SwiGLU + row_amax (x.xs scratch) -> 1-pass two-term down
             if ((prompt or rows > 16) and k.down4 == .two and l.mlp_down == .nvfp4 and kern.W4a4.eligible2(l.mlp_down.nvfp4)) {
                 try k.w4a4.?.gateUp2RowsAmax(m.d, s, gu[0], gu[1], x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, rows);
-                try k.w4a4.?.rows2Amax(s, l.mlp_down.nvfp4, x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
+                try k.w4a4.?.rows2AmaxSk(s, l.mlp_down.nvfp4, x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, x.o, x.q4_sk, rows);
             } else {
                 try k.w4a4.?.gateUp2Rows(s, gu[0], gu[1], x.y, x.q4_codes, x.q4_scales, x.q4_inv, rows);
                 try p.mlpDown(l, rows);
@@ -551,6 +551,10 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(x.r + j * row_b, x.x + (end - 1) * row_b, row_b, s.handle), "cuMemcpyDtoDAsync");
         }
         hx = x.r;
+    }
+    if (fused_picks != 0 and k.mlp4 == .two and k.w4a4 != null and w.head == .nvfp4 and kern.W4a4.eligible2(w.head.nvfp4) and heads > 64) {
+        try k.w4a4.?.rows2ArgmaxSoftcap(s, w.head.nvfp4, hx, x.q4_codes, x.q4_scales, x.q4_inv, cfg.final_logit_softcapping, x.logits, fused_picks, heads);
+        return;
     }
     if (k.mlp4 == .two and k.w4a4 != null and w.head == .nvfp4 and kern.W4a4.eligible2(w.head.nvfp4)) {
         try k.w4a4.?.rows2(s, w.head.nvfp4, hx, x.q4_codes, x.q4_scales, x.q4_inv, x.logits, heads);
