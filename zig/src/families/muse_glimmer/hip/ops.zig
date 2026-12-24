@@ -48,7 +48,7 @@ pub const QkKvArgs = extern struct {
     table_ld: c_int,
     wrap: c_int,
     count: u32,
-    pad: c_int = 0,
+    rows: c_int = 0,
 };
 
 /// tf_mg_qk_kv_i8_wht's launch argument (text.hip QkKvI8Args).
@@ -168,7 +168,9 @@ pub const Ops = struct {
     /// `qk` with the normed k rows and the v rows written into the bf16 KV pages (tf_mg_kv_write_bf16's layout).
     pub fn qkKv(o: *const Ops, s: Stream, a: QkKvArgs, rows: usize) !void {
         if (rows == 0 or a.count == 0 or a.table_ld <= 0 or a.meta % 8 != 0 or a.tables % 4 != 0) return error.Invalid;
-        try go(o.qk_kv_fn, s, .{ .x = @intCast(rows), .y = q_heads + kv_heads }, head_dim, .{a});
+        var args = a;
+        args.rows = @intCast(rows);
+        try go(o.qk_kv_fn, s, .{ .x = @intCast((rows * (q_heads + kv_heads) + 3) / 4) }, head_dim, .{args});
     }
 
     /// `qk` with WHT-128 and symmetric INT8 K/V + per-key f32 scales written into the KV pages.

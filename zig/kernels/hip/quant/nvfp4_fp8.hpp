@@ -244,30 +244,33 @@ __device__ __forceinline__ void nv4_quant_x(const uint16_t* x, int ldx, int k, u
     }
 }
 
-// Single-pass per-256-K block BF16 -> E4M3 quantization: grid (k / 256, m), 64 threads (4 elems/thread).
+// Single-pass per-256-K block BF16 -> E4M3 quantization: grid (ceil(k / 512), m), 64 threads = 2 waves (0 LDS, 0 barriers).
 __device__ __forceinline__ void nv4_quant_x_blk256(const uint16_t* x, int ldx, int k, uint8_t* q, float* sc) {
-    const int blk = static_cast<int>(blockIdx.x);
+    const int nblk = k / kNv4Fp8Block;
+    const int blk = static_cast<int>(blockIdx.x) * 2 + static_cast<int>(threadIdx.x >> 5);
+    if (blk >= nblk) return;
     const int r = static_cast<int>(blockIdx.y);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int off = blk * kNv4Fp8Block + tid * 4;
-    const uint2 raw = *reinterpret_cast<const uint2*>(x + static_cast<long long>(r) * ldx + off);
-    const float v0 = nv4f_bf2f(static_cast<uint16_t>(raw.x & 0xffffu));
-    const float v1 = nv4f_bf2f(static_cast<uint16_t>(raw.x >> 16));
-    const float v2 = nv4f_bf2f(static_cast<uint16_t>(raw.y & 0xffffu));
-    const float v3 = nv4f_bf2f(static_cast<uint16_t>(raw.y >> 16));
-    float m = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int off = blk * kNv4Fp8Block + lane * 8;
+    const nv4f_u32x4 raw = *reinterpret_cast<const nv4f_u32x4*>(x + static_cast<long long>(r) * ldx + off);
+    float v[8];
+    float m = 0.f;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        v[2 * w] = nv4f_bf2f(static_cast<uint16_t>(raw[w] & 0xffffu));
+        v[2 * w + 1] = nv4f_bf2f(static_cast<uint16_t>(raw[w] >> 16));
+        m = fmaxf(m, fmaxf(fabsf(v[2 * w]), fabsf(v[2 * w + 1])));
+    }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
-    __shared__ float red[2];
-    if ((tid & 31) == 0) red[tid >> 5] = m;
-    __syncthreads();
-    m = fmaxf(red[0], red[1]);
     const float s = m > 0.f ? m / 448.f : 1.f;
     const float inv = 1.f / s;
-    if (tid == 0) sc[static_cast<long long>(blk) * gridDim.y + r] = s;
-    unsigned p = __builtin_amdgcn_cvt_pk_fp8_f32(v0 * inv, v1 * inv, 0, false);
-    p = __builtin_amdgcn_cvt_pk_fp8_f32(v2 * inv, v3 * inv, p, true);
-    *reinterpret_cast<uint32_t*>(q + static_cast<long long>(r) * k + off) = p;
+    if (lane == 0) sc[static_cast<long long>(blk) * gridDim.y + r] = s;
+    unsigned p0 = __builtin_amdgcn_cvt_pk_fp8_f32(v[0] * inv, v[1] * inv, 0, false);
+    p0 = __builtin_amdgcn_cvt_pk_fp8_f32(v[2] * inv, v[3] * inv, p0, true);
+    unsigned p1 = __builtin_amdgcn_cvt_pk_fp8_f32(v[4] * inv, v[5] * inv, 0, false);
+    p1 = __builtin_amdgcn_cvt_pk_fp8_f32(v[6] * inv, v[7] * inv, p1, true);
+    *reinterpret_cast<nv4f_u32x2*>(q + static_cast<long long>(r) * k + off) = nv4f_u32x2{p0, p1};
 }
 
 // 4-step 16-K WMMA on one 64-K record piece q: (0..15, 16..31, 128..143, 144..159), matching nv4_fp8_dtvb.
@@ -546,3 +549,4 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
 
 #include "quant/nvfp4_fp8_dtvb.hpp"
 #include "quant/nvfp4_fp8_w128.hpp"
+#include "quant/nvfp4_fp8_k256.hpp"
