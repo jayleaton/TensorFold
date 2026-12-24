@@ -161,6 +161,10 @@ pub const Hip = struct {
             s.reuse_failed = true;
             return 0;
         }
+        if (h.e.kv.wide_slot == slot) {
+            h.e.kv.wide_slot = null;
+            h.e.kv.wide_dirty = false;
+        }
         snap.restore(h.e.stream, &h.e.kv, slot, h.tapRing(slot), k) catch |err| {
             s.reuse_failed = true;
             s.reuse_error = err;
@@ -283,6 +287,7 @@ pub const Hip = struct {
         const h = of(ptr);
         const lane = try h.streams.get(@ptrCast(@alignCast(owner orelse return error.UnknownStream)));
         if (lane.len != at) return error.NotAtMark;
+        if (h.e.kv.wide_dirty and h.e.kv.wide_slot == lane.slot) try h.e.kv.flushWide(h.e.stream);
         return @ptrCast(try snap.save(h.gpa, &h.e.driver, h.e.stream, &h.e.kv, lane.slot, h.tapRing(lane.slot), at));
     }
 

@@ -64,7 +64,10 @@ pub const Engine = struct {
     arena: hip.Arena,
     drawer: serve.draw.Drawer,
     scratch: Scratch,
-    meta: hip.HostBuffer,
+    meta: [2]hip.HostBuffer,
+    meta_done: [2]hip.abi.Event = .{ null, null },
+    meta_used: [2]bool = .{ false, false },
+    meta_idx: u1 = 0,
     kv: kv.Kv,
     /// Whether `size` has made the scratch, the metadata buffer and the pages.
     sized: bool = false,
@@ -160,8 +163,17 @@ pub const Engine = struct {
         e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(chunk, o.window));
         errdefer e.scratch.buffer.free();
         _ = try Scratch.plan(chunk, o.window, &e.scratch);
-        e.meta = try hip.HostBuffer.alloc(&e.driver, metaBytes(chunk));
-        errdefer e.meta.free();
+        e.meta[0] = try hip.HostBuffer.alloc(&e.driver, metaBytes(chunk));
+        errdefer e.meta[0].free();
+        e.meta[1] = try hip.HostBuffer.alloc(&e.driver, metaBytes(chunk));
+        errdefer e.meta[1].free();
+        e.meta_done = .{ null, null };
+        e.meta_used = .{ false, false };
+        e.meta_idx = 0;
+        try check(&e.driver, e.driver.api.hipEventCreateWithFlags(&e.meta_done[0], hip.abi.event_disable_timing));
+        errdefer _ = e.driver.api.hipEventDestroy(e.meta_done[0]);
+        try check(&e.driver, e.driver.api.hipEventCreateWithFlags(&e.meta_done[1], hip.abi.event_disable_timing));
+        errdefer _ = e.driver.api.hipEventDestroy(e.meta_done[1]);
         e.cache_bytes = cache;
         e.cache_slots = o.cache_slots;
         e.kv = try kv.Kv.init(e.gpa, &e.driver, kv.Plan.of(o.window, chunk, round_rows, fit, pages));
@@ -195,7 +207,11 @@ pub const Engine = struct {
         e.graphs.deinit();
         if (e.sized) {
             e.kv.deinit(e.gpa);
-            e.meta.free();
+            for (e.meta_done) |ev| if (ev != null) {
+                _ = e.driver.api.hipEventDestroy(ev);
+            };
+            e.meta[1].free();
+            e.meta[0].free();
             e.scratch.buffer.free();
         }
         e.drawer.deinit();
@@ -302,9 +318,11 @@ pub const Engine = struct {
 
     /// The rows' ids, positions, table rows and verify groups to the device; the round's plan per layer kind.
     fn uploadMeta(e: *Engine, segments: []const Segment, rows: usize, prompt: bool) !void {
-        // the previous forward's copies read this host buffer: they finish before it is rewritten
-        try e.stream.synchronize();
-        const host = e.meta.slice(u8);
+        // Double-buffered pinned host staging: wait only on this slot's previous HtoD copy event, never draining GPU compute.
+        const idx = e.meta_idx;
+        e.meta_idx ^= 1;
+        if (e.meta_used[idx]) try check(&e.driver, e.driver.api.hipEventSynchronize(e.meta_done[idx]));
+        const host = e.meta[idx].slice(u8);
         const m = metaViews(host, e.chunk);
         var at: usize = 0;
         for (segments) |s| {
@@ -322,13 +340,19 @@ pub const Engine = struct {
         try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.pos), h + e.chunk * 4, rows * 4, e.stream.handle));
         try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.slot), h + e.chunk * 8, rows * 4, e.stream.handle));
         try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.meta), h + e.chunk * 12, rows * 8, e.stream.handle));
-        if (prompt) return;
+        if (prompt) {
+            try check(&e.driver, e.driver.api.hipEventRecord(e.meta_done[idx], e.stream.handle));
+            e.meta_used[idx] = true;
+            return;
+        }
         const n = try attn.buildGroups(m.rows[0..rows], m.groups);
         e.round = .{ .groups = @intCast(n), .verify = n < rows };
         e.round.chunks, e.round.supers = plan.plans(m.rows[0..rows]);
         e.round.split = rows * @max(e.round.chunks[0], e.round.chunks[1]) > Scratch.units(e.window);
         if (e.round.split) e.round.subs = try plan.splitRound(m.rows[0..rows], m.groups[0..n], Scratch.units(e.window), &e.round.parts);
         try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.groups), h + e.chunk * 20, n * 8, e.stream.handle));
+        try check(&e.driver, e.driver.api.hipEventRecord(e.meta_done[idx], e.stream.handle));
+        e.meta_used[idx] = true;
     }
 
     /// QK norms and RoPE into `qn` and layer `li`'s pages; a prompt chunk (`at`: its stream) into the wide ring.
@@ -558,21 +582,30 @@ pub const Engine = struct {
         try e.uploadMeta(segments, rows, prompt);
         const graph_ok = e.graphs_on and !hasSplice(segments) and (e.taps == null or e.taps.?.takePlan != null);
         if (prompt) {
-            // a prompt chunk's sliding layers run in the wide ring: the window before it in, the one it ends on back
+            // a prompt chunk's sliding layers stay in the wide ring across consecutive chunks; flushed lazily before decode, save, or re-stage
             const seg = segments[0];
             try e.kv.stage(e.stream, seg.slot, seg.p0);
-            errdefer e.kv.wide_slot = null;
+            errdefer {
+                e.kv.wide_slot = null;
+                e.kv.wide_dirty = false;
+            }
             // only full-chunk prompts capture so variable-length tails do not churn the graph cache
             if (graph_ok and rows == e.chunk) {
                 try e.runGraph(segments, rows, true, heads, seg.slot);
             } else {
                 try e.forwardBody(segments, rows, true, heads, seg.slot);
             }
-            try e.kv.unstage(e.stream, seg.slot, seg.p0 + rows);
-        } else if (graph_ok and !e.round.split) {
-            try e.runGraph(segments, rows, false, heads, 0);
+            e.kv.markWide(seg.slot, seg.p0 + rows);
         } else {
-            try e.forwardBody(segments, rows, false, heads, 0);
+            try e.kv.flushWide(e.stream);
+            for (segments) |seg| if (e.kv.wide_slot == seg.slot) {
+                e.kv.wide_slot = null;
+            };
+            if (graph_ok and !e.round.split) {
+                try e.runGraph(segments, rows, false, heads, 0);
+            } else {
+                try e.forwardBody(segments, rows, false, heads, 0);
+            }
         }
         return if (heads == 0) null else e.scratch.logits;
     }
