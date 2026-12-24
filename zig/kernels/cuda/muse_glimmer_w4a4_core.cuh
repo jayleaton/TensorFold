@@ -187,7 +187,7 @@ using Wide = Geo<128, 256, 1, 8, 3, 2>;
 using Narrow = Geo<128, 192, 1, 8, 4, 2>;
 using Decode = Geo<128, 128, 1, 8, 3, 2>;
 using Pair1 = Geo<128, 128, 1, 8, 4, 1, 1, true, true>;
-using Pair1Swi = Geo<128, 128, 1, 8, 3, 2, 1, true, true>;
+using Pair1Swi = Geo<128, 128, 1, 8, 4, 1, 1, true, true>;
 using Narrow2 = Geo<128, 192, 1, 8, 5, 1, 2>;
 using Pair2 = Geo<128, 128, 1, 8, 3, 1, 2, true, true>;
 // Decode and verify two-term tiles for 1 to 256 rows: the same sums in the same order as Narrow2 and Pair2.
@@ -199,7 +199,7 @@ using Dec2Out64 = Geo<64, 64, 2, 2, 4, 1, 2>;
 using Dec2Out64W = Geo<64, 128, 1, 8, 4, 1, 2>;
 using Dec2Out192 = Geo<192, 128, 3, 4, 5, 1, 2, true, false>;
 static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Decode::SMEM == 55344 && Pair1::SMEM == 36928 &&
-              Pair1Swi::SMEM == 55344 && Narrow2::SMEM == 80720 && Pair2::SMEM == 41520 && Pair2::THREADS == 288);
+              Pair1Swi::SMEM == 36928 && Narrow2::SMEM == 80720 && Pair2::SMEM == 41520 && Pair2::THREADS == 288);
 static_assert(Dec2Swi16::SMEM == 46144 && Dec2Swi64::SMEM == 36928 &&
               Dec2Swi256::SMEM == 92224 && Dec2Out16::SMEM == 27712 && Dec2Out64::SMEM == 27712 &&
               Dec2Out64W::SMEM == 36928 && Dec2Out192::SMEM == 92240 && Dec2Out192::THREADS == 416);

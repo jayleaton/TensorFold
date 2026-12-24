@@ -3,6 +3,7 @@
 #include "muse_glimmer_w4a4_core.cuh"
 #include "muse_glimmer_w4a4_head2.cuh"
 #include "muse_glimmer_w4a4_fsk.cuh"
+#include "muse_glimmer_w4a4_topk.cuh"
 
 // Static scale rows (the serving package\x27s input_scale, g = 1 / input_scale), laid out by put() for the GEMMs.
 extern "C" __global__ void __launch_bounds__(128)
@@ -251,7 +252,7 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Decode::THREADS, 1) tf_mg4_
 extern "C" __global__ void __launch_bounds__(tf_mg4::Pair1::THREADS, 2) tf_mg4_gemm_p1(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Pair1, tf_mg4::BF16>(TF_MG4_PASS);
 }
-extern "C" __global__ void __launch_bounds__(tf_mg4::Pair1Swi::THREADS, 1) tf_mg4_gemm_swiglu_p1(TF_MG4_ARGS) {
+extern "C" __global__ void __launch_bounds__(tf_mg4::Pair1Swi::THREADS, 2) tf_mg4_gemm_swiglu_p1(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Pair1Swi, tf_mg4::SWIGLU>(TF_MG4_PASS);
 }
 
@@ -410,6 +411,21 @@ TF_MG4_FSK(tf_mg4_gemm2_d16_fsk, Dec2Out16, 1)
 TF_MG4_FSK(tf_mg4_gemm2_d64_fsk, Dec2Out64, 1)
 TF_MG4_FSK(tf_mg4_gemm2_d192_fsk, Dec2Out192, 1)
 TF_MG4_FSK(tf_mg4_gemm2_fsk, Pair2, 2)
+TF_MG4_FSK(tf_mg4_gemm_p1_fsk, Pair1, 2)
+
+extern "C" __global__ void __launch_bounds__(tf_mg4::Pair1Topk::THREADS, 2)
+    tf_mg4_gemm_p1_topk16(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                          const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                          const uint8_t* __restrict__ ws, float alpha, float cap, float* __restrict__ pv,
+                          int* __restrict__ pi, int* __restrict__ pbad, int M, int N, int K, int n_chunks) {
+    tf_mg4::gemm_p1_topk16(codes, xs, inv, w, ws, alpha, cap, pv, pi, pbad, M, N, K, n_chunks);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+    tf_mg4_topk16_merge(const float* __restrict__ pv, const int* __restrict__ pi, const int* __restrict__ pbad,
+                        int n_chunks, float* __restrict__ vals, uint32_t* __restrict__ ids) {
+    tf_mg4::topk16_merge(pv, pi, pbad, n_chunks, vals, ids);
+}
 
 extern "C" __global__ void __launch_bounds__(256)
     tf_mg4_fixup_fsk(const float* __restrict__ partials, const float* __restrict__ inv, float alpha,

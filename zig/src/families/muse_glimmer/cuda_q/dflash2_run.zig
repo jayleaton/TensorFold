@@ -41,7 +41,7 @@ fn canW4a41(self: *const Drafter, w: cuda.qmmf.Weight, rows: usize) bool {
 fn project1(self: *const Drafter, w: wts.Proj, x_in: u64, out: u64, rows: usize) !void {
     if (w == .nvfp4 and canW4a41(self, w.nvfp4, rows)) {
         const ms = self.m.s;
-        return self.tk.w4a4.?.rows1(self.s, w.nvfp4, x_in, ms.q4_codes, ms.q4_scales, ms.q4_inv, out, rows);
+        return kern.W4a4.draft.rows1(&self.tk.w4a4.?, self.s, w.nvfp4, x_in, ms.q4_codes, ms.q4_scales, ms.q4_inv, out, rows);
     }
     try project(self, w, x_in, out, rows, true);
 }
@@ -224,14 +224,14 @@ fn flushAbsorb(self: *Drafter) !void {
     };
     if (abs_q1) {
         const ms = self.m.s;
-        try self.tk.w4a4.?.quantize1(self.s, self.hctx, self.cfg.hidden, self.cfg.hidden, rows, ms.q4_codes, ms.q4_scales, ms.q4_inv);
+        try kern.W4a4.draft.quantize1(&self.tk.w4a4.?, self.s, self.hctx, self.cfg.hidden, self.cfg.hidden, rows, ms.q4_codes, ms.q4_scales, ms.q4_inv);
     }
     for (0..self.cfg.layers) |i| {
         const L = &self.layers[i];
         if (abs_q1) {
             const ms = self.m.s;
             const kvw_w = L.kv.?.nvfp4;
-            try self.tk.w4a4.?.rows1Pre(self.s, kvw_w, ms.q4_codes, ms.q4_scales, ms.q4_inv, kvw_w.scale, self.kv_pack, rows);
+            try kern.W4a4.draft.rows1Pre(&self.tk.w4a4.?, self.s, kvw_w, ms.q4_codes, ms.q4_scales, ms.q4_inv, kvw_w.scale, self.kv_pack, rows);
         } else {
             if (rows <= 256) {
                 try projectMany(self, &.{ L.k, L.v }, self.hctx, &.{ self.k_abs, self.v_abs }, rows);
@@ -421,11 +421,11 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
                 canW4a41(self, L.q.nvfp4, rows) and canW4a41(self, L.k.nvfp4, rows) and canW4a41(self, L.v.nvfp4, rows))
             {
                 const ms = self.m.s;
-                const q4 = self.tk.w4a4.?;
-                try q4.quantize1(self.s, self.xc, L.q.nvfp4.k, L.q.nvfp4.k, rows, ms.q4_codes, ms.q4_scales, ms.q4_inv);
-                try q4.rows1Pre(self.s, L.q.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.q.nvfp4.scale, self.q_raw, rows);
-                try q4.rows1Pre(self.s, L.k.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.k.nvfp4.scale, self.k_raw, rows);
-                try q4.rows1Pre(self.s, L.v.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.v.nvfp4.scale, self.v_raw, rows);
+                const q4 = &self.tk.w4a4.?;
+                try kern.W4a4.draft.quantize1(q4, self.s, self.xc, L.q.nvfp4.k, L.q.nvfp4.k, rows, ms.q4_codes, ms.q4_scales, ms.q4_inv);
+                try kern.W4a4.draft.rows1Pre(q4, self.s, L.q.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.q.nvfp4.scale, self.q_raw, rows);
+                try kern.W4a4.draft.rows1Pre(q4, self.s, L.k.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.k.nvfp4.scale, self.k_raw, rows);
+                try kern.W4a4.draft.rows1Pre(q4, self.s, L.v.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.v.nvfp4.scale, self.v_raw, rows);
             } else if (rows > 32) {
                 try project1(self, L.q, self.xc, self.q_raw, rows);
                 try project1(self, L.k, self.xc, self.k_raw, rows);
@@ -471,7 +471,7 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
 
         if (rows > 32 and L.gate == .nvfp4 and L.up == .nvfp4 and canW4a41(self, L.gate.nvfp4, rows) and canW4a41(self, L.up.nvfp4, rows) and L.gate.nvfp4.n == L.up.nvfp4.n and L.gate.nvfp4.n % 128 == 0) {
             const ms = self.m.s;
-            try self.tk.w4a4.?.gateUp1(self.s, self.xc, L.gate.nvfp4, L.up.nvfp4, self.act, ms.q4_codes, ms.q4_scales, ms.q4_inv, rows);
+            try kern.W4a4.draft.gateUp1(&self.tk.w4a4.?, self.s, self.xc, L.gate.nvfp4, L.up.nvfp4, self.act, ms.q4_codes, ms.q4_scales, ms.q4_inv, rows);
         } else if (L.gate == .nvfp4 and L.up == .nvfp4 and canW4a4(self, L.gate.nvfp4, rows) and canW4a4(self, L.up.nvfp4, rows) and L.gate.nvfp4.n == L.up.nvfp4.n and L.gate.nvfp4.n % 128 == 0) {
             const ms = self.m.s;
             try self.tk.w4a4.?.gateUp2(self.s, self.xc, L.gate.nvfp4, L.up.nvfp4, self.act, ms.q4_codes, ms.q4_scales, ms.q4_inv, rows);
@@ -479,7 +479,10 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
             try projectMany(self, &.{ L.gate, L.up }, self.xc, &.{ self.mg, self.mu }, rows);
             try self.tk.act.swiglu(self.s, self.mg, self.inter, self.mu, self.inter, self.act, null, rows, self.inter);
         }
-        if (rows > 32) {
+        if (rows > 32 and L.down == .nvfp4 and canW4a41(self, L.down.nvfp4, rows)) {
+            const ms = self.m.s;
+            try kern.W4a4.draft.rows1Sk(&self.tk.w4a4.?, self.s, L.down.nvfp4, self.act, ms.q4_codes, ms.q4_scales, ms.q4_inv, self.y, ms.q4_sk, rows);
+        } else if (rows > 32) {
             try project1(self, L.down, self.act, self.y, rows);
         } else try project2(self, L.down, self.act, self.y, rows);
         try launchConv(self, self.y, L.mconv.base, self.yc, rows, 1);
@@ -511,33 +514,34 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
     try self.d.check(self.d.api.cuMemcpy2DAsync_v2(&cp_head, self.s.handle), "cuMemcpy2DAsync");
 
     // Target lm_head + draft softcap (when configured) -> top-16 + selector hidden projection
-    if (n1 > 30) {
-        try project1(self, self.m.w.head, self.tk_head, self.logits, n1);
-    } else try project(self, self.m.w.head, self.tk_head, self.logits, n1, false);
-    {
+    if (n1 > 30 and self.m.w.head == .nvfp4 and canW4a41(self, self.m.w.head.nvfp4, n1) and cfg.sel_top_k == 16) {
+        const ms = self.m.s;
+        try kern.W4a4.draft.rows1Topk16(&self.tk.w4a4.?, self.s, self.m.w.head.nvfp4, self.tk_head, ms.q4_codes, ms.q4_scales, ms.q4_inv, cfg.softcap orelse 0.0, self.logits, self.vals, self.top_ids, n1);
+    } else {
+        if (n1 > 30) {
+            try project1(self, self.m.w.head, self.tk_head, self.logits, n1);
+        } else try project(self, self.m.w.head, self.tk_head, self.logits, n1, false);
         if (cfg.softcap) |cap| try self.tk.act.softcap(self.s, self.logits, self.logits, n1, cfg.vocab, cap);
-        {
-            const ta: TopkArgs = .{ .rows = @intCast(n1), .vocab = @intCast(cfg.vocab), .k = @intCast(cfg.sel_top_k), .stride = @intCast(cfg.vocab) };
-            var a: cuda.Args = .{};
-            a.add(self.logits);
-            a.add(ta);
-            for ([_]u64{ self.topk_v, self.topk_i, self.topk_bad }) |v| a.add(v);
-            try cuda.launch.launch(self.dk.topk_part, .{ .grid = .{ .x = @intCast(n1), .y = dc.topk_chunks }, .block = .{ .x = 256 } }, self.s, &a);
-            var b: cuda.Args = .{};
-            for ([_]u64{ self.topk_v, self.topk_i, self.topk_bad }) |v| b.add(v);
-            b.add(ta);
-            b.add(self.vals);
-            b.add(self.top_ids);
-            try cuda.launch.launch(self.dk.topk_merge, .{ .grid = .{ .x = @intCast(n1) }, .block = .{ .x = 256 } }, self.s, &b);
-        }
-        try project(self, self.sel_proj, self.tk_sel, self.hid, n1, false);
-        if (self.tree_nodes > 0) {
-            var ea: cuda.Args = .{};
-            for ([_]u64{ self.ids, self.top_ids, self.hid, self.pred_cb_d, self.succ_cb_d, self.sel_edges }) |v| ea.add(v);
-            ea.add(int(draft_depth));
-            ea.add(int(block));
-            ea.add(int(cfg.vocab));
-            try cuda.launch.launch(self.dk.sel_edges, .{ .grid = .{ .x = @intCast(S), .y = @intCast(draft_depth) }, .block = .{ .x = 256 } }, self.s, &ea);
-        }
+        const ta: TopkArgs = .{ .rows = @intCast(n1), .vocab = @intCast(cfg.vocab), .k = @intCast(cfg.sel_top_k), .stride = @intCast(cfg.vocab) };
+        var a: cuda.Args = .{};
+        a.add(self.logits);
+        a.add(ta);
+        for ([_]u64{ self.topk_v, self.topk_i, self.topk_bad }) |v| a.add(v);
+        try cuda.launch.launch(self.dk.topk_part, .{ .grid = .{ .x = @intCast(n1), .y = dc.topk_chunks }, .block = .{ .x = 256 } }, self.s, &a);
+        var b: cuda.Args = .{};
+        for ([_]u64{ self.topk_v, self.topk_i, self.topk_bad }) |v| b.add(v);
+        b.add(ta);
+        b.add(self.vals);
+        b.add(self.top_ids);
+        try cuda.launch.launch(self.dk.topk_merge, .{ .grid = .{ .x = @intCast(n1) }, .block = .{ .x = 256 } }, self.s, &b);
+    }
+    try project(self, self.sel_proj, self.tk_sel, self.hid, n1, false);
+    if (self.tree_nodes > 0) {
+        var ea: cuda.Args = .{};
+        for ([_]u64{ self.ids, self.top_ids, self.hid, self.pred_cb_d, self.succ_cb_d, self.sel_edges }) |v| ea.add(v);
+        ea.add(int(draft_depth));
+        ea.add(int(block));
+        ea.add(int(cfg.vocab));
+        try cuda.launch.launch(self.dk.sel_edges, .{ .grid = .{ .x = @intCast(S), .y = @intCast(draft_depth) }, .block = .{ .x = 256 } }, self.s, &ea);
     }
 }
