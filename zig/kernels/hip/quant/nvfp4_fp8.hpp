@@ -545,3 +545,4 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
 }  // namespace tf
 
 #include "quant/nvfp4_fp8_dtvb.hpp"
+#include "quant/nvfp4_fp8_w128.hpp"
