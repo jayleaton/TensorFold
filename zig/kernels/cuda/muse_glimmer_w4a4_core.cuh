@@ -294,7 +294,10 @@ struct Mainloop {
             if (warp == PROD) {
                 for (int step = 0; step < steps; ++step) {
                     const int s = step % STAGES;
-                    if (step >= STAGES) mbar_wait(empty + s * 8, (step / STAGES - 1) & 1);
+                    if (step >= STAGES) {
+                        mbar_wait(empty + s * 8, (step / STAGES - 1) & 1);
+                        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+                    }
                     issue(s, step);
                 }
                 for (int step = steps > STAGES ? steps - STAGES : 0; step < steps; ++step)
@@ -312,9 +315,8 @@ struct Mainloop {
             for (int j = 0; j < NT; ++j)
 #pragma unroll
                 for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
-        for (int step = 0; step < steps; ++step) {
-            const int s = step % STAGES;
-            mbar_wait(full + s * 8, (step / STAGES) & 1);
+        auto consume = [&](int s, int phase) __attribute__((always_inline)) {
+            mbar_wait(full + s * 8, phase);
             const Stage& p = st[s];
 #pragma unroll
             for (int u = 0; u < KS; ++u) {
@@ -364,15 +366,36 @@ struct Mainloop {
                     }
                 }
             }
-            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
             __syncwarp();
             if (lane == 0) mbar_arrive(empty + s * 8);
-            if constexpr (!G::COPY) {
-                const int next = step + STAGES - 1;
-                if (warp == 0 && next < steps) {
-                    const int ns = next % STAGES;
-                    if (step >= 1) mbar_wait(empty + ns * 8, ((step - 1) / STAGES) & 1);
-                    issue(ns, next);
+        };
+#if TF_QMM_FRAG
+        constexpr bool UNROLL3 = G::COPY && STAGES == 3;
+#else
+        constexpr bool UNROLL3 = false;
+#endif
+        if constexpr (UNROLL3) {
+            int step = 0, phase = 0;
+            for (; step + 3 <= steps; step += 3) {
+                consume(0, phase);
+                consume(1, phase);
+                consume(2, phase);
+                phase ^= 1;
+            }
+            for (int s = 0; step < steps; ++step, ++s) consume(s, phase);
+        } else {
+            for (int step = 0; step < steps; ++step) {
+                consume(step % STAGES, (step / STAGES) & 1);
+                if constexpr (!G::COPY) {
+                    const int next = step + STAGES - 1;
+                    if (warp == 0 && next < steps) {
+                        const int ns = next % STAGES;
+                        if (step >= 1) {
+                            mbar_wait(empty + ns * 8, ((step - 1) / STAGES) & 1);
+                            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+                        }
+                        issue(ns, next);
+                    }
                 }
             }
         }
