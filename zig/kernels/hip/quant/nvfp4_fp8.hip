@@ -34,7 +34,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f32_b256(tf::rocm::N
 
 extern "C" __global__ __launch_bounds__(128, 4) void tf_nv4_f64_b256_w32(tf::rocm::Nv4Fp8Args a) {
 #if TF_DEVICE_WMMA_GFX12
-    tf::rocm::nv4_fp8_dtvb<2, 4, 1, 1, 2, false, true, false>(a);
+    tf::rocm::nv4_fp8_dtvb<2, 4, 1, 1, 2, false, true, true>(a);
 #endif
 }
 
@@ -58,7 +58,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f128_b256_w64(tf::ro
 
 extern "C" __global__ __launch_bounds__(128, 4) void tf_nv4_f64_w32(tf::rocm::Nv4Fp8Args a) {
 #if TF_DEVICE_WMMA_GFX12
-    tf::rocm::nv4_fp8_dtvb<2, 4, 1, 1, 2, false, false, false>(a);
+    tf::rocm::nv4_fp8_dtvb<2, 4, 1, 1, 2, false, false, true>(a);
 #endif
 }
 
@@ -194,9 +194,15 @@ extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f64_w128_b256(tf::ro
 #endif
 }
 
+extern "C" __global__ __launch_bounds__(576) void tf_nv4_f32_b144_18w(tf::rocm::Nv4Fp8Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf::rocm::nv4_fp8_ol64<9, 2, 9, 1, false, 4, false>(a);
+#endif
+}
+
 extern "C" __global__ __launch_bounds__(576) void tf_nv4_f96_b144_18w(tf::rocm::Nv4Fp8Args a) {
 #if TF_DEVICE_WMMA_GFX12
-    tf::rocm::nv4_fp8_b144_18w<4>(a);
+    tf::rocm::nv4_fp8_b144_18w<4, false>(a);
 #endif
 }
 
@@ -338,9 +344,27 @@ extern "C" __global__ __launch_bounds__(384, 2) void tf_nv4_f96_w128_12w_pair(tf
 #endif
 }
 
+extern "C" __global__ __launch_bounds__(512, 2) void tf_nv4_f64_w128_16w_b256(tf::rocm::Nv4Fp8Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf::rocm::nv4_fp8_ol64<8, 4, 4, 2, true, 4, false>(a);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(512, 2) void tf_nv4_f64_w128_16w(tf::rocm::Nv4Fp8Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf::rocm::nv4_fp8_ol64<8, 4, 4, 2, false, 4, false>(a);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(512, 2) void tf_nv4_f64_w128_16w_pair(tf::rocm::Nv4Fp8Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf::rocm::nv4_fp8_pair_ol64<4, 4, 4, 4, false>(a);
+#endif
+}
+
 extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f64_w128_pair(tf::rocm::Nv4Fp8Args a) {
 #if TF_DEVICE_WMMA_GFX12
-    tf::rocm::nv4_fp8_dtvb_w128<4, 2, 1, 4, true, 2, 4, false, true>(a);
+    tf::rocm::nv4_fp8_dtvb_w128<4, 2, 1, 4, true, 2>(a);
 #endif
 }
 

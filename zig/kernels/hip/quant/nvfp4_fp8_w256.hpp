@@ -40,12 +40,11 @@ __device__ __forceinline__ void nv4_fp8_w256x128_16w_rr(const Nv4Fp8Args& a) {
     const uint8_t* wptr = nullptr;
     int sdelta = 0;
     float cfold = 0.0f;
-    bool live_w = false;
     if constexpr (PAIR) {
         const int is_up = c >= 64 ? 1 : 0;
         const int ch = c & 63;
         const int t_load = bx * 4 + (ch >> 4);
-        live_w = t_load < a.tiles;
+        const bool live_w = t_load < a.tiles;
         const int c_in = ch & 15;
         const long long tile_bytes = static_cast<long long>(blocks) * kNv4Fp8Record;
         const uint8_t* rec = (is_up ? a.mem[1].pack : a.mem[0].pack)
@@ -55,7 +54,7 @@ __device__ __forceinline__ void nv4_fp8_w256x128_16w_rr(const Nv4Fp8Args& a) {
         cfold = live_w ? (1.0f / (is_up ? a.mem[1].cfold : a.mem[0].cfold)[t_load * 16 + c_in]) : 0.0f;
     } else {
         const int t_load = bx * 8 + (c >> 4);
-        live_w = t_load < a.tiles;
+        const bool live_w = t_load < a.tiles;
         const Nv4Fp8Tile wt = nv4f_tile(a, live_w ? t_load : 0);
         const int c_in = c & 15;
         wptr = wt.rec + c_in * 16 + hk * 256 + pc * 512;
@@ -76,16 +75,11 @@ __device__ __forceinline__ void nv4_fp8_w256x128_16w_rr(const Nv4Fp8Args& a) {
     nv4f_u32x4 rw;
     uint32_t rs = 0;
     auto wfetch_rel = [&](int rel) {
-        if (live_w) {
-            const int q_base = rel * 2;
-            const long long rb = static_cast<long long>(q_base >> 2) * kNv4Fp8Record;
-            const int sub = q_base & 3;
-            rw = nv4f_wload<NT>(wptr + rb + sub * 512);
-            rs = *reinterpret_cast<const uint16_t*>(wptr + rb + sdelta + sub * 2);
-        } else {
-            rw = nv4f_u32x4{0, 0, 0, 0};
-            rs = 0;
-        }
+        const int q_base = rel * 2;
+        const long long rb = static_cast<long long>(q_base >> 2) * kNv4Fp8Record;
+        const int sub = q_base & 3;
+        rw = nv4f_wload<NT>(wptr + rb + sub * 512);
+        rs = *reinterpret_cast<const uint16_t*>(wptr + rb + sdelta + sub * 2);
     };
     auto stash_pair = [&](int buf, int idx0, int idx1, unsigned w0, unsigned w1, float sc) {
         const Nv4Lut lut = nv4f_make_lut(sc);
@@ -120,34 +114,26 @@ __device__ __forceinline__ void nv4_fp8_w256x128_16w_rr(const Nv4Fp8Args& a) {
         if (1 < steps) wfetch_rel(1);
 
         if (live1) {
-            nv4f_i32x2 rx0 = *reinterpret_cast<const nv4f_i32x2*>(xrow0);
-            nv4f_i32x2 rx1 = *reinterpret_cast<const nv4f_i32x2*>(xrow1);
+            // Decouple L1-hot X loads from DRAM wfetch to avoid loadcnt FIFO serialization.
             auto run_step = [&](int rel, int buf) {
+                nv4f_i32x2 rx0[NK], rx1[NK];
 #pragma unroll
                 for (int kk = 0; kk < NK; ++kk) {
-                    nv4f_i32x2 rx0_nxt{}, rx1_nxt{};
-                    if constexpr (RX2) {
-                        const int off = (kk + 1 < NK) ? xoff(rel, kk + 1) : xoff(rel + 1, 0);
-                        rx0_nxt = *reinterpret_cast<const nv4f_i32x2*>(xrow0 + off);
-                        rx1_nxt = *reinterpret_cast<const nv4f_i32x2*>(xrow1 + off);
-                    }
-                    if (kk == 2) stash_pair(buf ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3f(rs & 0xffu) * cfold);
-                    else if (kk == 4) stash_pair(buf ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3f((rs >> 8) & 0xffu) * cfold);
+                    const int off = xoff(rel, kk);
+                    rx0[kk] = *reinterpret_cast<const nv4f_i32x2*>(xrow0 + off);
+                    rx1[kk] = *reinterpret_cast<const nv4f_i32x2*>(xrow1 + off);
+                }
+                stash_pair(buf ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3f(rs & 0xffu) * cfold);
+                stash_pair(buf ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3f((rs >> 8) & 0xffu) * cfold);
+                wfetch_rel(rel + 2);
+#pragma unroll
+                for (int kk = 0; kk < NK; ++kk) {
 #pragma unroll
                     for (int j = 0; j < TN; ++j) {
                         const nv4f_i32x2 b = __builtin_bit_cast(nv4f_i32x2, ws[buf][kk * SLICE + b_tile(j) * 32 + lane]);
-                        acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx0, b, acc[0][j]);
-                        acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx1, b, acc[1][j]);
+                        acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx0[kk], b, acc[0][j]);
+                        acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx1[kk], b, acc[1][j]);
                     }
-                    if constexpr (RX2) {
-                        rx0 = rx0_nxt;
-                        rx1 = rx1_nxt;
-                    } else {
-                        const int off = (kk + 1 < NK) ? xoff(rel, kk + 1) : xoff(rel + 1, 0);
-                        rx0 = *reinterpret_cast<const nv4f_i32x2*>(xrow0 + off);
-                        rx1 = *reinterpret_cast<const nv4f_i32x2*>(xrow1 + off);
-                    }
-                    if (kk == 4) wfetch_rel(rel + 2);
                 }
                 nv4f_lds_sync();
             };
@@ -165,20 +151,14 @@ __device__ __forceinline__ void nv4_fp8_w256x128_16w_rr(const Nv4Fp8Args& a) {
                 const bool hn = (s + t + 1 < steps);
                 const bool hw2 = (s + t + 2 < steps);
                 for (int kk = 0; kk < NK; ++kk) {
+                    const int off = xoff(t, kk);
+                    const nv4f_i32x2 rx0 = *reinterpret_cast<const nv4f_i32x2*>(xrow0 + off);
+                    const nv4f_i32x2 rx1 = *reinterpret_cast<const nv4f_i32x2*>(xrow1 + off);
 #pragma unroll
                     for (int j = 0; j < TN; ++j) {
                         const nv4f_i32x2 b = __builtin_bit_cast(nv4f_i32x2, ws[buf][kk * SLICE + b_tile(j) * 32 + lane]);
                         acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx0, b, acc[0][j]);
                         acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx1, b, acc[1][j]);
-                    }
-                    if (kk + 1 < NK) {
-                        const int off = xoff(t, kk + 1);
-                        rx0 = *reinterpret_cast<const nv4f_i32x2*>(xrow0 + off);
-                        rx1 = *reinterpret_cast<const nv4f_i32x2*>(xrow1 + off);
-                    } else if (hn) {
-                        const int off = xoff(t + 1, 0);
-                        rx0 = *reinterpret_cast<const nv4f_i32x2*>(xrow0 + off);
-                        rx1 = *reinterpret_cast<const nv4f_i32x2*>(xrow1 + off);
                     }
                 }
                 if (hn) {
@@ -189,20 +169,22 @@ __device__ __forceinline__ void nv4_fp8_w256x128_16w_rr(const Nv4Fp8Args& a) {
                 }
             }
         } else if (live0) {
-            nv4f_i32x2 rx0 = *reinterpret_cast<const nv4f_i32x2*>(xrow0);
             auto run_step = [&](int rel, int buf) {
+                nv4f_i32x2 rx0[NK];
 #pragma unroll
                 for (int kk = 0; kk < NK; ++kk) {
-                    const nv4f_i32x2 rx0_nxt = *reinterpret_cast<const nv4f_i32x2*>(xrow0 + ((kk + 1 < NK) ? xoff(rel, kk + 1) : xoff(rel + 1, 0)));
-                    if (kk == 2) stash_pair(buf ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3f(rs & 0xffu) * cfold);
-                    else if (kk == 4) stash_pair(buf ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3f((rs >> 8) & 0xffu) * cfold);
+                    rx0[kk] = *reinterpret_cast<const nv4f_i32x2*>(xrow0 + xoff(rel, kk));
+                }
+                stash_pair(buf ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3f(rs & 0xffu) * cfold);
+                stash_pair(buf ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3f((rs >> 8) & 0xffu) * cfold);
+                wfetch_rel(rel + 2);
+#pragma unroll
+                for (int kk = 0; kk < NK; ++kk) {
 #pragma unroll
                     for (int j = 0; j < TN; ++j) {
                         const nv4f_i32x2 b = __builtin_bit_cast(nv4f_i32x2, ws[buf][kk * SLICE + b_tile(j) * 32 + lane]);
-                        acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx0, b, acc[0][j]);
+                        acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx0[kk], b, acc[0][j]);
                     }
-                    rx0 = rx0_nxt;
-                    if (kk == 4) wfetch_rel(rel + 2);
                 }
                 nv4f_lds_sync();
             };
@@ -219,13 +201,12 @@ __device__ __forceinline__ void nv4_fp8_w256x128_16w_rr(const Nv4Fp8Args& a) {
                 const bool hn = (s + t + 1 < steps);
                 const bool hw2 = (s + t + 2 < steps);
                 for (int kk = 0; kk < NK; ++kk) {
+                    const nv4f_i32x2 rx0 = *reinterpret_cast<const nv4f_i32x2*>(xrow0 + xoff(t, kk));
 #pragma unroll
                     for (int j = 0; j < TN; ++j) {
                         const nv4f_i32x2 b = __builtin_bit_cast(nv4f_i32x2, ws[buf][kk * SLICE + b_tile(j) * 32 + lane]);
                         acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx0, b, acc[0][j]);
                     }
-                    if (kk + 1 < NK) rx0 = *reinterpret_cast<const nv4f_i32x2*>(xrow0 + xoff(t, kk + 1));
-                    else if (hn) rx0 = *reinterpret_cast<const nv4f_i32x2*>(xrow0 + xoff(t + 1, 0));
                 }
                 if (hn) {
                     stash_pair(buf ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3f(rs & 0xffu) * cfold);
