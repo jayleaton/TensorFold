@@ -125,6 +125,18 @@ __device__ __forceinline__ uint32_t shared_of(const void* p) {
     return static_cast<uint32_t>(d);
 }
 
+__device__ __forceinline__ uint32_t fresh_tid() {
+    uint32_t t;
+    asm volatile("mov.u32 %0, %%tid.x;\n" : "=r"(t));
+    return t;
+}
+
+__device__ __forceinline__ uint32_t fresh_ctaid() {
+    uint32_t b;
+    asm volatile("mov.u32 %0, %%ctaid.x;\n" : "=r"(b));
+    return b;
+}
+
 enum Out : int { BF16 = 0, SWIGLU = 1, SWIGLU_Q2 = 2 };
 
 // Row `row` block `blk` in gemm tiles: [M/128][K/64][128][32] codes (swizzled) and [..][4] scales.
@@ -412,23 +424,14 @@ struct Mainloop {
     }
 };
 
-// y = bf16(alpha * inv[row] * rows x w^T), or SWIGLU's bf16(silu(gate) * up) as tf_swiglu_rows; K % (64 KS) == 0.
-template <class G, int OUT, bool B1 = false, bool AMAX = false>
-__device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
-                                     const float* __restrict__ inv, const uint32_t* __restrict__ w,
-                                     const uint8_t* __restrict__ ws, float alpha, const uint32_t* __restrict__ w2,
-                                     const uint8_t* __restrict__ ws2, float alpha2, __nv_bfloat16* __restrict__ out,
-                                     int M, int N, int K, int group, uint32_t* __restrict__ row_amax = nullptr) {
-    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, MT = G::MT, NT = G::NT, NB = G::NB;
-    static_assert(OUT != SWIGLU || NT % 2 == 0, "SwiGLU pairs half a warp's fragments with the other half");
-    static_assert(!AMAX || (WM == 1 && OUT == SWIGLU), "AMAX assumes 1xWN SwiGLU tile");
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+// Shared BF16 / SwiGLU / AMAX epilogue for tile accumulators.
+template <class G, int OUT, bool AMAX = false>
+__device__ __forceinline__ void gemm_epilogue(const float (&acc)[G::MT][G::NT][4], const float* __restrict__ inv,
+                                              float alpha, float alpha2, __nv_bfloat16* __restrict__ out, int M, int N,
+                                              int m0, int n0, uint32_t* __restrict__ row_amax) {
+    constexpr int BM = G::BM, WM = G::WM, MT = G::MT, NT = G::NT, NB = G::NB;
+    const int tid = static_cast<int>(fresh_tid()), lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
     const int wm = warp / G::WN, wn = warp % G::WN;
-    constexpr int TN = OUT == SWIGLU ? BN / 2 : BN;
-    const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, BM, TN, group);
-    const int m0 = at.x, n0 = at.y;
-    float acc[MT][NT][4];
-    if (!Mainloop<G, OUT, B1>::run(Operands{codes, xs, w, ws, w2, ws2, M, N, K}, m0, n0, acc)) return;
     if constexpr (!AMAX) tf_common::pdl_launch();
     extern __shared__ __align__(128) unsigned char smem_raw[];
     uint32_t* s_max = nullptr;
@@ -482,7 +485,6 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
         }
     if constexpr (AMAX) {
         asm volatile("bar.sync 1, 256;\n" ::: "memory");
-        const int tid = threadIdx.x;
         if (tid < BM && m0 + tid < M) {
             uint32_t m = s_max[tid];
 #pragma unroll
@@ -496,78 +498,22 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
     }
 }
 
-// SwiGLU epilogue quantized directly into Pair2 (rt, kg) two-term NVFP4 tiles (hi + lo) under static scale g_out.
-template <class G, bool B1 = false>
-__device__ __forceinline__ void gemm_swiglu_q2(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
-                                               const float* __restrict__ inv, const uint32_t* __restrict__ w,
-                                               const uint8_t* __restrict__ ws, float alpha,
-                                               const uint32_t* __restrict__ w2, const uint8_t* __restrict__ ws2,
-                                               float alpha2, uint8_t* __restrict__ codes_out,
-                                               uint8_t* __restrict__ scales_out, float g_out, int M, int N, int K,
-                                               int group) {
-    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, WN = G::WN, MT = G::MT, NT = G::NT, NB = G::NB;
-    static_assert(BM == 128 && BN == 128 && WM == 1 && WN == 8 && NT == 2 && NB == 2, "SWIGLU_Q2 targets Pair2");
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
-    constexpr int TN = BN / 2;
+// y = bf16(alpha * inv[row] * rows x w^T), or SWIGLU's bf16(silu(gate) * up) as tf_swiglu_rows; K % (64 KS) == 0.
+template <class G, int OUT, bool B1 = false, bool AMAX = false>
+__device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                     const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                     const uint8_t* __restrict__ ws, float alpha, const uint32_t* __restrict__ w2,
+                                     const uint8_t* __restrict__ ws2, float alpha2, __nv_bfloat16* __restrict__ out,
+                                     int M, int N, int K, int group, uint32_t* __restrict__ row_amax = nullptr) {
+    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, MT = G::MT, NT = G::NT;
+    static_assert(OUT != SWIGLU || NT % 2 == 0, "SwiGLU pairs half a warp's fragments with the other half");
+    static_assert(!AMAX || (WM == 1 && OUT == SWIGLU), "AMAX assumes 1xWN SwiGLU tile");
+    constexpr int TN = OUT == SWIGLU ? BN / 2 : BN;
     const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, BM, TN, group);
-    const int m0 = at.x, n0 = at.y;
     float acc[MT][NT][4];
-    if (!Mainloop<G, SWIGLU_Q2, B1>::run(Operands{codes, xs, w, ws, w2, ws2, M, N, K}, m0, n0, acc)) return;
-    asm volatile("bar.sync 1, 256;\n" ::: "memory");
-    extern __shared__ __align__(128) unsigned char smem_raw[];
-    uint32_t (*s_bf16)[36] = reinterpret_cast<uint32_t (*)[36]>(smem_raw);
-    const int col_base = (G::template frag<SWIGLU_Q2>(warp, 0) % (NB * 4)) * 4 + t;
-#pragma unroll
-    for (int i = 0; i < MT; ++i) {
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int r_loc = i * 16 + g + h * 8;
-            const int row = m0 + r_loc;
-            uint32_t out2 = 0u;
-            if (row < M && n0 + col_base * 2 < N) {
-                const float iv = inv ? inv[row] : 1.0f;
-                float v[2];
-#pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                    const float gt = __bfloat162float(__float2bfloat16_rn(acc[i][0][2 * h + e] * alpha * iv));
-                    const float u = __bfloat162float(__float2bfloat16_rn(acc[i][1][2 * h + e] * alpha2 * iv));
-                    v[e] = __fmul_rn(__fmul_rn(gt, tf_common::sigmoid_rn(gt)), u);
-                }
-                const __nv_bfloat162 b2 = __floats2bfloat162_rn(v[0], v[1]);
-                out2 = *reinterpret_cast<const uint32_t*>(&b2);
-            }
-            s_bf16[r_loc][col_base] = out2;
-        }
-    }
-    asm volatile("bar.sync 1, 256;\n" ::: "memory");
-    const int rt = m0 >> 7, kg = n0 >> 6, kg_total = N >> 6;
-    const size_t tile_hi = (static_cast<size_t>(rt) * (2 * kg_total) + 2 * kg) * 128;
-    const size_t tile_lo = tile_hi + 128;
-#pragma unroll
-    for (int rep = 0; rep < 2; ++rep) {
-        const int b = tid + rep * 256;
-        const int r_loc = b >> 2, c = b & 3;
-        const int row = m0 + r_loc;
-        const int ch = mma4::chunk<mma4::A4>(r_loc, c >> 1);
-        const int word_idx = ch * 2 + (c & 1);
-        uint2 q0 = make_uint2(0u, 0u), q1 = make_uint2(0u, 0u);
-        uint32_t sf0 = 0u, sf1 = 0u;
-        if (row < M) {
-            float f[16];
-            const uint4* p4 = reinterpret_cast<const uint4*>(&s_bf16[r_loc][c * 8]);
-            unpack8(p4[0], *reinterpret_cast<float (*)[8]>(f));
-            unpack8(p4[1], *reinterpret_cast<float (*)[8]>(f + 8));
-            sf0 = block4f<true>(f, g_out, q0);
-            sf1 = block4f<false>(f, g_out, q1);
-        }
-        const size_t base_hi = tile_hi + r_loc;
-        const size_t base_lo = tile_lo + r_loc;
-        reinterpret_cast<uint2*>(codes_out + base_hi * 32)[word_idx] = q0;
-        scales_out[base_hi * 4 + c] = static_cast<uint8_t>(sf0);
-        reinterpret_cast<uint2*>(codes_out + base_lo * 32)[word_idx] = q1;
-        scales_out[base_lo * 4 + c] = static_cast<uint8_t>(sf1);
-    }
-    tf_common::pdl_launch();
+    if (!Mainloop<G, OUT, B1>::run(Operands{codes, xs, w, ws, w2, ws2, M, N, K}, at.x, at.y, acc)) return;
+    const int2 at2 = qmm_frag::tile_of(static_cast<int>(fresh_ctaid()), M, N, BM, TN, group);
+    gemm_epilogue<G, OUT, AMAX>(acc, inv, alpha, alpha2, out, M, N, at2.x, at2.y, row_amax);
 }
 
 __device__ __forceinline__ void load8w(const float* __restrict__ w, float (&v)[8]) {

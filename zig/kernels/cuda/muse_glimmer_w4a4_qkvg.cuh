@@ -2,7 +2,7 @@
 #pragma once
 
 #include "muse_glimmer_kv8_fp8.cuh"
-#include "muse_glimmer_w4a4_core.cuh"
+#include "muse_glimmer_w4a4_pair2.cuh"
 
 namespace tf_mg4 {
 
@@ -33,34 +33,23 @@ __device__ __forceinline__ void gemm2_qkvg(const uint8_t* __restrict__ codes, co
     constexpr int BM = G::BM, BN = G::BN, MT = G::MT, NT = G::NT, NB = G::NB;
     constexpr int D = 128;
     const int N = (2 * H + 2 * HK) * D;
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
-    const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, BM, BN, group);
-    const int m0 = at.x, n0 = at.y;
     float acc[MT][NT][4];
+    int tid, m0, n0;
+#if TF_QMM_FRAG
+    if (!run_pair2_snake<G, BF16>(Operands{codes, xs, w, ws, nullptr, nullptr, M, N, K}, group, acc)) return;
+    tid = static_cast<int>(fresh_tid());
+    const int2 at = tile_of_snake(static_cast<int>(fresh_ctaid()), M, N, BM, BN, group);
+    m0 = at.x;
+    n0 = at.y;
+#else
+    tid = threadIdx.x;
+    const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, BM, BN, group);
+    m0 = at.x;
+    n0 = at.y;
     if (!Mainloop<G, BF16, B1>::run(Operands{codes, xs, w, ws, nullptr, nullptr, M, N, K}, m0, n0, acc)) return;
-
+#endif
+    const int lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
     const int n_tile = n0 >> 7;
-    if (n_tile >= H && n_tile < 2 * H) {
-        const int g_n0 = (n_tile - H) * D;
-        const int gate_ld = H * D;
-#pragma unroll
-        for (int i = 0; i < MT; ++i)
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int row = m0 + i * 16 + g + h * 8;
-                if (row >= M) continue;
-                const float iv = inv ? inv[row] : 1.0f;
-#pragma unroll
-                for (int j = 0; j < NT; ++j) {
-                    const int col = g_n0 + (G::template frag<BF16>(warp, j) % (NB * 8)) * 8 + t * 2;
-                    const __nv_bfloat162 out2 =
-                        __floats2bfloat162_rn(acc[i][j][2 * h] * alpha * iv, acc[i][j][2 * h + 1] * alpha * iv);
-                    *reinterpret_cast<__nv_bfloat162*>(gate_out + static_cast<size_t>(row) * gate_ld + col) = out2;
-                }
-            }
-        tf_common::pdl_launch();
-        return;
-    }
 
     asm volatile("bar.sync 1, 256;\n" ::: "memory");
     extern __shared__ __align__(128) unsigned char smem_raw[];
@@ -85,6 +74,22 @@ __device__ __forceinline__ void gemm2_qkvg(const uint8_t* __restrict__ codes, co
             }
         }
     asm volatile("bar.sync 1, 256;\n" ::: "memory");
+
+    if (n_tile >= H && n_tile < 2 * H) {
+        const int g_n0 = (n_tile - H) * D;
+        const int gate_ld = H * D;
+        const int r_off = tid >> 4, c4 = tid & 15;
+#pragma unroll
+        for (int rr = 0; rr < 128; rr += 16) {
+            const int r_loc = rr + r_off, row = m0 + r_loc;
+            if (row < M) {
+                *reinterpret_cast<uint4*>(gate_out + static_cast<size_t>(row) * gate_ld + g_n0 + c4 * 8) =
+                    *reinterpret_cast<const uint4*>(&s_bf16[r_loc][c4 * 4]);
+            }
+        }
+        tf_common::pdl_launch();
+        return;
+    }
 
     const bool is_q = n_tile < H;
     const bool is_k = (n_tile >= 2 * H) && (n_tile < 2 * H + HK);

@@ -207,16 +207,19 @@ wattn_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restric
 
         const uint32_t ks_u32 = sbase + static_cast<uint32_t>((2 * slot) * WATTN_TILE_U4 * 16);
         float sf[8][4];
+        uint32_t b_cur[4];
+        fp8_ldmatrix4_u32(b_cur, ks_u32 + k_off_base + static_cast<uint32_t>((mt & 1) ^ k_row_sw) * 16u);
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const uint32_t col_off = static_cast<uint32_t>((2 * k + (mt & 1)) ^ k_row_sw) * 16u;
-            uint32_t b_cur[4];
-            fp8_ldmatrix4_u32(b_cur, ks_u32 + k_off_base + col_off);
+            const uint32_t ncol_off = static_cast<uint32_t>((2 * (k + 1) + (mt & 1)) ^ k_row_sw) * 16u;
 #pragma unroll
             for (int n = 0; n < 8; n += 2) {
                 uint32_t b_nxt[4];
                 if (n + 2 < 8)
                     fp8_ldmatrix4_u32(b_nxt, ks_u32 + k_off_base + static_cast<uint32_t>((n + 2) * 1024) + col_off);
+                else if (k + 1 < 4)
+                    fp8_ldmatrix4_u32(b_nxt, ks_u32 + k_off_base + ncol_off);
                 if (k == 0) {
                     mma_e4m3_0(sf[n], qa[0], b_cur[0], b_cur[1]);
                     mma_e4m3_0(sf[n + 1], qa[0], b_cur[2], b_cur[3]);
@@ -224,7 +227,7 @@ wattn_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restric
                     mma_e4m3(sf[n], qa[k], b_cur[0], b_cur[1]);
                     mma_e4m3(sf[n + 1], qa[k], b_cur[2], b_cur[3]);
                 }
-                if (n + 2 < 8) {
+                if (n + 2 < 8 || k + 1 < 4) {
                     b_cur[0] = b_nxt[0];
                     b_cur[1] = b_nxt[1];
                     b_cur[2] = b_nxt[2];
@@ -281,22 +284,25 @@ wattn_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restric
         }
         l0 = __fmaf_rn(l0, a0, quad_sum(p0s));
         l1 = __fmaf_rn(l1, a1, quad_sum(p1s));
+        const uint4* vts = smem + (2 * slot + 1) * WATTN_TILE_U4 + lane;
+        uint4 vb_cur = vts[0];
         if (__any_sync(0xffffffffu, a0 != 1.0f || a1 != 1.0f)) {
 #pragma unroll
             for (int i = 0; i < 64; ++i)
                 o[i / 8][(i / 4) % 2][i % 4] = __fmul_rn(o[i / 8][(i / 4) % 2][i % 4], (i & 3) < 2 ? a0 : a1);
         }
-        const uint4* vts = smem + (2 * slot + 1) * WATTN_TILE_U4 + lane;
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            uint4 b_cur = vts[j * 32];
 #pragma unroll
             for (int c = 0; c < 8; ++c) {
-                uint4 b_nxt;
-                if (c + 1 < 8) b_nxt = vts[(2 * (c + 1) + j) * 32];
-                mma_e4m3(o[c][0], pa[j], b_cur.x, b_cur.y);
-                mma_e4m3(o[c][1], pa[j], b_cur.z, b_cur.w);
-                if (c + 1 < 8) b_cur = b_nxt;
+                uint4 vb_nxt;
+                if (c + 1 < 8)
+                    vb_nxt = vts[(2 * (c + 1) + j) * 32];
+                else if (j + 1 < 2)
+                    vb_nxt = vts[(j + 1) * 32];
+                mma_e4m3(o[c][0], pa[j], vb_cur.x, vb_cur.y);
+                mma_e4m3(o[c][1], pa[j], vb_cur.z, vb_cur.w);
+                if (c + 1 < 8 || j + 1 < 2) vb_cur = vb_nxt;
             }
         }
         if (ti + 2 < ntiles) {
