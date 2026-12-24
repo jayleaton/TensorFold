@@ -45,6 +45,8 @@ const mg_prefill_traps = [_]Row{
     affineTrap("tf_mg_pre_swiglu_bf16_tall", 512),
     affineTrap("tf_mg_pre_gemm_i8", 512),
     affineTrap("tf_mg_pre_swiglu_i8", 512),
+    affineTrap("tf_mg_pre_gemm_i8_w128", 512),
+    affineTrap("tf_mg_pre_swiglu_i8_w128", 512),
     affineTrap("tf_mg_pre_quant_i8_128", 256),
 };
 
@@ -151,6 +153,8 @@ pub const unserved = [_][]const u8{
     mg_prefill_traps[7].symbol,
     mg_prefill_traps[8].symbol,
     mg_prefill_traps[9].symbol,
+    mg_prefill_traps[10].symbol,
+    mg_prefill_traps[11].symbol,
     "tf_tfq6_moe_prep_gu_a8",
     "tf_tfq6_moe_gu_a8_wmma_fused",
     "tf_tfq6_moe_down_a8_wmma_fused",

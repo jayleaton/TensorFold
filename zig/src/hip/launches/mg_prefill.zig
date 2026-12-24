@@ -65,7 +65,7 @@ pub const k_i8_group: c_int = 128;
 pub const k_record: c_int = 256;
 
 /// Which arm and epilogue a launch runs; the default is the exact arm, and FP8/I8 are reached only by asking for them.
-pub const Mode = struct { pair: bool = false, fp8: bool = false, i8: bool = false, tall: bool = false };
+pub const Mode = struct { pair: bool = false, fp8: bool = false, i8: bool = false, w128: bool = false, tall: bool = false };
 
 /// The modes of the exact launchers `gemm` and `swiglu`, below `tall_from` rows.
 pub const gemm_mode: Mode = .{};
@@ -78,7 +78,10 @@ pub fn exactMode(pair: bool, m: c_int) Mode {
 
 /// The symbol a mode launches, which `Kernels.load` resolves it from.
 pub fn symbol(mode: Mode) [:0]const u8 {
-    if (mode.i8) return if (mode.pair) "tf_mg_pre_swiglu_i8" else "tf_mg_pre_gemm_i8";
+    if (mode.i8) {
+        if (mode.w128) return if (mode.pair) "tf_mg_pre_swiglu_i8_w128" else "tf_mg_pre_gemm_i8_w128";
+        return if (mode.pair) "tf_mg_pre_swiglu_i8" else "tf_mg_pre_gemm_i8";
+    }
     if (mode.fp8) return if (mode.pair) "tf_mg_pre_swiglu_fp8" else "tf_mg_pre_gemm_fp8";
     if (mode.tall) return if (mode.pair) "tf_mg_pre_swiglu_bf16_tall" else "tf_mg_pre_gemm_bf16_tall";
     return if (mode.pair) "tf_mg_pre_swiglu_bf16" else "tf_mg_pre_gemm_bf16";
@@ -110,6 +113,7 @@ pub const Refusal = error{
 pub fn validate(a: Args, mode: Mode) Refusal!void {
     if (mode.fp8 and mode.tall) return error.Fp8Tall;
     if (mode.i8 and (mode.fp8 or mode.tall)) return error.I8Conflict;
+    if (mode.w128 and !mode.i8) return error.I8Conflict;
     if (a.m < 1) return error.RowsBelowOne;
     if (a.n < block_n or @rem(a.n, block_n) != 0) return error.ColumnsNotTiles;
     if (a.k < k_step or @rem(a.k, k_step) != 0) return error.KNotSteps;
@@ -159,6 +163,8 @@ pub const Kernels = struct {
     quant_rows: Function,
     gemm_i8: Function,
     swiglu_i8: Function,
+    gemm_i8_w128: Function,
+    swiglu_i8_w128: Function,
     quant_i8_128: Function,
     /// Built for a gfx12 chip; elsewhere every symbol has an empty body and each launch is refused.
     gfx12: bool,
@@ -176,6 +182,8 @@ pub const Kernels = struct {
             .quant_rows = try mod.function("tf_mg_pre_quant_rows"),
             .gemm_i8 = try mod.function(symbol(.{ .i8 = true })),
             .swiglu_i8 = try mod.function(symbol(.{ .pair = true, .i8 = true })),
+            .gemm_i8_w128 = try mod.function(symbol(.{ .i8 = true, .w128 = true })),
+            .swiglu_i8_w128 = try mod.function(symbol(.{ .pair = true, .i8 = true, .w128 = true })),
             .quant_i8_128 = try mod.function("tf_mg_pre_quant_i8_128"),
             .gfx12 = chip.matrix == .wmma12,
         };
@@ -183,7 +191,10 @@ pub const Kernels = struct {
 
     /// The function `symbol(mode)` loaded as.
     pub fn function(k: *const Kernels, mode: Mode) Function {
-        if (mode.i8) return if (mode.pair) k.swiglu_i8 else k.gemm_i8;
+        if (mode.i8) {
+            if (mode.w128) return if (mode.pair) k.swiglu_i8_w128 else k.gemm_i8_w128;
+            return if (mode.pair) k.swiglu_i8 else k.gemm_i8;
+        }
         if (mode.fp8) return if (mode.pair) k.swiglu_fp8 else k.gemm_fp8;
         if (mode.tall) return if (mode.pair) k.swiglu_tall else k.gemm_tall;
         return if (mode.pair) k.swiglu_bf16 else k.gemm_bf16;
@@ -219,6 +230,16 @@ pub const Kernels = struct {
     /// W4A8 INT8 arm: `swiglu` on `quantI8_128`'s G=128 int8 activations and column scales (`Seg.c`).
     pub fn swigluI8(k: *const Kernels, r: *const runtime.Runtime, a: Args, s: abi.Stream) (Refusal || Error)!void {
         return k.with(r, k.swiglu_i8, a, .{ .pair = true, .i8 = true }, s);
+    }
+
+    /// W4A8 INT8 per-G128 arm: `gemm` on `quantI8_128`'s activations and per-group weight scales `Seg.c` `[k/128, n]`.
+    pub fn gemmI8W128(k: *const Kernels, r: *const runtime.Runtime, a: Args, s: abi.Stream) (Refusal || Error)!void {
+        return k.with(r, k.gemm_i8_w128, a, .{ .i8 = true, .w128 = true }, s);
+    }
+
+    /// W4A8 INT8 per-G128 arm: `swiglu` on `quantI8_128`'s activations and per-group weight scales `Seg.c` `[k/128, n]`.
+    pub fn swigluI8W128(k: *const Kernels, r: *const runtime.Runtime, a: Args, s: abi.Stream) (Refusal || Error)!void {
+        return k.with(r, k.swiglu_i8_w128, a, .{ .pair = true, .i8 = true, .w128 = true }, s);
     }
 
     /// Opt-in, lossy: rows of bf16 `x` (m, ldx) to e4m3 `q` (m, kdim) and fp32 `sc` (m), sc = amax / 448.
@@ -357,6 +378,8 @@ test "mg_prefill's default path reaches only the exact symbols; FP8 takes an exp
     k.swiglu_tall.handle = @ptrFromInt(6);
     k.gemm_i8.handle = @ptrFromInt(7);
     k.swiglu_i8.handle = @ptrFromInt(8);
+    k.gemm_i8_w128.handle = @ptrFromInt(9);
+    k.swiglu_i8_w128.handle = @ptrFromInt(10);
     try std.testing.expectEqual(k.gemm_tall.handle, k.function(exactMode(false, tall_from)).handle);
     try std.testing.expectEqual(k.swiglu_tall.handle, k.function(exactMode(true, tall_from)).handle);
     try std.testing.expectEqual(k.gemm_bf16.handle, k.function(gemm_mode).handle);
@@ -365,11 +388,15 @@ test "mg_prefill's default path reaches only the exact symbols; FP8 takes an exp
     try std.testing.expectEqual(k.swiglu_fp8.handle, k.function(.{ .pair = true, .fp8 = true }).handle);
     try std.testing.expectEqual(k.gemm_i8.handle, k.function(.{ .i8 = true }).handle);
     try std.testing.expectEqual(k.swiglu_i8.handle, k.function(.{ .pair = true, .i8 = true }).handle);
+    try std.testing.expectEqual(k.gemm_i8_w128.handle, k.function(.{ .i8 = true, .w128 = true }).handle);
+    try std.testing.expectEqual(k.swiglu_i8_w128.handle, k.function(.{ .pair = true, .i8 = true, .w128 = true }).handle);
     var a8 = testArgs(&.{128}, 4096, 128);
     try std.testing.expectError(error.I8Scales, validate(a8, .{ .i8 = true }));
     a8.xsc = 1;
     a8.seg[0].c = 1;
     try validate(a8, .{ .i8 = true });
+    try validate(a8, .{ .i8 = true, .w128 = true });
+    try std.testing.expectError(error.I8Conflict, validate(a8, .{ .w128 = true }));
     try std.testing.expectError(error.I8Conflict, validate(a8, .{ .i8 = true, .fp8 = true }));
     try std.testing.expectError(error.I8Conflict, validate(a8, .{ .i8 = true, .tall = true }));
     a8.k = 64;

@@ -6,7 +6,11 @@ const c = core.contract.spec;
 const g = core.contract.gates;
 const quant = core.quant;
 
-pub const Arm = enum { exact, fp8, i8 };
+pub const Arm = enum { exact, fp8, i8, i8_w128 };
+
+fn isI8(arm: Arm) bool {
+    return arm == .i8 or arm == .i8_w128;
+}
 
 /// One projection: codes (n, k/2), e4m3 group scales (n, k/16), its global scale and the FP8 arm's column folds.
 pub const Weight = struct { n: usize, codes: []u8, scales: []u8, s2: f32, fold: []f32, value: []f64 };
@@ -106,21 +110,21 @@ pub fn build(a: std.mem.Allocator, shape: c.Shape, arm: Arm, pair: bool, fill: g
     const rows, const n, const k = .{ shape.rows, shape.n, shape.k };
     var widths: [4]usize = undefined;
     const segs = plan(n, pair, &widths);
-    const sc_len = if (arm == .i8) rows * (k / 128) else rows;
+    const sc_len = if (isI8(arm)) rows * (k / 128) else rows;
     var h: Host = .{ .arm = arm, .pair = pair, .fill = fill, .shape = shape, .x = try a.alloc(u16, rows * k), .xv = try a.alloc(f64, rows * k), .sc = try a.alloc(f64, sc_len), .w = try a.alloc(Weight, segs.len) };
     const stress = fill == .stress;
     for (0..rows) |r| for (0..k) |j| {
         const v: f32 = if (!stress) rng.float(f32) * 2 - 1 else switch (arm) {
             .exact => @floatFromInt(1 + rng.uintLessThan(u8, 15)),
             .fp8 => @floatFromInt(1 + rng.uintLessThan(u8, 3)),
-            .i8 => @floatFromInt(5 + rng.uintLessThan(u8, 11)),
+            .i8, .i8_w128 => @floatFromInt(5 + rng.uintLessThan(u8, 11)),
         };
         h.x[r * k + j] = c.toBf16(v);
     };
     if (stress) for (0..rows) |r| {
         const row = h.x[r * k ..][0..k];
         if (arm == .fp8) row[0] = c.toBf16(7); // the row's maximum: its scale is 7 / 448 = 2^-6
-        if (arm == .i8) {
+        if (isI8(arm)) {
             var g0: usize = 0;
             while (g0 < k / 2) : (g0 += 128) row[g0] = c.toBf16(127); // each 128-group max = 127 -> sc = 1
         }
@@ -134,7 +138,8 @@ pub fn build(a: std.mem.Allocator, shape: c.Shape, arm: Arm, pair: bool, fill: g
         h.x[4 * k + k / 2 + 1] = c.toBf16(-std.math.inf(f32));
     }
     for (h.w, segs, 0..) |*w, cols, si| {
-        w.* = .{ .n = cols, .codes = try a.alloc(u8, cols * k / 2), .scales = try a.alloc(u8, cols * k / 16), .s2 = random_s2[si], .fold = try a.alloc(f32, cols), .value = try a.alloc(f64, cols * k) };
+        const fold_len = if (arm == .i8_w128) (k / 128) * cols else cols;
+        w.* = .{ .n = cols, .codes = try a.alloc(u8, cols * k / 2), .scales = try a.alloc(u8, cols * k / 16), .s2 = random_s2[si], .fold = try a.alloc(f32, fold_len), .value = try a.alloc(f64, cols * k) };
         for (w.codes, 0..) |*b, i| {
             const lo: u8 = @intCast(1 + rng.uintLessThan(u8, if (arm == .exact) 7 else 3));
             const hi: u8 = @intCast(1 + rng.uintLessThan(u8, if (arm == .exact) 7 else 3));
@@ -150,14 +155,24 @@ pub fn build(a: std.mem.Allocator, shape: c.Shape, arm: Arm, pair: bool, fill: g
         for (w.scales) |*b| b.* = if (!stress) rng.uintLessThan(u8, 0x7f) else switch (arm) {
             .exact => 0x58,
             .fp8 => 0x38,
-            .i8 => 0x60,
+            .i8, .i8_w128 => 0x60,
         };
         if (stress) w.s2 = if (pair) 0x1p-14 else 0.5;
-        for (w.fold, 0..) |*f, col| f.* = if (arm == .exact or stress) 1 else switch (arm) {
-            .fp8 => foldOf(w.codes[col * k / 2 ..][0 .. k / 2], w.scales[col * k / 16 ..][0 .. k / 16]),
-            .i8 => i8FoldOf(w.codes[col * k / 2 ..][0 .. k / 2], w.scales[col * k / 16 ..][0 .. k / 16]),
-            .exact => unreachable,
-        };
+        if (arm == .i8_w128) {
+            const ng = k / 128;
+            for (0..ng) |gi| for (0..cols) |col| {
+                w.fold[gi * cols + col] = if (stress) 1 else i8FoldOf(
+                    w.codes[col * k / 2 + gi * 64 ..][0..64],
+                    w.scales[col * k / 16 + gi * 8 ..][0..8],
+                );
+            };
+        } else {
+            for (w.fold, 0..) |*f, col| f.* = if (arm == .exact or stress) 1 else switch (arm) {
+                .fp8 => foldOf(w.codes[col * k / 2 ..][0 .. k / 2], w.scales[col * k / 16 ..][0 .. k / 16]),
+                .i8 => i8FoldOf(w.codes[col * k / 2 ..][0 .. k / 2], w.scales[col * k / 16 ..][0 .. k / 16]),
+                .exact, .i8_w128 => unreachable,
+            };
+        }
         for (0..cols) |col| for (0..k) |j| {
             const byte = w.codes[col * k / 2 + j / 2];
             const code = quant.nvfp4.e2m1(if (j % 2 == 0) byte & 0xf else byte >> 4);
@@ -165,9 +180,10 @@ pub fn build(a: std.mem.Allocator, shape: c.Shape, arm: Arm, pair: bool, fill: g
             w.value[col * k + j] = switch (arm) {
                 .exact => code * scale,
                 .fp8 => toE4m3(code * @as(f64, scale * (1 / w.fold[col]))),
-                .i8 => blk: {
+                .i8, .i8_w128 => blk: {
                     if (code == 0) break :blk 0.0;
-                    const s_mul: f16 = @floatCast(scale * (1.0 / w.fold[col]));
+                    const fold = if (arm == .i8_w128) w.fold[(j / 128) * cols + col] else w.fold[col];
+                    const s_mul: f16 = @floatCast(scale * (1.0 / fold));
                     const e2: f16 = @floatCast(code);
                     const k_rnd: f16 = 1536.0;
                     break :blk @as(f64, @floatCast(@mulAdd(f16, e2, s_mul, k_rnd) - k_rnd));
@@ -182,7 +198,7 @@ pub fn build(a: std.mem.Allocator, shape: c.Shape, arm: Arm, pair: bool, fill: g
             h.sc[r] = 1;
             continue;
         }
-        if (arm == .i8) {
+        if (isI8(arm)) {
             const ng = k / 128;
             for (0..ng) |gi| {
                 const grp = row[gi * 128 ..][0..128];
@@ -248,7 +264,7 @@ fn dot(h: *const Host, w: Weight, r: usize, col: usize) [2]f64 {
     const k = h.shape.k;
     var acc: f64 = 0;
     var abs: f64 = 0;
-    if (h.arm == .i8) {
+    if (isI8(h.arm)) {
         const ng = k / 128;
         for (0..ng) |gi| {
             var gsum: f64 = 0;
@@ -256,7 +272,8 @@ fn dot(h: *const Host, w: Weight, r: usize, col: usize) [2]f64 {
                 const j = gi * 128 + t;
                 gsum += h.xv[r * k + j] * w.value[col * k + j];
             }
-            const term = gsum * h.sc[r * ng + gi];
+            const gsc = if (h.arm == .i8_w128) h.sc[r * ng + gi] * w.fold[gi * w.n + col] else h.sc[r * ng + gi];
+            const term = gsum * gsc;
             acc += term;
             abs += @abs(term);
         }
@@ -274,7 +291,7 @@ fn chain(h: *const Host, w: Weight, r: usize, col: usize, acc: c.Accum) f64 {
     const k = h.shape.k;
     var exact: f64 = 0;
     var s: f32 = 0;
-    if (h.arm == .i8) {
+    if (isI8(h.arm)) {
         const ng = k / 128;
         for (0..ng) |gi| {
             var gsum: f64 = 0;
@@ -282,7 +299,8 @@ fn chain(h: *const Host, w: Weight, r: usize, col: usize, acc: c.Accum) f64 {
                 const j = gi * 128 + t;
                 gsum += h.xv[r * k + j] * w.value[col * k + j];
             }
-            const term = gsum * h.sc[r * ng + gi];
+            const gsc = if (h.arm == .i8_w128) h.sc[r * ng + gi] * w.fold[gi * w.n + col] else h.sc[r * ng + gi];
+            const term = gsum * gsc;
             switch (acc) {
                 .f32 => exact += term,
                 .bf16 => s = @floatCast(core.bf16_round.bf16(@as(f64, s) + term)),
@@ -303,7 +321,11 @@ fn chain(h: *const Host, w: Weight, r: usize, col: usize, acc: c.Accum) f64 {
 
 /// What multiplies a sum before the store: the global scale, and on FP8/I8 the column scale (plus row scale on FP8).
 fn factor(h: *const Host, w: Weight, r: usize, col: usize) f64 {
-    return if (h.arm == .i8) @as(f64, w.s2) * w.fold[col] else @as(f64, w.s2) * w.fold[col] * h.sc[r];
+    return switch (h.arm) {
+        .i8_w128 => @as(f64, w.s2),
+        .i8 => @as(f64, w.s2) * w.fold[col],
+        .exact, .fp8 => @as(f64, w.s2) * w.fold[col] * h.sc[r],
+    };
 }
 
 /// silu(g) as the kernel and tf_silu_mul write it, g / (1 + e^-g).
@@ -420,7 +442,7 @@ test "stress inputs keep every fp32 partial sum an integer below 2^24 and make b
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]Arm{ .exact, .fp8, .i8 }) |arm| {
+    for ([_]Arm{ .exact, .fp8, .i8, .i8_w128 }) |arm| {
         var h = try build(a, .{ .rows = 2, .n = 128, .k = 19968 }, arm, false, .stress, 7);
         const want = try a.alloc(f64, h.count());
         const lossy = try a.alloc(f64, h.count());

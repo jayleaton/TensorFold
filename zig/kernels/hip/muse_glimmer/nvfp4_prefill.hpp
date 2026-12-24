@@ -533,10 +533,11 @@ __device__ __forceinline__ u32x2 dq8_i8_fast(unsigned v, float s_mul) {
     return u32x2{lo, hi};
 }
 
-// W4A8 INT8 arm: G=128 per-group int8 activations (x, xsc_t[k/128, m]) x per-column int8 weights (c = max|W|/127).
-// A/B-swapped v_wmma_i32_16x16x16_iu8 on 16 waves (8x2, BM=256, BN=128, TM=2, TN=4, BAND=8), 0 spills, 16 KiB LDS.
-template <bool PAIR, bool REC, class Fault>
-__device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 * 32]) {
+// W4A8 INT8 arm: G=128 per-group int8 activations (x, xsc_t[k/128, m]) x int8 weights (per-col [n] when !W128,
+// or per-G128 [k/128, n] when W128). A/B-swapped v_wmma_i32_16x16x16_iu8 on 16 waves (8x2, BM=256, BN=128, TM=2, TN=4),
+// 0 spills, 16 KiB LDS (!W128) or 20 KiB LDS (W128, with branchless cs_f[2][512]).
+template <bool PAIR, bool REC, bool W128, class Fault>
+__device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 * 32], float (*cs_f)[512]) {
     constexpr int WN_ = 2, WM = 8, TM_ = 2, TN_ = 4;
     constexpr int BM = WM * TM_ * 16;
     constexpr int RB = 64, KK = 16, BAND = 8;
@@ -560,24 +561,23 @@ __device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 *
     }
     const Seg sg = (si == 0) ? a.seg[0] : (si == 1) ? a.seg[1] : (si == 2) ? a.seg[2] : a.seg[3];
 
-    const int c = tid & 127;
-    const int hk = (tid >> 7) & 1;
-    const int part = tid >> 8;
+    const int c = (wave & 3) * 32 + lane;
+    const int hk = (wave >> 2) & 1;
+    const int part = wave >> 3;
 
-    const Seg* wp = &sg;
-    int wcol = n0 - sg.n0 + c;
-    if constexpr (PAIR) {
-        wp = c < 64 ? &a.seg[0] : &a.seg[1];
-        wcol = n0 / 2 + (c & 63);
-    }
+    const int pseg = PAIR ? ((wave >> 1) & 1) : 0;
+    const Seg* wp = PAIR ? (pseg == 0 ? &a.seg[0] : &a.seg[1]) : &sg;
+    const int wcol = PAIR ? (n0 / 2 + ((wave & 1) * 32 + lane)) : (n0 - sg.n0 + c);
     const uint8_t* wptr = nullptr;
-    const int sdelta = REC ? (2048 - (wcol & 15) * 8 - hk * 510) : 0;
+    const int sdelta = REC ? (2048 - (lane & 15) * 8 - hk * 510) : 0;
     if constexpr (REC) {
         const long long rec = static_cast<long long>(wcol >> 4) * (K / 256) * 2304;
-        wptr = wp->w + rec + (wcol & 15) * 16 + hk * 512;
+        wptr = wp->w + rec + (lane & 15) * 16 + hk * 512;
     }
-    const float cfold = REC ? (1.0f / wp->c[wcol]) : 0.f;
-    const int w_lds0 = (2 * hk + part) * 256 + ((c >> 4) * 32) + (c & 15);
+    const float cfold = (REC && !W128) ? (1.0f / wp->c[wcol]) : 0.f;
+    const int c_stride = W128 ? wp->n : 0;
+    const float* cptr_f = (REC && W128) ? (wp->c + wcol) : nullptr;
+    const int w_lds0 = (2 * hk + part) * 256 + ((c >> 4) * 32) + (lane & 15);
 
     auto nb_of = [&](int j) -> int {
         if constexpr (PAIR) return (j & 1) + wn * 2 + (j >= 2 ? 4 : 0);
@@ -593,7 +593,9 @@ __device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 *
     }
 
     uint32_t rw0 = 0, rw1 = 0, rs_lo = 0;
-    auto wfetch_sub = [&](int rel, int abs_step) {
+    float w_inv = cfold;
+
+    auto wfetch_sub = [&](int rel, int abs_step, bool fetch_c, int rel_g, int cs_buf, int wr_tid) {
         if constexpr (REC) {
             const long long rb = static_cast<long long>(rel >> 2) * 2304;
             const int sub = rel & 3;
@@ -603,6 +605,13 @@ __device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 *
             rw0 = t[0];
             rw1 = t[1];
             rs_lo = *reinterpret_cast<const uint16_t*>(wptr + rb + sdelta + so);
+            if constexpr (W128) {
+                if (fetch_c) {
+                    const float cf = cptr_f[static_cast<long long>(rel_g) * c_stride];
+                    cs_f[cs_buf][wr_tid] = cf;
+                    w_inv = __builtin_amdgcn_rcpf(cf);
+                }
+            }
         } else {
             const int col = PAIR ? (n0 / 2 + (tid & 63)) : (n0 - sg.n0 + (tid & 127));
             const int h = (tid >> 7) & 1;
@@ -613,11 +622,20 @@ __device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 *
             rw0 = t[0];
             rw1 = t[1];
             rs_lo = *reinterpret_cast<const uint16_t*>(sb + static_cast<long long>(abs_step) * 4);
+            if constexpr (W128) {
+                if (fetch_c) {
+                    const float cf = wp->c[static_cast<long long>(abs_step >> 1) * wp->n + col];
+                    cs_f[0][tid] = cf;
+                    w_inv = __builtin_amdgcn_rcpf(cf);
+                }
+            }
         }
     };
     auto prep_scale = [&]() -> float {
         if constexpr (REC) {
-            return e4m3f((rs_lo >> (8 * part)) & 0xffu) * cfold;
+            return e4m3f((rs_lo >> (8 * part)) & 0xffu) * w_inv;
+        } else if constexpr (W128) {
+            return e4m3f((rs_lo >> (8 * (tid >> 8))) & 0xffu) * w_inv;
         } else {
             const int col = PAIR ? (n0 / 2 + (tid & 63)) : (n0 - sg.n0 + (tid & 127));
             return e4m3f((rs_lo >> (8 * (tid >> 8))) & 0xffu) * (1.0f / wp->c[col]);
@@ -636,17 +654,73 @@ __device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 *
 
     const int steps = Fault::full_tail ? K / KS : K / KS - 2;
     if (steps > 0) {
-        auto fold_one = [&](int j, float xp0, float xp1) {
-            const float xps[2] = {xp0, xp1};
+        auto cs_col_of = [&](int j, int ln) -> int {
+            const int col_hi = 8 * (ln >> 4);
+            if constexpr (PAIR) {
+                constexpr int HTN = TN_ / 2;
+                const int jj = (j < HTN) ? j : (j - HTN);
+                return (j < HTN ? 0 : 64) + wn * (HTN * 16) + 16 * jj + col_hi;
+            } else {
+                return wn * (TN_ * 16) + 16 * j + col_hi;
+            }
+        };
+
+        auto fold_4 = [&](int i, int j, int off, float xp, float w0, float w1, float w2, float w3) {
+            if constexpr (!PAIR) {
+                const float ws4[4] = {w0, w1, w2, w3};
 #pragma unroll
-            for (int i = 0; i < TM_; ++i) {
-                const f32x8 cf = __builtin_bit_cast(f32x8, cur_acc[i][j]) - kRnd;
-#pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    acc[i][j][e] = fmaf(cf[e], xps[i], acc[i][j][e]);
-                    if constexpr (!Fault::fp32_sums) acc[i][j][e] = bf2f(f2bf(acc[i][j][e]));
+                for (int e = 0; e < 4; ++e) {
+                    const float cf = __int_as_float(cur_acc[i][j][off + e]) - kRnd;
+                    acc[i][j][off + e] = fmaf(cf, xp * ws4[e], acc[i][j][off + e]);
+                    if constexpr (!Fault::fp32_sums) acc[i][j][off + e] = bf2f(f2bf(acc[i][j][off + e]));
                 }
-                cur_acc[i][j] = make_rnd_i32x8();
+                return;
+            }
+            const float c0 = __int_as_float(cur_acc[i][j][off + 0]) - kRnd;
+            const float c1 = __int_as_float(cur_acc[i][j][off + 1]) - kRnd;
+            const float m0 = xp * w0, m1 = xp * w1;
+            acc[i][j][off + 0] = fmaf(c0, m0, acc[i][j][off + 0]);
+            acc[i][j][off + 1] = fmaf(c1, m1, acc[i][j][off + 1]);
+            const float c2 = __int_as_float(cur_acc[i][j][off + 2]) - kRnd;
+            const float c3 = __int_as_float(cur_acc[i][j][off + 3]) - kRnd;
+            const float m2 = xp * w2, m3 = xp * w3;
+            acc[i][j][off + 2] = fmaf(c2, m2, acc[i][j][off + 2]);
+            acc[i][j][off + 3] = fmaf(c3, m3, acc[i][j][off + 3]);
+            if constexpr (!Fault::fp32_sums) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) acc[i][j][off + e] = bf2f(f2bf(acc[i][j][off + e]));
+            }
+        };
+
+        auto fold_one = [&](int j, int gidx, float xp0, float xp1, int ln) {
+            if constexpr (!W128) {
+                const float xps[2] = {xp0, xp1};
+#pragma unroll
+                for (int i = 0; i < TM_; ++i) {
+                    const f32x8 cf = __builtin_bit_cast(f32x8, cur_acc[i][j]) - kRnd;
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        acc[i][j][e] = fmaf(cf[e], xps[i], acc[i][j][e]);
+                        if constexpr (!Fault::fp32_sums) acc[i][j][e] = bf2f(f2bf(acc[i][j][e]));
+                    }
+                    cur_acc[i][j] = make_rnd_i32x8();
+                }
+            } else {
+                const float* sp = &cs_f[REC ? (gidx & 1) : 0][cs_col_of(j, ln)];
+                const u32x2 sa0 = *reinterpret_cast<const u32x2*>(sp + 0);
+                const u32x2 sb0 = *reinterpret_cast<const u32x2*>(sp + 2);
+                const float w0 = __uint_as_float(sa0[0]), w1 = __uint_as_float(sa0[1]);
+                const float w2 = __uint_as_float(sb0[0]), w3 = __uint_as_float(sb0[1]);
+                fold_4(0, j, 0, xp0, w0, w1, w2, w3);
+                const u32x2 sa1 = *reinterpret_cast<const u32x2*>(sp + 4);
+                const u32x2 sb1 = *reinterpret_cast<const u32x2*>(sp + 6);
+                fold_4(1, j, 0, xp1, w0, w1, w2, w3);
+                const float w4 = __uint_as_float(sa1[0]), w5 = __uint_as_float(sa1[1]);
+                const float w6 = __uint_as_float(sb1[0]), w7 = __uint_as_float(sb1[1]);
+                fold_4(0, j, 4, xp0, w4, w5, w6, w7);
+                fold_4(1, j, 4, xp1, w4, w5, w6, w7);
+                cur_acc[0][j] = make_rnd_i32x8();
+                cur_acc[1][j] = make_rnd_i32x8();
             }
         };
 
@@ -657,7 +731,7 @@ __device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 *
             const float xp1 = gp[min(r_base + 16 + (lane & 15), a.m - 1)];
 #pragma unroll
             for (int j = 0; j < TN_; ++j) {
-                fold_one(j, xp0, xp1);
+                fold_one(j, gidx, xp0, xp1, lane);
                 __builtin_amdgcn_sched_barrier(0);
             }
         };
@@ -665,7 +739,7 @@ __device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 *
         if constexpr (!REC) {
 #pragma nounroll
             for (int step = 0; step < steps; ++step) {
-                wfetch_sub(step, step);
+                wfetch_sub(step, step, (step & 1) == 0, 0, 0, tid);
                 const float s0 = prep_scale();
                 ws[0][w_lds0] = dq8_i8_fast(rw0, s0);
                 ws[0][w_lds0 + 16] = dq8_i8_fast(rw1, s0);
@@ -685,14 +759,14 @@ __device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 *
                 lds_sync<Fault>();
             }
         } else {
-            wfetch_sub(0, 0);
+            wfetch_sub(0, 0, true, 0, 0, tid);
             {
                 const float s0 = prep_scale();
                 ws[0][w_lds0] = dq8_i8_fast(rw0, s0);
                 ws[0][w_lds0 + 16] = dq8_i8_fast(rw1, s0);
             }
             lds_sync<Fault>();
-            if (1 < steps) wfetch_sub(1, 1);
+            if (1 < steps) wfetch_sub(1, 1, false, 0, 0, tid);
 
             i32x2 rx[2][TM_];
             auto xload_rel = [&](int slot, int byte_off) {
@@ -702,38 +776,51 @@ __device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 *
             xload_rel(0, 0);
             xload_rel(1, KK);
 
-            auto run_step = [&](int rel, int abs_step, int buf, int gidx, bool do_fold, bool has_next, bool has_w2) {
+            auto run_step = [&](int rel, int abs_step, int buf, int g_abs, int rel_g_next, bool do_fold, bool has_next, bool has_w2, int ln, int wr_tid) {
                 float s0 = 0.f;
                 float xp0 = 0.f, xp1 = 0.f;
                 i32x2 bv[2];
-                bv[0] = __builtin_bit_cast(i32x2, ws[buf][nb_of(0) * 32 + lane]);
+                bv[0] = __builtin_bit_cast(i32x2, ws[buf][nb_of(0) * 32 + ln]);
 #pragma unroll
                 for (int kk = 0; kk < NK; ++kk) {
                     const int cur = kk & 1;
                     if (kk == 1 && has_next) s0 = prep_scale();
-                    if (kk == 3 && do_fold) {
-                        const float* gp = a.xsc + static_cast<long long>(gidx) * a.m;
-                        xp0 = gp[min(r_base + (lane & 15), a.m - 1)];
-                        xp1 = gp[min(r_base + 16 + (lane & 15), a.m - 1)];
+                    constexpr int XP_KK = W128 ? 1 : 3;
+                    if (kk == XP_KK && do_fold) {
+                        const float* gp = a.xsc + static_cast<long long>(g_abs) * a.m;
+                        xp0 = gp[min(r_base + (ln & 15), a.m - 1)];
+                        xp1 = gp[min(r_base + 16 + (ln & 15), a.m - 1)];
                     }
 #pragma unroll
                     for (int j = 0; j < TN_; ++j) {
                         const int bcur = j & 1, bnxt = bcur ^ 1;
-                        if (j + 1 < TN_) bv[bnxt] = __builtin_bit_cast(i32x2, ws[buf][kk * 256 + nb_of(j + 1) * 32 + lane]);
-                        else if (kk + 1 < NK) bv[bnxt] = __builtin_bit_cast(i32x2, ws[buf][(kk + 1) * 256 + nb_of(0) * 32 + lane]);
+                        if (j + 1 < TN_) bv[bnxt] = __builtin_bit_cast(i32x2, ws[buf][kk * 256 + nb_of(j + 1) * 32 + ln]);
+                        else if (kk + 1 < NK) bv[bnxt] = __builtin_bit_cast(i32x2, ws[buf][(kk + 1) * 256 + nb_of(0) * 32 + ln]);
                         if (j == 0 && kk == 1 && has_next) ws[buf ^ 1][w_lds0] = dq8_i8_fast(rw0, s0);
                         else if (j == 2 && kk == 1 && has_next) ws[buf ^ 1][w_lds0 + 16] = dq8_i8_fast(rw1, s0);
                         if (j == 0) __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
                         for (int i = 0; i < TM_; ++i)
                             cur_acc[i][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, bv[bcur], true, rx[cur][i], cur_acc[i][j], false);
-                        if (kk == 3 && do_fold && j > 0) fold_one(j - 1, xp0, xp1);
+                        if constexpr (!W128) {
+                            if (kk == 3 && do_fold && j > 0) fold_one(j - 1, g_abs, xp0, xp1, ln);
+                        }
                     }
                     __builtin_amdgcn_sched_barrier(0);
                     if (kk + 2 < NK) xload_rel(cur, rel * RB + (kk + 2) * KK);
                     else if (has_next) xload_rel(cur, (rel + 1) * RB + (kk - 2) * KK);
-                    if (kk == 2 && has_w2) wfetch_sub(rel + 2, abs_step + 2);
-                    if (kk == 3 && do_fold) fold_one(TN_ - 1, xp0, xp1);
+                    if (kk == 2 && has_w2) wfetch_sub(rel + 2, abs_step + 2, !do_fold, rel_g_next, (g_abs + 1) & 1, wr_tid);
+                    if (kk == 3 && do_fold) {
+                        if constexpr (!W128) {
+                            fold_one(TN_ - 1, g_abs, xp0, xp1, ln);
+                        } else {
+#pragma unroll
+                            for (int jf = 0; jf < TN_; ++jf) {
+                                __builtin_amdgcn_sched_barrier(0);
+                                fold_one(jf, g_abs, xp0, xp1, ln);
+                            }
+                        }
+                    }
                 }
                 if (has_next) lds_sync<Fault>();
             };
@@ -741,24 +828,45 @@ __device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 *
             int s = 0;
 #pragma nounroll
             for (; s + 4 <= steps - 2; s += 4) {
-                run_step(0, s + 0, 0, (s >> 1) + 0, false, true, true);
-                run_step(1, s + 1, 1, (s >> 1) + 0, true, true, true);
-                run_step(2, s + 2, 0, (s >> 1) + 1, false, true, true);
-                run_step(3, s + 3, 1, (s >> 1) + 1, true, true, true);
+                run_step(0, s + 0, 0, (s >> 1) + 0, 1, false, true, true, lane, tid);
+                run_step(1, s + 1, 1, (s >> 1) + 0, 1, true, true, true, lane, tid);
+                run_step(2, s + 2, 0, (s >> 1) + 1, 2, false, true, true, lane, tid);
+                run_step(3, s + 3, 1, (s >> 1) + 1, 2, true, true, true, lane, tid);
                 xrow[0] += 4 * RB;
                 xrow[1] += 4 * RB;
                 wptr += 2304;
+                if constexpr (W128) cptr_f += 2LL * c_stride;
             }
+            if constexpr (W128) {
+                // Re-materialize lane/tid from hardware mbcnt + SGPR wave so zero prologue tid/lane VGPRs cross the main loop.
+                int t_lane = static_cast<int>(__builtin_amdgcn_mbcnt_lo(-1u, 0u));
+                asm("" : "+v"(t_lane));
+                const int t_tid = wave * 32 + t_lane;
 #pragma nounroll
-            for (int t = 0; s + t < steps; ++t) {
-                run_step(t, s + t, (s + t) & 1, (s + t) >> 1, ((s + t) & 1) != 0, s + t + 1 < steps, s + t + 2 < steps);
+                for (int t = 0; s + t < steps; ++t) {
+                    const int st = s + t;
+                    const int rg_next = (t + 2) >> 1;
+                    run_step(t, st, st & 1, st >> 1, rg_next, (st & 1) != 0, st + 1 < steps, st + 2 < steps, t_lane, t_tid);
+                }
+            } else {
+#pragma nounroll
+                for (int t = 0; s + t < steps; ++t) {
+                    const int st = s + t;
+                    run_step(t, st, st & 1, st >> 1, 0, (st & 1) != 0, st + 1 < steps, st + 2 < steps, lane, tid);
+                }
             }
         }
     }
 
-    int ep_tid = tid;
-    asm("" : "+v"(ep_tid));
-    const int ep_lane = ep_tid & 31;
+    int ep_lane;
+    if constexpr (W128) {
+        ep_lane = static_cast<int>(__builtin_amdgcn_mbcnt_lo(-1u, 0u));
+        asm("" : "+v"(ep_lane));
+    } else {
+        int ep_tid = tid;
+        asm("" : "+v"(ep_tid));
+        ep_lane = ep_tid & 31;
+    }
     const int col_hi8 = 8 * (ep_lane >> 4);
     if constexpr (PAIR) {
         uint16_t* y = static_cast<uint16_t*>(a.seg[0].y);
@@ -774,10 +882,10 @@ __device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 *
                 u32x4 pack;
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    const float fg0 = a.seg[0].s2 * a.seg[0].c[f0 + 2 * e];
-                    const float fu0 = a.seg[1].s2 * a.seg[1].c[f0 + 2 * e];
-                    const float fg1 = a.seg[0].s2 * a.seg[0].c[f0 + 2 * e + 1];
-                    const float fu1 = a.seg[1].s2 * a.seg[1].c[f0 + 2 * e + 1];
+                    const float fg0 = W128 ? a.seg[0].s2 : (a.seg[0].s2 * a.seg[0].c[f0 + 2 * e]);
+                    const float fu0 = W128 ? a.seg[1].s2 : (a.seg[1].s2 * a.seg[1].c[f0 + 2 * e]);
+                    const float fg1 = W128 ? a.seg[0].s2 : (a.seg[0].s2 * a.seg[0].c[f0 + 2 * e + 1]);
+                    const float fu1 = W128 ? a.seg[1].s2 : (a.seg[1].s2 * a.seg[1].c[f0 + 2 * e + 1]);
                     float g0 = acc[i][j][2 * e] * fg0, u0 = acc[i][j + HTN][2 * e] * fu0;
                     float g1 = acc[i][j][2 * e + 1] * fg1, u1 = acc[i][j + HTN][2 * e + 1] * fu1;
                     if constexpr (Fault::round_gu) {
@@ -803,7 +911,7 @@ __device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 *
                     const int col0 = n0 - sg.n0 + wn * (TN_ * 16) + 16 * j + col_hi8;
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        float v = acc[i][j][e] * (sg.s2 * sg.c[col0 + e]);
+                        float v = acc[i][j][e] * (W128 ? sg.s2 : (sg.s2 * sg.c[col0 + e]));
                         if constexpr (!Fault::keep_nan) v = v == v ? v : 0.0f;
                         yr[col0 + e] = v;
                     }
@@ -816,8 +924,8 @@ __device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 *
                     u32x4 pack;
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
-                        float v0 = acc[i][j][2 * e] * (sg.s2 * sg.c[col0 + 2 * e]);
-                        float v1 = acc[i][j][2 * e + 1] * (sg.s2 * sg.c[col0 + 2 * e + 1]);
+                        float v0 = acc[i][j][2 * e] * (W128 ? sg.s2 : (sg.s2 * sg.c[col0 + 2 * e]));
+                        float v1 = acc[i][j][2 * e + 1] * (W128 ? sg.s2 : (sg.s2 * sg.c[col0 + 2 * e + 1]));
                         if constexpr (!Fault::keep_nan) {
                             v0 = v0 == v0 ? v0 : 0.0f;
                             v1 = v1 == v1 ? v1 : 0.0f;
@@ -833,11 +941,17 @@ __device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 *
     }
 }
 
-template <bool PAIR, class Fault = Exact>
+template <bool PAIR, bool W128 = false, class Fault = Exact>
 __device__ __forceinline__ void gemm_i8(const Args& a) {
     __shared__ __attribute__((aligned(16))) u32x2 ws[2][NK * 8 * 32];
-    if (a.rec) gemm_i8_body<PAIR, true, Fault>(a, ws);
-    else gemm_i8_body<PAIR, false, Fault>(a, ws);
+    if constexpr (W128) {
+        __shared__ __attribute__((aligned(16))) float cs_f[2][512];
+        if (a.rec) gemm_i8_body<PAIR, true, true, Fault>(a, ws, cs_f);
+        else gemm_i8_body<PAIR, false, true, Fault>(a, ws, cs_f);
+    } else {
+        if (a.rec) gemm_i8_body<PAIR, true, false, Fault>(a, ws, nullptr);
+        else gemm_i8_body<PAIR, false, false, Fault>(a, ws, nullptr);
+    }
 }
 
 // Per-group (G=128) symmetric int8 activation quantization: q (m, k) int8, xsc_t (k/128, m) fp32 scales.
