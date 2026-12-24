@@ -4,6 +4,7 @@
 #include "muse_glimmer_w4a4_head2.cuh"
 #include "muse_glimmer_w4a4_fsk.cuh"
 #include "muse_glimmer_w4a4_topk.cuh"
+#include "muse_glimmer_w4a4_draft.cuh"
 
 // Static scale rows (the serving package\x27s input_scale, g = 1 / input_scale), laid out by put() for the GEMMs.
 extern "C" __global__ void __launch_bounds__(128)
@@ -416,6 +417,25 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
 TF_MG4_SWI_Q2(tf_mg4_gemm2_swiglu_q2, Pair2, 2)
 TF_MG4_SWI_Q2(tf_mg4_gemm2_swiglu_d64_q2, Dec2Swi64, 2)
 TF_MG4_SWI_Q2(tf_mg4_gemm2_swiglu_d16_q2, Dec2Swi16, 1)
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+    tf_mg4_draft_conv_quant1(const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ D,
+                             const __nv_bfloat16* __restrict__ base, int rows, int width, int block, int groups,
+                             int side, int taps, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                             float* __restrict__ inv) {
+    tf_mg4::draft_conv_quant1(X, D, base, rows, width, block, groups, side, taps, codes, scales, inv);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+    tf_mg4_draft_conv_add_norm_quant1(__nv_bfloat16* __restrict__ R, const __nv_bfloat16* __restrict__ Y_in,
+                                      const __nv_bfloat16* __restrict__ D, const __nv_bfloat16* __restrict__ base,
+                                      const __nv_bfloat16* __restrict__ w, __nv_bfloat16* __restrict__ X, int rows,
+                                      int width, int block, int groups, int side, int taps, float eps,
+                                      uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                                      float* __restrict__ inv) {
+    tf_mg4::draft_conv_add_norm_quant1(R, Y_in, D, base, w, X, rows, width, block, groups, side, taps, eps, codes,
+                                       scales, inv);
+}
 
 // Batch-invariant Fixed-Zone Split-K two-term GEMMs and deterministic fixup.
 #define TF_MG4_FSK(name, G, B)                                                                                    \

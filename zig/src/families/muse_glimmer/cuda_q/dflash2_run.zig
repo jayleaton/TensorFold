@@ -387,6 +387,25 @@ fn runBlockImpl(self: *Drafter, ls: []const *Lane, pending: []const u32, anchors
     try runBlockBody(self, S);
 }
 
+fn runConvAddNormProj(self: *const Drafter, use_dfuse: bool, y_in: u64, base: u64, norm: u64, proj: wts.Proj, rows: usize, groups: usize) !void {
+    const cfg = self.cfg;
+    if (use_dfuse) {
+        const ms = self.m.s;
+        const q4 = &self.tk.w4a4.?;
+        const q1 = proj == .nvfp4 and canW4a41(self, proj.nvfp4, rows);
+        try kern.W4a4.draft.convAddNormQuant1(q4, self.s, self.resid, y_in, self.dyn, base, norm, self.x, rows, cfg.hidden, cfg.block_size, groups, 1, cfg.conv_k, cfg.eps, if (q1) ms.q4_codes else 0, if (q1) ms.q4_scales else 0, if (q1) ms.q4_inv else 0);
+        if (q1) {
+            try kern.W4a4.draft.rows1SkPre(q4, self.s, proj.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, proj.nvfp4.scale, self.dyn, ms.q4_sk, rows);
+        } else try project1(self, proj, self.x, self.dyn, rows);
+        return;
+    }
+    if (y_in != 0) try launchConv(self, y_in, base, self.yc, rows, 1);
+    try launchAddNorm(self, self.resid, if (y_in != 0) self.yc else 0, norm, self.x, rows);
+    if (rows > 32) {
+        try project1(self, proj, self.x, self.dyn, rows);
+    } else try project(self, proj, self.x, self.dyn, rows, false);
+}
+
 fn runBlockBody(self: *Drafter, S: usize) !void {
     const cfg = self.cfg;
     const rows = S * block;
@@ -403,30 +422,36 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
     const kv_w = self.kv_heads * head_dim;
     const chunks = cfg.attnChunks();
     const attn_scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
+    const groups = cfg.hidden / cfg.conv_g;
+    const use_dfuse = rows > 32 and self.tk.w4a4 != null and cfg.hidden % 64 == 0 and cfg.conv_g % 8 == 0 and cfg.hidden <= 8192;
 
     for (0..cfg.layers) |i| {
         const L = &self.layers[i];
-        try launchAddNorm(self, self.resid, if (i > 0) self.yc else 0, L.in_norm, self.x, rows);
-        if (rows > 32) {
-            try project1(self, L.aconv.proj, self.x, self.dyn, rows);
-        } else try project(self, L.aconv.proj, self.x, self.dyn, rows, false);
-        try launchConv(self, self.x, L.aconv.base, self.xc, rows, 0);
+        try runConvAddNormProj(self, use_dfuse, if (i > 0) self.y else 0, if (i > 0) self.layers[i - 1].mconv.base else 0, L.in_norm, L.aconv.proj, rows, groups);
 
         const pseg = self.psegs + i * S * @sizeOf(PrepSeg);
-        if (rows > 32 and L.qkv != null and L.qkv.? == .nvfp4 and canW4a41(self, L.qkv.?.nvfp4, rows)) {
-            try project1(self, L.qkv.?, self.xc, self.qkv_raw, rows);
+        const qkv_q1 = use_dfuse and L.qkv != null and L.qkv.? == .nvfp4 and canW4a41(self, L.qkv.?.nvfp4, rows);
+        const q_k_v_q1 = !qkv_q1 and use_dfuse and L.q == .nvfp4 and L.k == .nvfp4 and L.v == .nvfp4 and
+            canW4a41(self, L.q.nvfp4, rows) and canW4a41(self, L.k.nvfp4, rows) and canW4a41(self, L.v.nvfp4, rows);
+        if (qkv_q1) {
+            const ms = self.m.s;
+            const q4 = &self.tk.w4a4.?;
+            try kern.W4a4.draft.convQuant1(q4, self.s, self.x, self.dyn, L.aconv.base, rows, cfg.hidden, cfg.block_size, groups, 0, cfg.conv_k, ms.q4_codes, ms.q4_scales, ms.q4_inv);
+            try kern.W4a4.draft.rows1SkPre(q4, self.s, L.qkv.?.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.qkv.?.nvfp4.scale, self.qkv_raw, ms.q4_sk, rows);
             try launchPrep(self, self.qkv_raw, L.q_norm, L.k_norm, pseg, S, self.q_rot, rows, self.heads, self.kv_heads, q_w + 2 * kv_w, 0, q_w, q_w + kv_w);
+        } else if (q_k_v_q1) {
+            const ms = self.m.s;
+            const q4 = &self.tk.w4a4.?;
+            try kern.W4a4.draft.convQuant1(q4, self.s, self.x, self.dyn, L.aconv.base, rows, cfg.hidden, cfg.block_size, groups, 0, cfg.conv_k, ms.q4_codes, ms.q4_scales, ms.q4_inv);
+            try kern.W4a4.draft.rows1Pre(q4, self.s, L.q.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.q.nvfp4.scale, self.q_raw, rows);
+            try kern.W4a4.draft.rows1Pre(q4, self.s, L.k.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.k.nvfp4.scale, self.k_raw, rows);
+            try kern.W4a4.draft.rows1Pre(q4, self.s, L.v.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.v.nvfp4.scale, self.v_raw, rows);
+            try launchPrep(self, self.q_raw, L.q_norm, L.k_norm, pseg, S, self.q_rot, rows, self.heads, 0, q_w, 0, 0, 0);
+            try packKv(self, self.k_raw, self.v_raw, rows);
+            try launchPrep(self, self.kv_pack, L.q_norm, L.k_norm, pseg, S, 0, rows, 0, self.kv_heads, 2 * kv_w, 0, 0, kv_w);
         } else {
-            if (rows > 32 and L.q == .nvfp4 and L.k == .nvfp4 and L.v == .nvfp4 and
-                canW4a41(self, L.q.nvfp4, rows) and canW4a41(self, L.k.nvfp4, rows) and canW4a41(self, L.v.nvfp4, rows))
-            {
-                const ms = self.m.s;
-                const q4 = &self.tk.w4a4.?;
-                try kern.W4a4.draft.quantize1(q4, self.s, self.xc, L.q.nvfp4.k, L.q.nvfp4.k, rows, ms.q4_codes, ms.q4_scales, ms.q4_inv);
-                try kern.W4a4.draft.rows1Pre(q4, self.s, L.q.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.q.nvfp4.scale, self.q_raw, rows);
-                try kern.W4a4.draft.rows1Pre(q4, self.s, L.k.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.k.nvfp4.scale, self.k_raw, rows);
-                try kern.W4a4.draft.rows1Pre(q4, self.s, L.v.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.v.nvfp4.scale, self.v_raw, rows);
-            } else if (rows > 32) {
+            try launchConv(self, self.x, L.aconv.base, self.xc, rows, 0);
+            if (rows > 32) {
                 try project1(self, L.q, self.xc, self.q_raw, rows);
                 try project1(self, L.k, self.xc, self.k_raw, rows);
                 try project1(self, L.v, self.xc, self.v_raw, rows);
@@ -465,35 +490,44 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
         if (rows > 32) {
             try project1(self, L.o, self.att, self.y, rows);
         } else try project(self, L.o, self.att, self.y, rows, false);
-        try launchConv(self, self.y, L.aconv.base, self.yc, rows, 1);
 
-        try launchAddNorm(self, self.resid, self.yc, L.post_norm, self.x, rows);
-        if (rows > 32) {
-            try project1(self, L.mconv.proj, self.x, self.dyn, rows);
-        } else try project(self, L.mconv.proj, self.x, self.dyn, rows, false);
-        try launchConv(self, self.x, L.mconv.base, self.xc, rows, 0);
+        try runConvAddNormProj(self, use_dfuse, self.y, L.aconv.base, L.post_norm, L.mconv.proj, rows, groups);
 
-        if (rows > 32 and L.gate == .nvfp4 and L.up == .nvfp4 and canW4a41(self, L.gate.nvfp4, rows) and canW4a41(self, L.up.nvfp4, rows) and L.gate.nvfp4.n == L.up.nvfp4.n and L.gate.nvfp4.n % 128 == 0) {
+        const gu_q1 = rows > 32 and L.gate == .nvfp4 and L.up == .nvfp4 and canW4a41(self, L.gate.nvfp4, rows) and canW4a41(self, L.up.nvfp4, rows) and L.gate.nvfp4.n == L.up.nvfp4.n and L.gate.nvfp4.n % 128 == 0;
+        const down_q1 = rows > 32 and L.down == .nvfp4 and canW4a41(self, L.down.nvfp4, rows);
+        if (use_dfuse and gu_q1) {
             const ms = self.m.s;
-            try kern.W4a4.draft.gateUp1(&self.tk.w4a4.?, self.s, self.xc, L.gate.nvfp4, L.up.nvfp4, self.act, ms.q4_codes, ms.q4_scales, ms.q4_inv, rows);
-        } else if (L.gate == .nvfp4 and L.up == .nvfp4 and canW4a4(self, L.gate.nvfp4, rows) and canW4a4(self, L.up.nvfp4, rows) and L.gate.nvfp4.n == L.up.nvfp4.n and L.gate.nvfp4.n % 128 == 0) {
-            const ms = self.m.s;
-            try self.tk.w4a4.?.gateUp2(self.s, self.xc, L.gate.nvfp4, L.up.nvfp4, self.act, ms.q4_codes, ms.q4_scales, ms.q4_inv, rows);
+            const q4 = &self.tk.w4a4.?;
+            try kern.W4a4.draft.convQuant1(q4, self.s, self.x, self.dyn, L.mconv.base, rows, cfg.hidden, cfg.block_size, groups, 0, cfg.conv_k, ms.q4_codes, ms.q4_scales, ms.q4_inv);
+            try kern.W4a4.draft.gateUp1Pre(q4, self.s, L.gate.nvfp4, L.up.nvfp4, self.act, ms.q4_codes, ms.q4_scales, ms.q4_inv, rows);
         } else {
-            try projectMany(self, &.{ L.gate, L.up }, self.xc, &.{ self.mg, self.mu }, rows);
-            try self.tk.act.swiglu(self.s, self.mg, self.inter, self.mu, self.inter, self.act, null, rows, self.inter);
+            try launchConv(self, self.x, L.mconv.base, self.xc, rows, 0);
+            if (gu_q1) {
+                const ms = self.m.s;
+                try kern.W4a4.draft.gateUp1(&self.tk.w4a4.?, self.s, self.xc, L.gate.nvfp4, L.up.nvfp4, self.act, ms.q4_codes, ms.q4_scales, ms.q4_inv, rows);
+            } else if (L.gate == .nvfp4 and L.up == .nvfp4 and canW4a4(self, L.gate.nvfp4, rows) and canW4a4(self, L.up.nvfp4, rows) and L.gate.nvfp4.n == L.up.nvfp4.n and L.gate.nvfp4.n % 128 == 0) {
+                const ms = self.m.s;
+                try self.tk.w4a4.?.gateUp2(self.s, self.xc, L.gate.nvfp4, L.up.nvfp4, self.act, ms.q4_codes, ms.q4_scales, ms.q4_inv, rows);
+            } else {
+                try projectMany(self, &.{ L.gate, L.up }, self.xc, &.{ self.mg, self.mu }, rows);
+                try self.tk.act.swiglu(self.s, self.mg, self.inter, self.mu, self.inter, self.act, null, rows, self.inter);
+            }
         }
-        if (rows > 32 and L.down == .nvfp4 and canW4a41(self, L.down.nvfp4, rows)) {
+        if (down_q1) {
             const ms = self.m.s;
             try kern.W4a4.draft.rows1Sk(&self.tk.w4a4.?, self.s, L.down.nvfp4, self.act, ms.q4_codes, ms.q4_scales, ms.q4_inv, self.y, ms.q4_sk, rows);
         } else if (rows > 32) {
             try project1(self, L.down, self.act, self.y, rows);
         } else try project2(self, L.down, self.act, self.y, rows);
-        try launchConv(self, self.y, L.mconv.base, self.yc, rows, 1);
     }
 
     // Final residual add + unscaled norm (for selector) and output_multiplier-scaled norm (for target lm_head)
-    try launchAddNorm(self, self.resid, self.yc, self.norm_bf16, self.x, rows);
+    if (use_dfuse) {
+        try kern.W4a4.draft.convAddNormQuant1(&self.tk.w4a4.?, self.s, self.resid, self.y, self.dyn, self.layers[cfg.layers - 1].mconv.base, self.norm_bf16, self.x, rows, cfg.hidden, cfg.block_size, groups, 1, cfg.conv_k, cfg.eps, 0, 0, 0);
+    } else {
+        try launchConv(self, self.y, self.layers[cfg.layers - 1].mconv.base, self.yc, rows, 1);
+        try launchAddNorm(self, self.resid, self.yc, self.norm_bf16, self.x, rows);
+    }
     try self.tk.norms.rms(self.s, self.resid, .bf16, self.norm_head_f32, self.y, .bf16, rows, cfg.hidden, cfg.eps);
 
     // Pack the 15 draft rows (indices 1..15) of each 16-row stream block in two 2D copies

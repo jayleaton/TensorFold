@@ -35,9 +35,8 @@ pub fn rows1(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64,
     try rows1Pre(q, s, w, codes, sf, inv, w.scale, out, rows);
 }
 
-/// One-term per-token GEMM with Fixed-Zone Split-K on drafter shapes (down, o_proj).
-pub fn rows1Sk(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, out: u64, partials: u64, rows: usize) !void {
-    try quantize1(q, s, x, w.k, w.k, rows, codes, sf, inv);
+/// One-term GEMM on already-quantized rows with Fixed-Zone Split-K on drafter shapes (down, o_proj).
+pub fn rows1SkPre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, partials: u64, rows: usize) !void {
     const fsk: ?struct { usize, usize } = if (partials == 0)
         null
     else if (w.n == 6656 and w.k == 19968)
@@ -62,31 +61,61 @@ pub fn rows1Sk(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u6
             const o_ptr = out + r0 * w.n * 2;
             var a: Args = .{};
             for ([_]u64{ c_ptr, s_ptr, i_ptr, w.codes, w.scales }) |v| a.add(v);
-            a.add(w.scale);
+            a.add(alpha);
             a.add(o_ptr);
             a.add(partials);
             for ([_]usize{ n, w.n, w.k, z_col, splits }) |v| a.add(int(v));
             try w4a4.goDep(q.gemm_p1_fsk, s, .{ rows_t * (c0 + c1 * splits), 1, 1 }, W4a4.threads2, W4a4.smem_p1, &a, true);
             var fa: Args = .{};
             for ([_]u64{ partials, i_ptr }) |v| fa.add(v);
-            fa.add(w.scale);
+            fa.add(alpha);
             fa.add(o_ptr);
             for ([_]usize{ n, w.n, z_col, splits }) |v| fa.add(int(v));
             try w4a4.goDep(q.fixup_fsk, s, .{ (n * (split_w / 2) + 255) / 256, 1, 1 }, 256, 0, &fa, true);
         }
         return;
     }
-    try rows1Pre(q, s, w, codes, sf, inv, w.scale, out, rows);
+    try rows1Pre(q, s, w, codes, sf, inv, alpha, out, rows);
 }
 
-/// y [rows, inter] = swiglu(gate x, up x) on one-term per-token rows (drafter W4A4).
-pub fn gateUp1(q: *const W4a4, s: Stream, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
-    try quantize1(q, s, x, gate.k, gate.k, rows, codes, sf, inv);
+/// One-term per-token GEMM with Fixed-Zone Split-K on drafter shapes (down, o_proj).
+pub fn rows1Sk(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, out: u64, partials: u64, rows: usize) !void {
+    try quantize1(q, s, x, w.k, w.k, rows, codes, sf, inv);
+    try rows1SkPre(q, s, w, codes, sf, inv, w.scale, out, partials, rows);
+}
+
+/// y [rows, inter] = swiglu(gate x, up x) on already-quantized one-term rows (drafter W4A4).
+pub fn gateUp1Pre(q: *const W4a4, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
     if (gate.k % 64 == 0) {
         try W4a4.productEx(s, q.gemm_swiglu_p1, W4a4.threads2, W4a4.smem_p1_swi, 64, W4a4.band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, rows <= 256);
     } else {
         try W4a4.productEx(s, q.gemm_swiglu, W4a4.threads, W4a4.smem, 128, W4a4.band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, rows <= 256);
     }
+}
+
+/// Fused conv_vec8(side) + quantize1: bit-exact to launchConv + quantize1.
+pub fn convQuant1(q: *const W4a4, s: Stream, x: u64, dyn: u64, base: u64, rows: usize, width: usize, blk: usize, groups: usize, side: usize, taps: usize, codes: u64, sf: u64, inv: u64) !void {
+    var a: Args = .{};
+    for ([_]u64{ x, dyn, base }) |v| a.add(v);
+    for ([_]usize{ rows, width, blk, groups, side, taps }) |v| a.add(int(v));
+    for ([_]u64{ codes, sf, inv }) |v| a.add(v);
+    try w4a4.goDep(q.draft_conv_quant1, s, .{ rows, 1, 1 }, 256, @intCast(width * 2), &a, rows <= 256);
+}
+
+/// Fused optional conv_vec8(y_in, side) + tf_rcd_add_norm + optional quantize1; bit-exact.
+pub fn convAddNormQuant1(q: *const W4a4, s: Stream, resid: u64, y_in: u64, dyn: u64, base: u64, w: u64, x_out: u64, rows: usize, width: usize, blk: usize, groups: usize, side: usize, taps: usize, eps: f32, codes: u64, sf: u64, inv: u64) !void {
+    var a: Args = .{};
+    for ([_]u64{ resid, y_in, dyn, base, w, x_out }) |v| a.add(v);
+    for ([_]usize{ rows, width, blk, groups, side, taps }) |v| a.add(int(v));
+    a.add(eps);
+    for ([_]u64{ codes, sf, inv }) |v| a.add(v);
+    try w4a4.goDep(q.draft_conv_add_norm_quant1, s, .{ rows, 1, 1 }, 256, @intCast(width * 2), &a, rows <= 256);
+}
+
+/// y [rows, inter] = swiglu(gate x, up x) on one-term per-token rows (drafter W4A4).
+pub fn gateUp1(q: *const W4a4, s: Stream, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
+    try quantize1(q, s, x, gate.k, gate.k, rows, codes, sf, inv);
+    try gateUp1Pre(q, s, gate, up, y, codes, sf, inv, rows);
 }
 
 /// Fused Pair1 lm_head + optional softcap(cap > 0) + exact top-16 into (vals, ids), staging chunk winners in `scratch`.
