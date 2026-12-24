@@ -7,6 +7,7 @@ const rig_ = @import("contract_rig.zig");
 const ref = @import("contract_muse_glimmer_kv8_ref.zig");
 const fp8_ref = @import("contract_muse_glimmer_kv8_fp8_ref.zig");
 const wattn_fp8 = @import("contract_muse_glimmer_wattn_fp8.zig");
+const kv8_q2 = @import("contract_muse_glimmer_kv8_q2.zig");
 
 const c = core.contract.spec;
 const g = core.contract.gates;
@@ -311,6 +312,7 @@ pub const Set = struct {
     pattn: [4]PattnFp8Wht = undefined,
     dec: [2]DecodeFp8Wht = undefined,
     wattn: [4]wattn_fp8.WattnFp8Wht = undefined,
+    q2: kv8_q2.Set = .{},
     used: bool = false,
 
     pub fn add(self: *Set, gpu: check.Gpu, s: cuda.Stream, mod: cuda.Module, merge_fn: cuda.Function, kernels: *std.ArrayList(g.Kernel)) !void {
@@ -352,11 +354,13 @@ pub const Set = struct {
             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .prep_fn = wprep_fn, .fn_k = cfg[0], .gated = cfg[1], .control = cfg[2] };
             try kernels.append(gpu.gpa, x.kernel());
         }
+        try self.q2.add(gpu, s, pattn_g_fn, wprep_fn, wattn_g_fn, kernels);
         self.used = true;
     }
 
     pub fn deinit(self: *Set) void {
         if (self.used) {
+            self.q2.deinit();
             for (&self.qk) |*x| x.deinit();
             for (&self.pattn) |*x| x.deinit();
             for (&self.dec) |*x| x.deinit();

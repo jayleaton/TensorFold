@@ -14,6 +14,7 @@ const prompt_rows = mdl.prompt_rows;
 const round_rows = mdl.round_rows;
 const ring = mdl.ring;
 const tap_rows = mdl.tap_rows;
+const attn_q2_g: f32 = 64.0; // static two-term NVFP4 scale for o_proj input (2.8x headroom over max gated attn amax)
 
 const Pass = struct {
     m: *const Model,
@@ -79,7 +80,7 @@ const Pass = struct {
         return p.project(w, x, out, rows);
     }
 
-    fn slidingAttn(p: Pass, idx: usize, gate: ?u64, gate_ld: usize) !void {
+    fn slidingAttn(p: Pass, idx: usize, gate: ?u64, gate_ld: usize, want_q2: bool) !bool {
         const x = p.m.s;
         const m = p.m;
         const w: cuda.window_attention.Window = .{
@@ -99,14 +100,28 @@ const Pass = struct {
                 const need = @TypeOf(p.k.kv8).wattnScratchBytes(p.chains[0].p0, p.rows, c.sliding_window, m.w.kv_heads);
                 const have = (prompt_rows + 127) / 128 * 128 * m.w.inter;
                 if (need <= have) {
-                    if (gate) |g| return p.k.kv8.wattnGateFp8(p.s, x.q, kr, vr, x.q4_codes, g, gate_ld, x.y, p.chains[0].p0, p.rows, m.w.q_heads, m.w.kv_heads, c.sliding_window, ring);
-                    return p.k.kv8.wattnFp8(p.s, x.q, kr, vr, x.q4_codes, x.att, p.chains[0].p0, p.rows, m.w.q_heads, m.w.kv_heads, c.sliding_window, ring);
+                    if (gate) |g| {
+                        if (want_q2 and p.k.kv8.hasQ2()) {
+                            const rows_128 = (p.rows + 127) / 128 * 128;
+                            try p.k.kv8.wattnGateFp8Q2(p.s, x.q, kr, vr, x.q4_codes, g, gate_ld, x.y, x.y + rows_128 * m.w.q_width, attn_q2_g, p.chains[0].p0, p.rows, m.w.q_heads, m.w.kv_heads, c.sliding_window, ring);
+                            return true;
+                        }
+                        try p.k.kv8.wattnGateFp8(p.s, x.q, kr, vr, x.q4_codes, g, gate_ld, x.y, p.chains[0].p0, p.rows, m.w.q_heads, m.w.kv_heads, c.sliding_window, ring);
+                        return false;
+                    }
+                    try p.k.kv8.wattnFp8(p.s, x.q, kr, vr, x.q4_codes, x.att, p.chains[0].p0, p.rows, m.w.q_heads, m.w.kv_heads, c.sliding_window, ring);
+                    return false;
                 }
             }
-            if (gate) |g| return p.k.win.promptGqaGate(p.s, x.q, kr, vr, g, gate_ld, x.y, p.chains[0].p0, p.rows, w);
-            return p.k.win.prompt(p.s, x.q, kr, vr, x.att, p.chains[0].p0, p.rows, w);
+            if (gate) |g| {
+                try p.k.win.promptGqaGate(p.s, x.q, kr, vr, g, gate_ld, x.y, p.chains[0].p0, p.rows, w);
+                return false;
+            }
+            try p.k.win.prompt(p.s, x.q, kr, vr, x.att, p.chains[0].p0, p.rows, w);
+            return false;
         }
         try p.k.win.decode(p.s, x.q, m.ringOf(idx, false), m.ringOf(idx, true), x.att, x.pos, x.slot, w, 0, p.rows);
+        return false;
     }
 
     fn fullAttn(p: Pass, idx: usize, gate: ?u64, gate_ld: usize) !void {
@@ -149,13 +164,14 @@ const Pass = struct {
         }
     }
 
-    fn fullAttnKv8(p: Pass, idx: usize, src: cuda.qk_rows.Src, gate: ?u64, gate_ld: usize) !void {
+    fn fullAttnKv8(p: Pass, idx: usize, src: cuda.qk_rows.Src, gate: ?u64, gate_ld: usize, want_q2: bool) !bool {
         const x = p.m.s;
         const m = p.m;
         const pb = m.pageBytes();
         const qw = m.w.q_width;
         const pl = m.cacheI8(idx);
         const fp8 = m.kv_fmt == .fp8_wht;
+        var used_q2 = false;
         var row0: usize = 0;
         var at: usize = 0;
         while (at < p.chains.len) : (at += kern.max_segs) {
@@ -195,7 +211,11 @@ const Pass = struct {
             if (p.prompt) {
                 if (fp8) {
                     if (gate) |g| {
-                        try p.k.kv8.promptGateFp8(p.s, qa, pl.kc, pl.vc, g + row0 * gate_ld * 2, gate_ld, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pb);
+                        if (want_q2 and p.k.kv8.hasQ2()) {
+                            const rows_128 = (rows + 127) / 128 * 128;
+                            try p.k.kv8.promptGateFp8Q2(p.s, qa, pl.kc, pl.vc, g + row0 * gate_ld * 2, gate_ld, x.y, x.y + rows_128 * qw, attn_q2_g, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pb);
+                            used_q2 = true;
+                        } else try p.k.kv8.promptGateFp8(p.s, qa, pl.kc, pl.vc, g + row0 * gate_ld * 2, gate_ld, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pb);
                     } else try p.k.kv8.promptFp8(p.s, qa, pl.kc, pl.vc, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pb);
                 } else if (gate) |g| {
                     try p.k.kv8.promptGate(p.s, qa, pl.kc, pl.vc, pl.ks, pl.vs, g + row0 * gate_ld * 2, gate_ld, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pb);
@@ -210,6 +230,7 @@ const Pass = struct {
             }
             row0 += rows;
         }
+        return used_q2;
     }
 };
 
@@ -438,8 +459,10 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             .v_hs = c.head_dim,
         };
         const ag: ?u64 = if (prompt) at[3] else null;
+        const want_q2 = prompt and ag != null and m.kv_fmt == .fp8_wht and k.kv8.hasQ2() and k.attn4.takes(false) and l.o == .nvfp4 and kern.W4a4.eligible2(l.o.nvfp4) and k.w4a4 != null;
+        var attn_q2 = false;
         if (!l.sliding and m.kv_fmt != .bf16) {
-            try p.fullAttnKv8(full_at, src, ag, ld[3]);
+            attn_q2 = try p.fullAttnKv8(full_at, src, ag, ld[3], want_q2);
             full_at += 1;
         } else {
             const qk_shape: cuda.qk_rows.Shape = .{
@@ -463,7 +486,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             }
             try k.qk.rowsFrom(s, src, .{ .h = w.q_heads, .hk = w.kv_heads, .dim = c.head_dim }, qk_shape, x.pos, x.slot, qk_out, rows);
             if (l.sliding) {
-                try p.slidingAttn(sliding_at, ag, ld[3]);
+                attn_q2 = try p.slidingAttn(sliding_at, ag, ld[3], want_q2);
                 sliding_at += 1;
             } else {
                 try p.fullAttn(full_at, ag, ld[3]);
@@ -473,7 +496,13 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
 
         // Elementwise sigmoid attention gate (decode only when fused) + o_proj + post-attention RMSNorm
         if (ag == null) try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
-        try p.attnProject(l.o, false, x.y, x.o, rows);
+        if (attn_q2) {
+            const rows_128 = (rows + 127) / 128 * 128;
+            const ow = l.o.nvfp4;
+            try k.w4a4.?.rows2Pre(s, ow, x.y, x.y + rows_128 * qw, 0, ow.scale / attn_q2_g, x.o, rows);
+        } else {
+            try p.attnProject(l.o, false, x.y, x.o, rows);
+        }
         // TF_MG_MLP4=two: post-attention norm, add and pre-FFN norm hand gate|up its two-term rows in one launch
         const two = if (k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
         if (two != null) {

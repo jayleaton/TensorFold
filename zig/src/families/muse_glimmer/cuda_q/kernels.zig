@@ -123,7 +123,7 @@ pub const Kernels = struct {
         errdefer k.win.unload();
         k.w4a4 = if (cap_major == 12) try W4a4.loadImage(d, if (k.frag) cuda.kernels.muse_glimmer_w4a4_frag else cuda.kernels.muse_glimmer_w4a4) else null;
         errdefer if (k.w4a4) |*q| q.mod.unload();
-        k.kv8 = try kv8_mod.Kv8.load(d);
+        k.kv8 = try kv8_mod.Kv8.load(d, cap_major);
         const env = @import("sys").environment;
         k.kv_fmt = kv8_mod.selectKvFmt(try env.read(?u32, "TF_MG_CUDA_KV", null), cap);
         const ffn = promptFfn(precision, try env.read(?u32, "TF_MG_MLP4", null), try env.read(?u32, "TF_MG_DOWN4", null));

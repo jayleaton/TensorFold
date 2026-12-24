@@ -120,11 +120,13 @@ prep_wattn_kv_fp8_body(const __nv_bfloat16* __restrict__ kr, const __nv_bfloat16
 }
 
 // 3-CTA/SM sliding-window FP8 E4M3 GQA attention with inline Q WHT-128 and pre-regrouped double-buffered KV.
-template <bool GATE>
+template <bool GATE, bool Q2 = false>
 __device__ __forceinline__ void
 wattn_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict__ kv_buf,
                    __nv_bfloat16* __restrict__ out, int p0, int W_, int H_, int HK_, int G_, float scale, int win,
-                   int k0_base, int n_tiles, const __nv_bfloat16* __restrict__ gate = nullptr, int gate_ld = 0) {
+                   int k0_base, int n_tiles, const __nv_bfloat16* __restrict__ gate = nullptr, int gate_ld = 0,
+                   uint8_t* __restrict__ codes_out = nullptr, uint8_t* __restrict__ scales_out = nullptr,
+                   float g_out = 0.0f) {
     using namespace tf_prefill_attention;
     if (W_ <= 0) return;
     extern __shared__ uint4 smem[];
@@ -346,13 +348,15 @@ wattn_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restric
     wht128_out(o, qd);
     const float d0 = __fmul_rn(tdiv(1.0f, l0), WHT_SCALE);
     const float d1 = __fmul_rn(tdiv(1.0f, l1), WHT_SCALE);
+    if constexpr (Q2) __syncthreads();
+    uint2* smem_y = reinterpret_cast<uint2*>(smem);
 #pragma unroll
     for (int c = 0; c < 8; ++c)
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
             const int row_o = rows2[r], d = head * D + 16 * c + 4 * qd;
-            const float f = r ? d1 : d0;
             if (row_o >= W_) continue;
+            const float f = r ? d1 : d0;
             const float y0 = __fmul_rn(o[c][0][2 * r], f), y1 = __fmul_rn(o[c][1][2 * r], f);
             const float y2 = __fmul_rn(o[c][0][2 * r + 1], f), y3 = __fmul_rn(o[c][1][2 * r + 1], f);
             uint2 v;
@@ -367,8 +371,17 @@ wattn_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restric
             } else {
                 v = make_uint2(pack(y0, y1), pack(y2, y3));
             }
-            *reinterpret_cast<uint2*>(out + static_cast<int64_t>(row_o) * H_ * D + d) = v;
+            if constexpr (Q2) {
+                const int r_loc = 8 * r + g;
+                smem_y[r_loc * Q2_SMEM_STRIDE_U2 + hw * 32 + 4 * c + qd] = v;
+            } else {
+                *reinterpret_cast<uint2*>(out + static_cast<int64_t>(row_o) * H_ * D + d) = v;
+            }
         }
+    if constexpr (Q2) {
+        __syncthreads();
+        store_q2_smem<16>(smem_y, row0, head - hw, W_, H_, g_out, codes_out, scales_out);
+    }
 }
 
 #endif  // __CUDA_ARCH__ >= 890

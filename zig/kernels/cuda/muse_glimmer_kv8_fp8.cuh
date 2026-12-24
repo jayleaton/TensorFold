@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "muse_glimmer_kv8_gqa.cuh"
+#include "muse_glimmer_kv8_q2.cuh"
 
 namespace tf_mg_kv8 {
 
@@ -105,12 +106,13 @@ __device__ __forceinline__ void bar_arr_256(int id) { asm volatile("bar.arrive %
 __device__ __forceinline__ void bar_syn_256(int id) { asm volatile("bar.sync %0, 256;\n" ::"r"(id) : "memory"); }
 __device__ __forceinline__ void vland_128() { asm volatile("bar.sync 7, 128;\n" ::: "memory"); }
 
-template <bool GATE>
+template <bool GATE, bool Q2 = false>
 __device__ __forceinline__ void
 gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
                  __nv_bfloat16* __restrict__ out, int p0, int W_, int H_, int HK_, int G_, float scale,
                  const int* __restrict__ PT, long long PS, const __nv_bfloat16* __restrict__ gate = nullptr,
-                 int gate_ld = 0) {
+                 int gate_ld = 0, uint8_t* __restrict__ codes_out = nullptr, uint8_t* __restrict__ scales_out = nullptr,
+                 float g_out = 0.0f) {
     using namespace tf_prefill_attention;
     constexpr int BK = FP8_BK, ROLE = 128;
     const int row_b = HK_ * D;
@@ -329,6 +331,11 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
             fs0[24] = ll[3];
         }
         __syncthreads();
+        if constexpr (Q2) {
+            __syncthreads();
+            store_q2_smem<32>(reinterpret_cast<const uint2*>(smem), row0, head - hw, W_, H_, g_out, codes_out,
+                              scales_out);
+        }
         return;
     }
 
@@ -509,6 +516,7 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
     const float* fs0 = reinterpret_cast<const float*>(smem + FP8_F0) + hw * 32 + g;
     const float ls[4] = {fs0[0], fs0[8], fs0[16], fs0[24]};
     const int rows4[4] = {rA0, rA1, rB0, rB1};
+    uint2* smem_y = reinterpret_cast<uint2*>(smem);
 #pragma unroll
     for (int m = 0; m < 2; ++m) {
         wht128_out(o[m], qd);
@@ -519,8 +527,8 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
                 const int row_o = rows4[2 * m + r], d = head * D + 16 * c + 4 * qd;
-                const float f = r ? d1 : d0;
                 if (row_o >= W_) continue;
+                const float f = r ? d1 : d0;
                 const float y0 = __fmul_rn(o[m][c][0][2 * r], f), y1 = __fmul_rn(o[m][c][1][2 * r], f);
                 const float y2 = __fmul_rn(o[m][c][0][2 * r + 1], f), y3 = __fmul_rn(o[m][c][1][2 * r + 1], f);
                 uint2 v;
@@ -530,8 +538,17 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
                 } else {
                     v = make_uint2(pack(y0, y1), pack(y2, y3));
                 }
-                *reinterpret_cast<uint2*>(out + static_cast<int64_t>(row_o) * H_ * D + d) = v;
+                if constexpr (Q2) {
+                    const int r_loc = 16 * m + 8 * r + g;
+                    smem_y[r_loc * Q2_SMEM_STRIDE_U2 + hw * 32 + 4 * c + qd] = v;
+                } else {
+                    *reinterpret_cast<uint2*>(out + static_cast<int64_t>(row_o) * H_ * D + d) = v;
+                }
             }
+    }
+    if constexpr (Q2) {
+        __syncthreads();
+        store_q2_smem<32>(smem_y, row0, head - hw, W_, H_, g_out, codes_out, scales_out);
     }
 }
 
