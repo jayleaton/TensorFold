@@ -376,11 +376,8 @@ pub const Draft = struct {
         const shape: context.Shape = .{ .block = block, .vocab = c.vocab, .mask = c.mask, .max_depth = @max(block - 1, d.tree_nodes) };
         try context.stage(shape, items, contexts, @alignCast(ids), @alignCast(pos), @alignCast(segs));
         const s = d.t.stream.handle;
-        for ([_]struct { usize, usize }{ .{ l.ids, 4 * B }, .{ l.pos, 4 * B }, .{ l.segs, @sizeOf(context.Segment) * items.len } }) |u| try hip.raw.upload(d.scalars_dev, u[0], st[u[0]..][0..u[1]], s);
-        if (c.causal) {
-            try context.causalMask(block, @alignCast(std.mem.bytesAsSlice(u32, st[l.mask..][0 .. 4 * B])));
-            try hip.raw.upload(d.scalars_dev, l.mask, st[l.mask..][0 .. 4 * B], s);
-        }
+        if (c.causal) try context.causalMask(block, @alignCast(std.mem.bytesAsSlice(u32, st[l.mask..][0 .. 4 * B])));
+        try hip.raw.upload(d.scalars_dev, l.ids, st[l.ids .. l.segs + @sizeOf(context.Segment) * items.len], s);
         d.queued = true;
         const narrow = d.isNarrow(contexts);
         if (narrow) d.times.narrow_frames += 1 else d.times.wide_frames += 1;

@@ -47,9 +47,9 @@ pub const Layout = struct {
         l.ids = 0;
         l.pos = l.ids + 4 * rows;
         l.mask = l.pos + 4 * rows;
-        l.ks = l.mask + 4 * rows;
-        l.segs = a(usize, l.ks + 4 * drafts, 8);
-        l.absorb = l.segs + @sizeOf(context.Segment) * streams;
+        l.segs = a(usize, l.mask + 4 * rows, 8);
+        l.ks = l.segs + @sizeOf(context.Segment) * streams;
+        l.absorb = a(usize, l.ks + 4 * drafts, 8);
         l.top_ids = a(usize, l.absorb + 4 * absorb_slots * c.window, 8);
         l.top_vals = l.top_ids + 4 * drafts * c.topk;
         l.hp = a(usize, l.top_vals + 2 * drafts * c.topk, 8);
@@ -427,9 +427,9 @@ test "the scalars' layout keeps every region apart and aligned" {
     c.topk = 16;
     c.rank = 256;
     const l = Layout.of(c, 3);
-    try std.testing.expect(l.pos >= l.ids + 4 * 24 and l.mask >= l.pos + 4 * 24 and l.ks >= l.mask + 4 * 24);
-    try std.testing.expect(l.segs >= l.ks + 4 * 21);
-    try std.testing.expect(l.absorb >= l.segs + 24 * 3 and l.top_ids >= l.absorb + 4 * 2048);
+    try std.testing.expect(l.pos >= l.ids + 4 * 24 and l.mask >= l.pos + 4 * 24 and l.segs >= l.mask + 4 * 24);
+    try std.testing.expect(l.ks >= l.segs + 24 * 3);
+    try std.testing.expect(l.absorb >= l.ks + 4 * 21 and l.top_ids >= l.absorb + 4 * 2048);
     try std.testing.expect(l.top_vals >= l.top_ids + 4 * 21 * 16 and l.hp >= l.top_vals + 2 * 21 * 16);
     try std.testing.expect(l.total >= l.hp + 2 * 21 * 256);
     for ([_]usize{ l.segs, l.top_ids, l.hp }) |o| try std.testing.expectEqual(@as(usize, 0), o % 8);

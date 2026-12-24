@@ -30,7 +30,29 @@ pub const Scratch = struct {
     pos: u64,
     slot: u64,
     meta: u64,
+    rmeta: u64,
     groups: u64,
+
+    /// Contiguous decode/verify metadata offsets (round_rows=256 -> every section 1024-byte aligned).
+    pub const round_meta_pos: usize = round_rows * 4;
+    pub const round_meta_slot: usize = round_rows * 8;
+    pub const round_meta_rows: usize = round_rows * 12;
+    pub const round_meta_groups: usize = round_rows * 20;
+    pub const round_meta_bytes: usize = round_meta_groups + round_rows * @sizeOf(attn.Group);
+
+    pub const MetaAddrs = struct { ids: u64, pos: u64, slot: u64, meta: u64, groups: u64 };
+
+    /// Active metadata device addresses: contiguous `rmeta` block for decode/verify, chunk-sized arrays for prompts.
+    pub fn metaAddrs(s: Scratch, prompt: bool) MetaAddrs {
+        if (prompt) return .{ .ids = s.ids, .pos = s.pos, .slot = s.slot, .meta = s.meta, .groups = s.groups };
+        return .{
+            .ids = s.rmeta,
+            .pos = s.rmeta + round_meta_pos,
+            .slot = s.rmeta + round_meta_slot,
+            .meta = s.rmeta + round_meta_rows,
+            .groups = s.rmeta + round_meta_groups,
+        };
+    }
 
     pub fn bytes(chunk: usize, window: usize) usize {
         return plan(chunk, window, null) catch unreachable;
@@ -89,7 +111,7 @@ pub const Scratch = struct {
             Take.f(&at, r * 4),
             Take.f(&at, r * 4),
             Take.f(&at, r * @sizeOf(attn.RowMeta)),
-            Take.f(&at, round_rows * @sizeOf(attn.Group)),
+            Take.f(&at, round_meta_bytes),
         };
         if (out) |s| {
             const b = s.buffer.base();
@@ -112,7 +134,8 @@ pub const Scratch = struct {
             s.pos = b + offs[16];
             s.slot = b + offs[17];
             s.meta = b + offs[18];
-            s.groups = b + offs[19];
+            s.rmeta = b + offs[19];
+            s.groups = s.rmeta + round_meta_groups;
         }
         return at;
     }

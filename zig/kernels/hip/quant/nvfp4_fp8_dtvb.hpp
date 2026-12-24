@@ -19,41 +19,50 @@ __device__ __forceinline__ void nv4f_band(int& bx, int& by) {
     bx = in_band / height;
 }
 
-// Stores N_MAX (or runtime tn <= N_MAX) 16-col tiles for one 8-row wave half; keeps tanhf in a single cold pass.
+// Cold out-of-line bf16 logit softcap: avoids HBM read-modify-write and keeps caller epilogue small (0 extra VGPRs).
+__device__ __attribute__((noinline)) uint16_t nv4f_softcap_bf16(uint16_t b, float sc) {
+    return nv4f_bf16_bits(sc * tanhf(nv4f_bf2f(b) / sc));
+}
+
+// Stores N_MAX (or runtime tn <= N_MAX) 16-col tiles for one 8-row wave half; applies softcap in registers before store.
 template <int N_MAX, bool BLK256 = false>
 __device__ __forceinline__ void nv4f_store_row(const Nv4Fp8Args& a, const nv4f_f32x8 (&acc)[N_MAX],
                                                int t0, int tn, int rbase, int c16) {
+    if (rbase >= a.m) return;
     if (__builtin_expect(a.epi != 0, 1)) {
+        if (!BLK256 && __builtin_expect(a.softcap > 0.0f, 0)) {
 #pragma unroll
-        for (int j = 0; j < N_MAX; ++j) {
-            if (j >= tn) break;
-            const int t_out = t0 + j;
-            if (t_out >= a.tiles) break;
-            const Nv4Fp8Tile ot = nv4f_tile(a, t_out);
-            const int col = ot.col + c16;
-            const float fc = ot.cfold[c16] * ot.global;
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int row = rbase + e;
-                if (row >= a.m) continue;
-                const float v = BLK256 ? (acc[j][e] * fc) : (acc[j][e] * a.xsc[row] * fc);
-                static_cast<uint16_t*>(ot.out)[static_cast<long long>(row) * ot.ldo + col] = nv4f_bf16_bits(v);
-            }
-        }
-        if (__builtin_expect(a.softcap > 0.0f, 0)) {
-#pragma nounroll
             for (int j = 0; j < N_MAX; ++j) {
                 if (j >= tn) break;
                 const int t_out = t0 + j;
                 if (t_out >= a.tiles) break;
                 const Nv4Fp8Tile ot = nv4f_tile(a, t_out);
                 const int col = ot.col + c16;
-#pragma nounroll
+                const float fc = ot.cfold[c16] * ot.global;
+#pragma unroll
                 for (int e = 0; e < 8; ++e) {
                     const int row = rbase + e;
                     if (row >= a.m) continue;
-                    uint16_t* dst = static_cast<uint16_t*>(ot.out) + static_cast<long long>(row) * ot.ldo + col;
-                    *dst = nv4f_bf16_bits(a.softcap * tanhf(nv4f_bf2f(*dst) / a.softcap));
+                    const float v = acc[j][e] * a.xsc[row] * fc;
+                    static_cast<uint16_t*>(ot.out)[static_cast<long long>(row) * ot.ldo + col] =
+                        nv4f_softcap_bf16(nv4f_bf16_bits(v), a.softcap);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < N_MAX; ++j) {
+                if (j >= tn) break;
+                const int t_out = t0 + j;
+                if (t_out >= a.tiles) break;
+                const Nv4Fp8Tile ot = nv4f_tile(a, t_out);
+                const int col = ot.col + c16;
+                const float fc = ot.cfold[c16] * ot.global;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int row = rbase + e;
+                    if (row >= a.m) continue;
+                    const float v = BLK256 ? (acc[j][e] * fc) : (acc[j][e] * a.xsc[row] * fc);
+                    static_cast<uint16_t*>(ot.out)[static_cast<long long>(row) * ot.ldo + col] = nv4f_bf16_bits(v);
                 }
             }
         }
