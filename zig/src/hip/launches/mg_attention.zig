@@ -90,8 +90,8 @@ pub const DecodeArgs = extern struct {
 /// attention_abi.hpp's MergeArgs: each row's chunks in order, then out = o / l (x sigmoid(gate)).
 pub const MergeArgs = extern struct { part_o: u64, part_ml: u64, meta: u64, gate: u64 = 0, out: u64, g_ld: c_int, o_ld: c_int, window: c_int, max_chunks: c_int };
 
-/// attention_abi.hpp's MergeQ8Args: fused merge + per-256-K E4M3 quantization into xq [rows][4096], xsc [rows][16].
-pub const MergeQ8Args = extern struct { part_o: u64, part_ml: u64, meta: u64, gate: u64 = 0, xq: u64, xsc: u64, g_ld: c_int, window: c_int, max_chunks: c_int, pad: c_int = 0 };
+/// attention_abi.hpp's MergeQ8Args: fused merge + per-256-K E4M3 quantization into xq [rows][4096], xsc [16][rows].
+pub const MergeQ8Args = extern struct { part_o: u64, part_ml: u64, meta: u64, gate: u64 = 0, xq: u64, xsc: u64, g_ld: c_int, window: c_int, max_chunks: c_int, rows: c_int };
 
 /// attention_abi.hpp's KvWriteArgs: row r's K and V at meta[r].pos into its sequence's pages (kAt, vAt).
 pub const KvWriteArgs = extern struct {
@@ -485,8 +485,10 @@ pub fn mergeQ8For(l: *const Launcher, cache: Cache, r: Rows, m: MergeQ8, s: S) E
     if (!aligned(m.xq, 16) or !aligned(m.xsc, 4) or (m.gate != 0 and !rowsOk(m.gate, m.g_ld, q_width))) return invalid("mg_attention merge_q8");
     const f = if (cache == .i8_wht) l.mg_attention.merge256_q8_wht else l.mg_attention.merge256_q8;
     var a: Args = .{};
-    try a.add(MergeQ8Args{ .part_o = r.part_o, .part_ml = r.part_ml, .meta = r.meta, .gate = m.gate, .xq = m.xq, .xsc = m.xsc, .g_ld = @intCast(m.g_ld), .window = @intCast(r.window), .max_chunks = @intCast(r.max_chunks) });
-    try l.go(f, dim(heads / 2, r.rows, 1), dim(64, 1, 1), 0, s, &a);
+    try a.add(MergeQ8Args{ .part_o = r.part_o, .part_ml = r.part_ml, .meta = r.meta, .gate = m.gate, .xq = m.xq, .xsc = m.xsc, .g_ld = @intCast(m.g_ld), .window = @intCast(r.window), .max_chunks = @intCast(r.max_chunks), .rows = @intCast(r.rows) });
+    // Avoid gfx12 64-multiple gridDim.y workgroup distribution aliasing that spikes merge latency 2.5x.
+    const gy: u32 = if (r.rows >= 64 and r.rows % 64 == 0) r.rows + 1 else r.rows;
+    try l.go(f, dim(heads / 2, gy, 1), dim(64, 1, 1), 0, s, &a);
 }
 
 /// `merge` on another kernel of the same ABI (512-thread contract kernels).

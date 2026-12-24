@@ -105,10 +105,11 @@ __device__ __forceinline__ void merge128(const MergeArgs& a) {
         *reinterpret_cast<const uint2*>(ov);
 }
 
-// grid (16 blocks of 2 heads, rows), 64 threads (2 waves): bit-exact merge + 0-LDS WHT + per-256-K E4M3 quantization.
+// grid (16 blocks of 2 heads, rows [+1 pad]), 64 threads (2 waves): bit-exact merge + 0-LDS WHT + per-256-K E4M3 quant.
 template <class F, bool WHT = false>
 __device__ __forceinline__ void merge256_q8(const MergeQ8Args& a) {
     const int blk = blockIdx.x, row = blockIdx.y;
+    if (row >= a.rows) return;
     const int hl = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int h = blk * 2 + hl, d0 = lane * 4;
     float v[4];
@@ -122,7 +123,7 @@ __device__ __forceinline__ void merge256_q8(const MergeQ8Args& a) {
     const float m = fmaxf(smax[0], smax[1]);
     const float s = m > 0.f ? m / 448.f : 1.f;
     const float inv_s = 1.f / s;
-    if (threadIdx.x == 0) a.xsc[static_cast<long long>(blk) * gridDim.y + row] = s;
+    if (threadIdx.x == 0) a.xsc[static_cast<long long>(blk) * a.rows + row] = s;
     unsigned p = __builtin_amdgcn_cvt_pk_fp8_f32(v[0] * inv_s, v[1] * inv_s, 0, false);
     p = __builtin_amdgcn_cvt_pk_fp8_f32(v[2] * inv_s, v[3] * inv_s, p, true);
     *reinterpret_cast<uint32_t*>(a.xq + static_cast<long long>(row) * (kHeads * kD) + blk * 256 + hl * kD + d0) = p;

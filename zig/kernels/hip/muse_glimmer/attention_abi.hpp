@@ -76,8 +76,8 @@ struct MergeQ8Args {
     const RowMeta* meta;
     const __bf16* gate;  // optional [rows][g_ld]
     uint8_t* xq;         // [rows][4096] e4m3
-    float* xsc;          // [rows][16] f32 block-256 scales
-    int g_ld, window, max_chunks, pad;
+    float* xsc;          // [16][rows] f32 block-256 scales
+    int g_ld, window, max_chunks, rows;
 };
 
 struct KvWriteArgs {
