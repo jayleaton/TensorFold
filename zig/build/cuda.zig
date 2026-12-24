@@ -64,12 +64,12 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const sms = opts.sms;
     const strip = opts.strip;
     // the compiler's version text is an input of every fatbin, so a new nvcc rebuilds them all
-    const version: ?std.Build.LazyPath = if (prebuilt == null and nvcc != null) blk: {
-        const run = b.addSystemCommand(&.{ nvcc.?, "--version" });
+    const version: ?std.Build.LazyPath = if (nvcc) |tool| blk: {
+        const run = b.addSystemCommand(&.{ tool, "--version" });
         run.has_side_effects = true;
         break :blk run.captureStdOut(.{});
     } else null;
-    const compiler_check: ?*std.Build.Step = if (version) |v| @import("cuda_compiler.zig").checkStep(b, v, sms, opts.native_fp_decode) else null;
+    const compiler_check: ?*std.Build.Step = if (prebuilt == null and version != null) @import("cuda_compiler.zig").checkStep(b, version.?, sms, opts.native_fp_decode) else null;
     var images: [kernels.len]?std.Build.LazyPath = @splat(null);
     const fatbin_step = b.step("fatbins", "Build and install the CUDA kernel fatbins alone");
     for (kernels, &images) |k, *image| {
@@ -88,11 +88,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
         b.step("check-pdl-loads", "No global read before a dependent launch's wait in the GLM images, qwen35 glue, qmmf and Flash Next guarded images (needs -Dnvcc)").dependOn(&check.step);
     }
     // MiniMax H3's kernel image: its library and the contract's runner take it
-    const h3_image = if (nvcc) |tool| fatbin(b, tool, version orelse blk: {
-        const run = b.addSystemCommand(&.{ tool, "--version" });
-        run.has_side_effects = true;
-        break :blk run.captureStdOut(.{});
-    }, catalog.standalone[0], sms) else null;
+    const h3_image = if (nvcc) |tool| fatbin(b, tool, version.?, catalog.standalone[0], sms) else null;
     @import("h3_host.zig").library(b, target, optimize, h3_image);
     // MiniMax-H3-Image's decoder and prompt kernel images, built to the served flags, for the contract
     const h3_image_fatbins: [2]?std.Build.LazyPath = if (nvcc) |tool| .{

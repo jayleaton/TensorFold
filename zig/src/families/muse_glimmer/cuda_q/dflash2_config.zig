@@ -166,6 +166,7 @@ pub const DKernels = struct {
     conv: Function,
     conv_vec8: Function,
     attn_part: Function,
+    attn_1pass: Function,
     attn_merge: Function,
     topk_part: Function, // tf_fn_df2_topk16 in two launches: 16 vocab chunks a row, then their merge
     topk_merge: Function,
@@ -183,6 +184,8 @@ pub const DKernels = struct {
         errdefer mod_m.unload();
         const attn_part = try mod_m.function("tf_mg_draft_attn_part");
         try attn_part.allowDynamicShared(attn_shared);
+        const attn_1pass = try mod_m.function("tf_mg_draft_attn_1pass");
+        try attn_1pass.allowDynamicShared(attn_shared);
         return .{
             .mod_d = mod_d,
             .mod_a = mod_a,
@@ -193,6 +196,7 @@ pub const DKernels = struct {
             .conv = try mod_d.function("tf_rcd_conv"),
             .conv_vec8 = try mod_m.function("tf_mg_draft_conv_vec8"),
             .attn_part = attn_part,
+            .attn_1pass = attn_1pass,
             .attn_merge = try mod_a.function("tf_rcd_attn_merge"),
             .topk_part = try mod_m.function("tf_mg_draft_topk_part"),
             .topk_merge = try mod_t.function("tf_fn_df2_topk16_merge"),

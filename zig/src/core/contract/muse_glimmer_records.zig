@@ -203,6 +203,16 @@ pub const cuda = [_]R{
         },
     },
     .{
+        .launch = .{ .name = "muse_glimmer_draft tf_mg_draft_attn_1pass", .image = "muse_glimmer_draft", .symbol = "tf_mg_draft_attn_1pass", .threads = 256, .dynamic = 49664, .opt_in = true, .min_sm = 80 },
+        .usage = .{
+            .{ .regs = 152, .static = 0, .bound = 256 },
+            .{ .regs = 168, .static = 0, .bound = 256 },
+            .{ .regs = 168, .static = 0, .bound = 256 },
+            .{ .regs = 128, .static = 0, .bound = 256 },
+            .{ .regs = 128, .static = 0, .bound = 256 },
+        },
+    },
+    .{
         .launch = .{ .name = "muse_glimmer_draft tf_mg_draft_topk_part", .image = "muse_glimmer_draft", .symbol = "tf_mg_draft_topk_part", .threads = 256, .min_sm = 80 },
         .usage = .{
             .{ .regs = 102, .static = 2128, .bound = 256 },

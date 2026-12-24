@@ -61,6 +61,27 @@ extern "C" __global__ void __launch_bounds__(tf_mg_draft::THREADS)
     tf_mg_draft::attn_part<tf_mg_draft::NO_BLOCK>(Q, segs, PM, PL, PO, kv_heads, cap, scale);
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+extern "C" __global__ void __launch_bounds__(tf_mg_draft::THREADS, 2)
+#else
+extern "C" __global__ void __launch_bounds__(tf_mg_draft::THREADS)
+#endif
+    tf_ctl_mg_draft_attn_1pass_floor(const __nv_bfloat16* __restrict__ Q, const tf_mg_draft::Segment* __restrict__ segs,
+                                     __nv_bfloat16* __restrict__ O, int kv_heads, float scale) {
+    tf_mg_draft::attn_1pass<tf_mg_draft::FLOOR>(Q, segs, O, kv_heads, scale);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+extern "C" __global__ void __launch_bounds__(tf_mg_draft::THREADS, 2)
+#else
+extern "C" __global__ void __launch_bounds__(tf_mg_draft::THREADS)
+#endif
+    tf_ctl_mg_draft_attn_1pass_no_block(const __nv_bfloat16* __restrict__ Q,
+                                        const tf_mg_draft::Segment* __restrict__ segs, __nv_bfloat16* __restrict__ O,
+                                        int kv_heads, float scale) {
+    tf_mg_draft::attn_1pass<tf_mg_draft::NO_BLOCK>(Q, segs, O, kv_heads, scale);
+}
+
 extern "C" __global__ void __launch_bounds__(tf_mg_draft::THREADS)
     tf_ctl_mg_draft_topk_ties(const uint16_t* __restrict__ logits, tf_mg_draft::TopkArgs a, float* __restrict__ pv,
                               int* __restrict__ pi, int* __restrict__ pbad) {

@@ -36,12 +36,15 @@ fn int(x: usize) c_int {
 
 // --- block attention ---
 
-const AttnEntry = struct { name: []const u8, part: [:0]const u8, control: bool = true };
+const AttnEntry = struct { name: []const u8, part: [:0]const u8, control: bool = true, one_pass: bool = false };
 
 const attn_entries = [_]AttnEntry{
     .{ .name = "cuda muse_glimmer tf_mg_draft_attn_part (16-row blocks over a 2,048-key window, merged)", .part = "tf_mg_draft_attn_part", .control = false },
     .{ .name = "control: muse_glimmer tf_mg_draft_attn_part's window starts one key low", .part = "tf_ctl_mg_draft_attn_floor" },
     .{ .name = "control: muse_glimmer tf_mg_draft_attn_part leaves the block's own rows out", .part = "tf_ctl_mg_draft_attn_no_block" },
+    .{ .name = "cuda muse_glimmer tf_mg_draft_attn_1pass (16-row blocks over a 2,048-key window, single pass)", .part = "tf_mg_draft_attn_1pass", .control = false, .one_pass = true },
+    .{ .name = "control: muse_glimmer tf_mg_draft_attn_1pass's window starts one key low", .part = "tf_ctl_mg_draft_attn_1pass_floor", .one_pass = true },
+    .{ .name = "control: muse_glimmer tf_mg_draft_attn_1pass leaves the block's own rows out", .part = "tf_ctl_mg_draft_attn_1pass_no_block", .one_pass = true },
 };
 
 /// Rows: streams; k: stream 0's end. 16 short streams, 4 past a wrapped ring, the first block, window edges.
@@ -158,6 +161,14 @@ const Attn = struct {
     }
 
     pub fn run(self: *Attn, rig: *rig_.Rig) !void {
+        if (self.entry.one_pass) {
+            var a: cuda.Args = .{};
+            for ([_]u64{ self.dev[0], self.dev[1], self.dev[5] }) |v| a.add(v);
+            a.add(int(kv_heads));
+            a.add(scale);
+            try cuda.launch.launch(self.part, .{ .grid = .{ .x = kv_heads, .y = @intCast(self.streams), .z = 1 }, .block = .{ .x = 256 }, .shared = attn_shared }, rig.s, &a);
+            return;
+        }
         var a: cuda.Args = .{};
         for (self.dev[0..5]) |v| a.add(v);
         a.add(int(kv_heads));

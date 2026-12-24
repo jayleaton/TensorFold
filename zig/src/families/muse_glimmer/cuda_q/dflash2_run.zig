@@ -441,15 +441,19 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
 
         // Bidirectional block + sliding context attention
         const aseg = self.asegs + i * S * @sizeOf(AttnSeg);
-        {
+        if (S >= 3) {
+            var a: cuda.Args = .{};
+            for ([_]u64{ self.q_rot, aseg, self.att }) |v| a.add(v);
+            a.add(int(self.kv_heads));
+            a.add(attn_scale);
+            try cuda.launch.launch(self.dk.attn_1pass, .{ .grid = .{ .x = @intCast(self.kv_heads), .y = @intCast(S), .z = 1 }, .block = .{ .x = 256 }, .shared = attn_shared }, self.s, &a);
+        } else {
             var a: cuda.Args = .{};
             for ([_]u64{ self.q_rot, aseg, self.pm, self.pl, self.po }) |v| a.add(v);
             a.add(int(self.kv_heads));
             a.add(int(chunks));
             a.add(attn_scale);
             try cuda.launch.launch(self.dk.attn_part, .{ .grid = .{ .x = @intCast(self.kv_heads), .y = @intCast(S), .z = @intCast(chunks) }, .block = .{ .x = 256 }, .shared = attn_shared }, self.s, &a);
-        }
-        {
             var b: cuda.Args = .{};
             for ([_]u64{ self.pm, self.pl, self.po, self.att }) |v| b.add(v);
             b.add(int(rows));
