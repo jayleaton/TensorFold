@@ -122,14 +122,14 @@ pub fn choose(m: usize, epi: Epi) Kind {
     return .f256_w128_16w;
 }
 
-/// Picks row-scaled FP8 WMMA kernel, specializing narrow non-pair N<=10240.
+/// Picks row-scaled FP8 WMMA kernel, specializing narrow non-pair N<=10240 for M=33..512.
 pub fn chooseFor(m: usize, epi: Epi, tiles: u32) Kind {
     if (epi != .swiglu and tiles <= 640) {
         if (m > 32 and m <= 96) return .f96_b144_18w;
         if (m > 96 and m <= 160) return .f160_b144_10w;
         if (m > 160 and m <= 192) return .f192_b144_12w;
         if (m > 192 and m <= 224) return .f224_b144_14w;
-        if (m > 224) return .f256_b144_16w;
+        if (m > 224 and m <= 512) return .f256_b144_16w;
     }
     return choose(m, epi);
 }
@@ -434,6 +434,8 @@ test "nvfp4_fp8 chooses pipelined A-in-LDS and LUT DTVB across all row counts" {
     try std.testing.expectEqual(Kind.f224_b144_14w, chooseFor(193, .bf16, 544));
     try std.testing.expectEqual(Kind.f96_w128_12w, chooseFor(96, .f32, 12628));
     try std.testing.expectEqual(Kind.f256_b144_16w, chooseFor(256, .bf16, 544));
+    try std.testing.expectEqual(Kind.f256_b144_16w, chooseFor(512, .bf16, 544));
+    try std.testing.expectEqual(Kind.f256_w128_16w, chooseFor(1024, .bf16, 544));
     try std.testing.expectEqual(Kind.f16_b256, chooseBlk256(16));
     try std.testing.expectEqual(Kind.f32_b256, chooseBlk256(32));
     try std.testing.expectEqual(Kind.f64_b256_w32, chooseBlk256(64));
@@ -452,6 +454,7 @@ test "nvfp4_fp8 chooses pipelined A-in-LDS and LUT DTVB across all row counts" {
     try std.testing.expectEqual(Kind.f64_w128_b256, chooseBlk256For(192, 4096));
     try std.testing.expectEqual(Kind.f256_b112_16w_b256, chooseBlk256For(193, 4096));
     try std.testing.expectEqual(Kind.f64_b256, chooseBlk256For(256, 4096));
+    try std.testing.expectEqual(Kind.f64_b256, chooseBlk256For(2048, 4096));
 }
 
 test "nvfp4_fp8 refuses missing column folds and invalid shapes" {

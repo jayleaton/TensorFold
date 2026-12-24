@@ -46,6 +46,19 @@ pub const Scratch = struct {
         return @min(round_rows * chunks(window), @max(group_units * chunks(window), round_rows * 128));
     }
 
+    /// Quantized E4M3 activation + scale pair in device scratch.
+    pub const Q8 = struct { xq: u64, xsc: u64 };
+
+    /// Prompt-chunk E4M3 activation + scales for hidden and o_proj, aliased into `x` (dead during o_proj).
+    pub fn promptHiddenQ8(s: Scratch, chunk: usize) Q8 {
+        return .{ .xq = s.x, .xsc = s.x + std.mem.alignForward(usize, chunk * c.hidden, 256) };
+    }
+
+    /// Prompt-chunk E4M3 activation + BLK256 scales for mlp_down, aliased into contiguous dead `q..v` buffers.
+    pub fn promptMlpQ8(s: Scratch, chunk: usize) Q8 {
+        return .{ .xq = s.q, .xsc = s.q + std.mem.alignForward(usize, chunk * c.intermediate, 256) };
+    }
+
     pub fn plan(chunk: usize, window: usize, out: ?*Scratch) !usize {
         var at: usize = 0;
         const Take = struct {
@@ -187,6 +200,15 @@ test "muse_glimmer hip plan: scratch planning grows with the chunk" {
     // the partials stop at a long window's rows times chunks: a round past them runs in row parts
     try std.testing.expect(Scratch.bytes(2048, 1 << 20) >= Scratch.bytes(2048, 32768));
     try std.testing.expectEqual(@as(usize, 512 << 20), attn.partOBytes(Scratch.units(1 << 20), 1));
+    // prompt FP8 Q8 scratch aliases stay strictly inside `x` and `[q, act)` for every chunk size
+    for ([_]usize{ round_rows, 1024, 2048, 4096 }) |chunk| {
+        const x_bytes = chunk * c.hidden * 2;
+        const hq_need = std.mem.alignForward(usize, chunk * c.hidden, 256) + chunk * (c.q_width / 256) * @sizeOf(f32);
+        try std.testing.expect(hq_need <= x_bytes);
+        const qv_bytes = chunk * (4 * c.q_width + 2 * c.kv_width) * 2;
+        const mq_need = std.mem.alignForward(usize, chunk * c.intermediate, 256) + chunk * (c.intermediate / 256) * @sizeOf(f32);
+        try std.testing.expect(mq_need <= qv_bytes);
+    }
 }
 
 /// Most shared global pages: page ids stay well inside the kernels' 32-bit page arithmetic.

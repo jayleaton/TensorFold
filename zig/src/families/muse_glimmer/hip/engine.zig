@@ -14,7 +14,6 @@ const Part = plan.Part;
 const Allocator = std.mem.Allocator;
 const DeviceBuffer = hip.DeviceBuffer;
 const attn = hip.mg_attention;
-const pre = hip.mg_prefill;
 
 /// Rows a decode or verify forward takes at most (all streams' windows together).
 pub const round_rows = 256;
@@ -59,8 +58,6 @@ pub const Engine = struct {
     ops: ops.Ops,
     w: wts.Weights,
     launcher: hip.Launcher,
-    pre_mod: hip.Module,
-    pre: pre.Kernels,
     arena: hip.Arena,
     drawer: serve.draw.Drawer,
     scratch: Scratch,
@@ -126,11 +123,7 @@ pub const Engine = struct {
         errdefer e.ops.unload();
         e.launcher = try hip.Launcher.load(&e.driver, dev.policy.choices(), hip.kernels.images);
         errdefer e.launcher.unload();
-        if (!e.launcher.nvfp4_wmma.wmma12) return error.MuseGlimmerHipNeedsGfx12;
-        e.pre_mod = try hip.Module.load(&e.driver, hip.kernels.images[@backingInt(hip.kernels.Group.mg_prefill)]);
-        errdefer e.pre_mod.unload();
-        e.pre = try pre.Kernels.load(e.pre_mod, hip.kernels.arch);
-        if (!e.pre.gfx12) return error.MuseGlimmerHipNeedsGfx12;
+        if (!e.launcher.nvfp4_wmma.wmma12 or !e.launcher.nvfp4_fp8.wmma12) return error.MuseGlimmerHipNeedsGfx12;
         e.w = try wts.load(a, io, &e.driver, dir, &e.launcher.nvfp4_wmma, &e.launcher.nvfp4_fp8, e.stream);
         errdefer e.w.deinit();
         e.arena = try hip.Arena.init(&e.driver, 8 << 20);
@@ -203,7 +196,6 @@ pub const Engine = struct {
         }
         e.drawer.deinit();
         e.arena.deinit();
-        e.pre_mod.unload();
         e.launcher.unload();
         e.w.deinit();
         e.ops.unload();
@@ -223,33 +215,21 @@ pub const Engine = struct {
         return .{ .l = &e.launcher, .bf16 = true, .stream = e.stream.handle, .arena = &e.arena };
     }
 
-    /// out = x times the records: prompt rows by BF16 GEMM, decode/verify rows by batch-invariant FP8 WMMA.
-    fn project(e: *Engine, x: u64, ps: []const ops.Proj, outs: []const u64, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi, gemm: bool, prequant: bool) !void {
-        if (!gemm) {
-            var fp: [hip.nvfp4_fp8.most_parts]hip.nvfp4_fp8.Part = undefined;
-            for (ps, outs, 0..) |p, o, i| fp[i] = p.partFp8(o);
-            if (!prequant) try e.launcher.nvfp4_fp8.quantX(&e.driver, x, k, rows, k, e.scratch.xq, e.scratch.xsc, e.stream.handle);
-            return e.launcher.nvfp4_fp8.go(&e.driver, e.scratch.xq, e.scratch.xsc, rows, k, fp[0..ps.len], epi, e.stream.handle);
-        }
-        var wp: [hip.nvfp4_wmma.most_parts]hip.nvfp4_wmma.Part = undefined;
-        for (ps, outs, 0..) |p, o, i| wp[i] = p.part(o);
-        const a = try gemmArgs(x, wp[0..ps.len], k, rows, epi);
-        if (epi == .swiglu) return e.pre.swiglu(&e.driver, a, e.stream.handle);
-        try e.pre.gemm(&e.driver, a, e.stream.handle);
+    /// out = (xq, xsc) times the records via batch-invariant W4A8 FP8 WMMA across prompt and decode/verify rows.
+    fn project(e: *Engine, xq: u64, xsc: u64, ps: []const ops.Proj, outs: []const u64, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !void {
+        var fp: [hip.nvfp4_fp8.most_parts]hip.nvfp4_fp8.Part = undefined;
+        for (ps, outs, 0..) |p, o, i| fp[i] = p.partFp8(o);
+        return e.launcher.nvfp4_fp8.go(&e.driver, xq, xsc, rows, k, fp[0..ps.len], epi, e.stream.handle);
     }
 
-    /// o = x . p then h += rms(o)*pw; decode/verify uses blk256 activation scales and fuses next E4M3 quant.
-    fn projectAdd(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64, gemm: bool, prequant: bool) !void {
+    /// o = x . p via BLK256 FP8 WMMA, then h += rms(o)*pw and fused next-projection E4M3 quantization into `next_q8`.
+    fn projectAdd(e: *Engine, x: u64, in_q8: Scratch.Q8, next_q8: Scratch.Q8, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64, prequant: bool) !void {
         const d = e.scratch;
         const cfg = &e.w.config;
-        if (!gemm) {
-            const fp = [_]hip.nvfp4_fp8.Part{p.partFp8(d.o)};
-            if (!prequant) try e.launcher.nvfp4_fp8.quantXBlk256(&e.driver, x, k, rows, k, d.xq, d.xsc, e.stream.handle);
-            try e.launcher.nvfp4_fp8.goBlk256(&e.driver, d.xq, d.xsc, rows, k, &fp, .bf16, e.stream.handle);
-            return e.ops.postAddRmsQ8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.xq, d.xsc, rows, c.hidden);
-        }
-        try e.project(x, &.{p}, &.{d.o}, k, rows, .bf16, true, false);
-        try e.ops.postAddRms(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, rows, c.hidden);
+        const fp = [_]hip.nvfp4_fp8.Part{p.partFp8(d.o)};
+        if (!prequant) try e.launcher.nvfp4_fp8.quantXBlk256(&e.driver, x, k, rows, k, in_q8.xq, in_q8.xsc, e.stream.handle);
+        try e.launcher.nvfp4_fp8.goBlk256(&e.driver, in_q8.xq, in_q8.xsc, rows, k, &fp, .bf16, e.stream.handle);
+        return e.ops.postAddRmsQ8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, next_q8.xq, next_q8.xsc, rows, c.hidden);
     }
 
     /// Whether `seg`'s prompt rows and their sliding window fit in `seg.slot`'s own ring without aliasing.
@@ -401,20 +381,18 @@ pub const Engine = struct {
             };
             at += seg.tokens.len;
         }
-        if (prompt) {
-            try e.ops.rms(s, d.h, e.w.layers[0].input_norm, d.x, rows, hidden, cfg.rms_norm_eps);
-        } else {
-            try e.ops.rmsQ8(s, d.h, e.w.layers[0].input_norm, d.xq, d.xsc, rows, hidden, cfg.rms_norm_eps);
-        }
+        const hq: Scratch.Q8 = if (prompt) d.promptHiddenQ8(e.chunk) else .{ .xq = d.xq, .xsc = d.xsc };
+        const mq: Scratch.Q8 = if (prompt) d.promptMlpQ8(e.chunk) else .{ .xq = d.xq, .xsc = d.xsc };
+        try e.ops.rmsQ8(s, d.h, e.w.layers[0].input_norm, hq.xq, hq.xsc, rows, hidden, cfg.rms_norm_eps);
         for (e.w.layers, 0..) |l, li| {
-            try e.project(d.x, &.{ l.q, l.k, l.v, l.gate }, &.{ d.q, d.k, d.v, d.g }, hidden, rows, .bf16, prompt, !prompt);
+            try e.project(hq.xq, hq.xsc, &.{ l.q, l.k, l.v, l.gate }, &.{ d.q, d.k, d.v, d.g }, hidden, rows, .bf16);
             const inv = if (l.sliding) e.w.inv else 0;
             try e.qkKv(li, inv, rows, if (use_wide) segments[0].slot else null);
             try e.attend(li, segments, rows, prompt, use_wide);
-            try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, prompt, !prompt);
-            try e.project(d.x, &.{ l.mlp_gate, l.mlp_up }, &.{ d.act, d.act }, hidden, rows, .swiglu, prompt, !prompt);
+            try e.projectAdd(d.att, hq, hq, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, !prompt);
+            try e.project(hq.xq, hq.xsc, &.{ l.mlp_gate, l.mlp_up }, &.{ d.act, d.act }, hidden, rows, .swiglu);
             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
-            try e.projectAdd(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, prompt, false);
+            try e.projectAdd(d.act, mq, hq, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, false);
             if (e.taps) |t| if (std.mem.indexOfScalar(u32, t.layers, @intCast(li)) != null) {
                 if (!prompt and t.takePlan != null) {
                     try t.takePlan.?(t.ctx, @intCast(li), d.h, d.pos, d.slot, rows, s);
@@ -425,25 +403,21 @@ pub const Engine = struct {
         }
         if (heads == 0) return;
         const head_part = [_]hip.nvfp4_fp8.Part{e.w.head.partFp8(d.logits)};
-        if (!prompt) {
+        if (!prompt or segments.len == 1) {
             const off = rows - heads;
-            try e.launcher.nvfp4_fp8.goSoftcap(&e.driver, d.xq + off * hidden, d.xsc + off * 4, heads, hidden, &head_part, .bf16, cfg.final_logit_softcapping, s.handle);
+            try e.launcher.nvfp4_fp8.goSoftcap(&e.driver, hq.xq + off * hidden, hq.xsc + off * 4, heads, hidden, &head_part, .bf16, cfg.final_logit_softcapping, s.handle);
             if (argmax) {
                 e.arena.reset();
                 try e.drawOps().argmaxRows(.{ .ptr = d.logits, .kind = .bf16 }, heads, c.vocab, e.drawer.argmaxAt());
             }
             return;
         }
-        var hx = d.x + (rows - heads) * hidden * 2;
-        if (segments.len > 1) {
-            var end: usize = 0;
-            for (segments, 0..) |seg, i| {
-                end += seg.tokens.len;
-                try check(&e.driver, e.driver.api.hipMemcpyDtoDAsync(@ptrFromInt(d.h + i * hidden * 2), @ptrFromInt(d.x + (end - 1) * hidden * 2), hidden * 2, s.handle));
-            }
-            hx = d.h;
+        var end: usize = 0;
+        for (segments, 0..) |seg, i| {
+            end += seg.tokens.len;
+            try check(&e.driver, e.driver.api.hipMemcpyDtoDAsync(@ptrFromInt(d.xq + i * hidden), @ptrFromInt(hq.xq + (end - 1) * hidden), hidden, s.handle));
+            try check(&e.driver, e.driver.api.hipMemcpyDtoDAsync(@ptrFromInt(d.xsc + i * 4), @ptrFromInt(hq.xsc + (end - 1) * 4), 4, s.handle));
         }
-        try e.launcher.nvfp4_fp8.quantX(&e.driver, hx, hidden, heads, hidden, d.xq, d.xsc, s.handle);
         try e.launcher.nvfp4_fp8.goSoftcap(&e.driver, d.xq, d.xsc, heads, hidden, &head_part, .bf16, cfg.final_logit_softcapping, s.handle);
     }
 
@@ -561,36 +535,4 @@ test "muse_glimmer hip: the prompt cache budget is finite and nonnegative" {
     try std.testing.expectEqual(@as(?usize, 0), try cacheAsked(0));
     try std.testing.expectEqual(@as(?usize, 3 << 29), try cacheAsked(1.5));
     for ([_]f64{ -1, std.math.nan(f64), std.math.inf(f64), 1 << 32 }) |g| try std.testing.expectError(error.BadCacheBudget, cacheAsked(g));
-}
-
-/// The prompt GEMM's launch over the projections' records: contiguous segments, or SwiGLU's gate and up pair.
-fn gemmArgs(x: u64, parts: []const hip.nvfp4_wmma.Part, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !pre.Args {
-    if (epi == .f32 or parts.len == 0 or parts.len > 4) return error.Invalid;
-    if (epi == .swiglu and parts.len != 2) return error.Invalid;
-    const ki: c_int = @intCast(k);
-    var a: pre.Args = .{ .x = x, .seg = undefined, .ldx = ki, .m = @intCast(rows), .n = 0, .k = ki, .nseg = @intCast(parts.len), .rec = 1 };
-    for (&a.seg) |*g| g.* = .{ .w = 0, .y = 0, .s2 = 0, .ldy = 0, .n0 = 0, .n = 0 };
-    for (parts, 0..) |p, i| {
-        const n: c_int = @intCast(p.n);
-        a.seg[i] = .{ .w = p.pack, .y = p.out, .s2 = p.global, .ldy = @intCast(p.ldo), .n0 = if (epi == .swiglu) 0 else a.n, .n = n };
-        a.n += n;
-    }
-    return a;
-}
-
-test "prompt GEMM args pack projections as contiguous segments and SwiGLU as a pair" {
-    const P = hip.nvfp4_wmma.Part;
-    const qkvg = [_]P{
-        .{ .pack = 16, .out = 32, .global = 1, .n = 4096, .ldo = 4096 },
-        .{ .pack = 48, .out = 64, .global = 2, .n = 256, .ldo = 256 },
-        .{ .pack = 80, .out = 96, .global = 3, .n = 256, .ldo = 256 },
-        .{ .pack = 112, .out = 128, .global = 4, .n = 4096, .ldo = 4096 },
-    };
-    const a = try gemmArgs(256, &qkvg, 6656, 2048, .bf16);
-    try pre.validate(a, .{});
-    try std.testing.expectEqual(@as(c_int, 4608), a.seg[3].n0);
-    try std.testing.expectEqual(@as(c_int, 1), a.rec);
-    const gu = [_]P{ .{ .pack = 16, .out = 32, .global = 1, .n = 19968, .ldo = 19968 }, .{ .pack = 48, .out = 32, .global = 2, .n = 19968, .ldo = 19968 } };
-    try pre.validate(try gemmArgs(256, &gu, 6656, 300, .swiglu), .{ .pair = true });
-    try std.testing.expectError(error.Invalid, gemmArgs(256, &gu, 6656, 300, .f32));
 }
