@@ -8,9 +8,9 @@ namespace tf_mg4 {
 using Head2_64s3 = Geo<64, 128, 2, 4, 3, 1, 2>;
 using Head2_64s4 = Geo<64, 128, 2, 4, 4, 1, 2>;
 using Head2_128_192 = Geo<128, 192, 2, 4, 3, 1, 2>;
-using Head2_64_64 = Geo<64, 64, 2, 2, 4, 1, 2>;
+using Head2_64_64 = Geo<64, 64, 2, 2, 4, 1, 2, false, false, false>;
 using Head2_128_64 = Geo<128, 64, 4, 2, 4, 1, 2, false, false, false>;
-using Head2_192_64 = Geo<192, 64, 6, 2, 5, 1, 2, true, false>;
+using Head2_192_64 = Geo<192, 64, 6, 2, 5, 1, 2, true, false, false>;
 static_assert(Head2_64s3::SMEM == 27696 && Head2_64s4::SMEM == 36928 && Head2_128_192::SMEM == 48432);
 static_assert(Head2_64_64::SMEM == 27712 && Head2_128_64::SMEM == 46144 && Head2_192_64::SMEM == 80720 &&
               Head2_64_64::THREADS == 128 && Head2_128_64::THREADS == 256 && Head2_192_64::THREADS == 416);
@@ -78,7 +78,7 @@ __device__ __forceinline__ void gemm2_head128(const uint8_t* __restrict__ codes,
             xfer = stride;
             src = (sc ? ws : reinterpret_cast<const uint8_t*>(w)) + static_cast<size_t>(tile) * KG * stride;
             dst = sc ? offsetof(Stage, sb) + bt * 256 : offsetof(Stage, b) + bt * 2048;
-            pol = tf_common::l2_evict_first_policy();
+            pol = G::EVICT_B ? tf_common::l2_evict_first_policy() : l2_evict_normal();
         }
     }
     auto issue = [&](int s, int step) {

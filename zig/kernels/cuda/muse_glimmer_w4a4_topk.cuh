@@ -5,7 +5,7 @@
 
 namespace tf_mg4 {
 
-using Pair1Topk = Geo<128, 128, 1, 8, 3, 1, 1, true, true>;
+using Pair1Topk = Geo<128, 128, 1, 8, 3, 1, 1, true, true, false>;
 constexpr int TOPK_TILE_LD = 136;
 constexpr int TOPK_TILE_BYTES = 128 * TOPK_TILE_LD * 2;
 struct TopkState {
@@ -94,7 +94,7 @@ __device__ __forceinline__ void gemm_p1_topk16(const uint8_t* __restrict__ codes
         const uint32_t b_stride = sc ? 256u : 2048u;
         const uint8_t* b_root = sc ? ws : reinterpret_cast<const uint8_t*>(w);
         const uint64_t pol_a = tf_common::l2_evict_last_policy();
-        const uint64_t pol_b = tf_common::l2_evict_first_policy();
+        const uint64_t pol_b = G::EVICT_B ? tf_common::l2_evict_first_policy() : l2_evict_normal();
         int gstep = 0;
         for (int tile_id = tile_beg; tile_id < tile_end; ++tile_id) {
             const int tidx = tile_id - tile_beg;
