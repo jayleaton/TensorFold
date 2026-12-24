@@ -1,6 +1,7 @@
 // Muse Glimmer 1.5 prompt MLP as trained: NVFP4 rows x NVFP4 qmm.pack/frag weights (W4A4) on the block-scaled FP4 mma.
 
 #include "muse_glimmer_w4a4_core.cuh"
+#include "muse_glimmer_w4a4_qkvg.cuh"
 
 // Static scale rows (the serving package\x27s input_scale, g = 1 / input_scale), laid out by put() for the GEMMs.
 extern "C" __global__ void __launch_bounds__(128)
@@ -289,6 +290,37 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
 
 extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2) tf_mg4_gemm2_swiglu_q2(TF_MG4_Q2_ARGS) {
     tf_mg4::gemm_swiglu_q2<tf_mg4::Pair2, false>(TF_MG4_Q2_PASS);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+    tf_mg4_rope_cs(const float* __restrict__ inv, float* __restrict__ cos_out, float* __restrict__ sin_out, int p0,
+                   int M) {
+    tf_mg4::rope_cs_body(inv, cos_out, sin_out, p0, M);
+}
+
+extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
+    tf_mg4_gemm2_qkvg_sliding(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                              const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                              const uint8_t* __restrict__ ws, float alpha, const float* __restrict__ q_norm,
+                              const float* __restrict__ k_norm, const float* __restrict__ rope_cos,
+                              const float* __restrict__ rope_sin, __nv_bfloat16* __restrict__ q_out,
+                              __nv_bfloat16* __restrict__ gate_out, __nv_bfloat16* __restrict__ kr,
+                              __nv_bfloat16* __restrict__ vr, int p0, int ring, int M, int H, int HK, int K, float eps,
+                              int group) {
+    tf_mg4::gemm2_qkvg<true, false>(codes, xs, inv, w, ws, alpha, q_norm, k_norm, rope_cos, rope_sin, q_out, gate_out,
+                                    kr, vr, nullptr, 0, p0, ring, M, H, HK, K, eps, group);
+}
+
+extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
+    tf_mg4_gemm2_qkvg_full(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                           const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                           const uint8_t* __restrict__ ws, float alpha, const float* __restrict__ q_norm,
+                           const float* __restrict__ k_norm, __nv_bfloat16* __restrict__ q_out,
+                           __nv_bfloat16* __restrict__ gate_out, uint8_t* __restrict__ kc, uint8_t* __restrict__ vc,
+                           const int* __restrict__ pt, long long page_bytes, int p0, int M, int H, int HK, int K,
+                           float eps, int group) {
+    tf_mg4::gemm2_qkvg<false, false>(codes, xs, inv, w, ws, alpha, q_norm, k_norm, nullptr, nullptr, q_out, gate_out,
+                                     kc, vc, pt, page_bytes, p0, 0, M, H, HK, K, eps, group);
 }
 
 // The gate-3 baselines: the same GEMMs with B fragments by frag_b1; the contract wants every output byte equal.
