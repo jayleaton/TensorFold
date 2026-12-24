@@ -492,7 +492,7 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
                 mma_e4m3(o[1][c][1], pa[1][j], b_cur.z, b_cur.w);
                 if (c + 1 < 8) b_cur = b_nxt;
             }
-            if (j == 1 && t + 2 < tiles) {
+            if (j == 2 && t + 2 < tiles) {
                 cp_wait<1>();
                 bar_arr_256(1 + slot);
             }

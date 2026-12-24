@@ -28,18 +28,9 @@ NVFP4Q_FUNC uint32_t e2m1(float v) {
     return (v < 0.0f && c != 0) ? (c | 8u) : c;
 }
 
-// Magnitude value of a 3-bit e2m1 magnitude code (0..7).
+// Magnitude value of a 3-bit e2m1 magnitude code (0..7), branchless LUT (exact 0.5x multiples).
 NVFP4Q_FUNC float e2m1_mag(uint32_t mag_code) {
-    switch (mag_code & 7u) {
-        case 0: return 0.0f;
-        case 1: return 0.5f;
-        case 2: return 1.0f;
-        case 3: return 1.5f;
-        case 4: return 2.0f;
-        case 5: return 3.0f;
-        case 6: return 4.0f;
-        default: return 6.0f;
-    }
+    return static_cast<float>((0xC8643210u >> ((mag_code & 7u) * 4u)) & 0xfu) * 0.5f;
 }
 
 // A block's e4m3 scale byte, and what each input is multiplied by before e2m1.

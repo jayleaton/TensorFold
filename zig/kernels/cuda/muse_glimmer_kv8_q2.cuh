@@ -26,6 +26,12 @@ __device__ __forceinline__ uint32_t q2_clear_neg_zero(uint32_t w) {
     return w & ~((~nz & 0x11111111u) << 3);
 }
 
+__device__ __forceinline__ float2 q2_cvt_f32x2_e2m1x2(uint32_t byte_u32) {
+    uint32_t h2;
+    asm("{ .reg .b8 s; cvt.u8.u32 s, %1; cvt.rn.f16x2.e2m1x2 %0, s; }\n" : "=r"(h2) : "r"(byte_u32));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+}
+
 // Quantize 16 floats into two-term NVFP4 (hi + lo) under static g_out; matches tf_mg4::block4f bit-for-bit.
 template <bool RES>
 __device__ __forceinline__ uint32_t q2_block4f(float (&f)[16], float g_out, uint2& w) {
@@ -45,11 +51,13 @@ __device__ __forceinline__ uint32_t q2_block4f(float (&f)[16], float g_out, uint
     if constexpr (RES) {
         const float deq = sc.mul != 0.0f ? __fdiv_rn(1.0f, sc.mul) : 0.0f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const uint32_t q0 = (c0 >> (4 * j)) & 15u, q1 = (c1 >> (4 * j)) & 15u;
-            const float v0 = nvfp4q::e2m1_mag(q0) * deq, v1 = nvfp4q::e2m1_mag(q1) * deq;
-            f[j] -= (q0 & 8u) ? -v0 : v0;
-            f[8 + j] -= (q1 & 8u) ? -v1 : v1;
+        for (int j = 0; j < 4; ++j) {
+            const float2 d0 = q2_cvt_f32x2_e2m1x2((c0 >> (8 * j)) & 0xffu);
+            const float2 d1 = q2_cvt_f32x2_e2m1x2((c1 >> (8 * j)) & 0xffu);
+            f[2 * j] = __fsub_rn(f[2 * j], __fmul_rn(d0.x, deq));
+            f[2 * j + 1] = __fsub_rn(f[2 * j + 1], __fmul_rn(d0.y, deq));
+            f[8 + 2 * j] = __fsub_rn(f[8 + 2 * j], __fmul_rn(d1.x, deq));
+            f[8 + 2 * j + 1] = __fsub_rn(f[8 + 2 * j + 1], __fmul_rn(d1.y, deq));
         }
     }
     return sc.sf8;
@@ -105,6 +113,12 @@ __device__ __forceinline__ void store_q2_smem(const uint2* __restrict__ smem_y, 
     *reinterpret_cast<uint32_t*>(scales_out + base_hi * 4) = sf_hi;
     *reinterpret_cast<uint32_t*>(scales_out + base_lo * 4) = sf_lo;
 }
+
+#else
+
+static constexpr int Q2_SMEM_STRIDE_U2 = 132;
+template <int ROWS>
+__device__ __forceinline__ void store_q2_smem(const uint2*, int, int, int, int, float, uint8_t*, uint8_t*) {}
 
 #endif  // __CUDA_ARCH__ >= 1200
 

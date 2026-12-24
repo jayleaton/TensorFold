@@ -109,7 +109,20 @@ extern "C" __global__ void __launch_bounds__(256)
 }
 
 namespace tf_mg4 {
-// RMS: x is the branch\x27s input, first normed as tf_rms_rows_bf16 (wb, eps_b) stores it, its bf16 kept in registers.
+__device__ __forceinline__ uint4 ld_cs_u4(const uint4* ptr) {
+    uint4 r;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                 : "l"(ptr));
+    return r;
+}
+
+__device__ __forceinline__ void st_cs_u4(uint4* ptr, uint4 v) {
+    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};\n" ::"l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+                 : "memory");
+}
+
+// RMS: x is first normed as tf_rms_rows_bf16 (wb, eps_b); reverse row order + .cs on x/r/h keeps codes/scales L2-hot.
 template <bool RMS>
 __device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__ x, const float* __restrict__ wb,
                                                float eps_b, const __nv_bfloat16* __restrict__ r,
@@ -118,21 +131,19 @@ __device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__
                                                uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
                                                float* __restrict__ inv) {
     constexpr int NT = tf_rms_tail::NT, MOST = tf_rms_tail::MOST;
-    tf_common::pdl_wait();  // the previous kernel\x27s rows first
+    tf_common::pdl_wait();  // the previous kernel's rows first
     tf_common::pdl_launch();
-    const int row = blockIdx.x;
+    const int row = static_cast<int>(gridDim.x) - 1 - static_cast<int>(blockIdx.x);
     const int64_t at = static_cast<int64_t>(row) * width;
     const int chunks = width / 8;
-    float v[MOST][8], wv[MOST][8], bv[RMS ? MOST : 1][8];
+    float v[MOST][8];
     uint4 xp[MOST], rp[MOST];
 #pragma unroll
     for (int j = 0; j < MOST; ++j) {
         const int c = threadIdx.x + j * NT;
         if (c < chunks) {
-            xp[j] = reinterpret_cast<const uint4*>(x + at)[c];
-            if constexpr (RMS) load8w(wb + 8 * c, bv[j]);
-            rp[j] = reinterpret_cast<const uint4*>(r + at)[c];
-            load8w(w + 8 * c, wv[j]);
+            xp[j] = ld_cs_u4(reinterpret_cast<const uint4*>(x + at) + c);
+            rp[j] = ld_cs_u4(reinterpret_cast<const uint4*>(r + at) + c);
         }
     }
     if constexpr (RMS) {
@@ -147,10 +158,14 @@ __device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__
         const float rb = tf_rms_tail::inv_rms<false>(part, width, eps_b);
 #pragma unroll
         for (int j = 0; j < MOST; ++j) {
-            float b[8];
+            const int c = threadIdx.x + j * NT;
+            if (c < chunks) {
+                float bv[8], b[8];
+                load8w(wb + 8 * c, bv);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) b[i] = __fmul_rn(__fmul_rn(v[j][i], rb), bv[j][i]);
-            xp[j] = tf_common::pack8(b);
+                for (int i = 0; i < 8; ++i) b[i] = __fmul_rn(__fmul_rn(v[j][i], rb), bv[i]);
+                xp[j] = tf_common::pack8(b);
+            }
         }
     }
 #pragma unroll
@@ -163,7 +178,7 @@ __device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__
 #pragma unroll
             for (int i = 0; i < 8; ++i) v[j][i] = __fadd_rn(xv[i], rv[i]);
             const uint4 hp = tf_common::pack8(v[j]);
-            reinterpret_cast<uint4*>(h + at)[c] = hp;
+            st_cs_u4(reinterpret_cast<uint4*>(h + at) + c, hp);
             tf_common::unpack8(hp, v[j]);
         }
     }
@@ -179,8 +194,10 @@ __device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__
     for (int j = 0; j < MOST; ++j) {
         const int c = threadIdx.x + j * NT;
         if (c < chunks) {
+            float wv[8];
+            load8w(w + 8 * c, wv);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) v[j][i] = __fmul_rn(__fmul_rn(v[j][i], inv_rms), wv[j][i]);
+            for (int i = 0; i < 8; ++i) v[j][i] = __fmul_rn(__fmul_rn(v[j][i], inv_rms), wv[i]);
             const uint4 yp = tf_common::pack8(v[j]);
             if (y != nullptr) reinterpret_cast<uint4*>(y + at)[c] = yp;
             tf_common::unpack8(yp, v[j]);

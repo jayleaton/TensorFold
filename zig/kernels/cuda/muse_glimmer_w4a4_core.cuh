@@ -39,6 +39,12 @@ __device__ __forceinline__ uint32_t clear_neg_zero(uint32_t w) {
     return w & ~((~nz & 0x11111111u) << 3);
 }
 
+__device__ __forceinline__ float2 cvt_f32x2_e2m1x2(uint32_t byte_u32) {
+    uint32_t h2;
+    asm("{ .reg .b8 s; cvt.u8.u32 s, %1; cvt.rn.f16x2.e2m1x2 %0, s; }\n" : "=r"(h2) : "r"(byte_u32));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+}
+
 // One 16-input block of floats as e2m1 codes under global scale g; f becomes the residual f - decoded when RES.
 template <bool RES>
 __device__ __forceinline__ uint32_t block4f(float (&f)[16], float g, uint2& w) {
@@ -58,10 +64,13 @@ __device__ __forceinline__ uint32_t block4f(float (&f)[16], float g, uint2& w) {
     if constexpr (RES) {
         const float deq = sc.mul != 0.0f ? __fdiv_rn(1.0f, sc.mul) : 0.0f;
 #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const uint32_t q = (c[j / 8] >> (4 * (j % 8))) & 15u;
-            const float v = nvfp4q::e2m1_mag(q) * deq;
-            f[j] -= (q & 8u) ? -v : v;
+        for (int j = 0; j < 4; ++j) {
+            const float2 d0 = cvt_f32x2_e2m1x2((c[0] >> (8 * j)) & 0xffu);
+            const float2 d1 = cvt_f32x2_e2m1x2((c[1] >> (8 * j)) & 0xffu);
+            f[2 * j] = __fsub_rn(f[2 * j], __fmul_rn(d0.x, deq));
+            f[2 * j + 1] = __fsub_rn(f[2 * j + 1], __fmul_rn(d0.y, deq));
+            f[8 + 2 * j] = __fsub_rn(f[8 + 2 * j], __fmul_rn(d1.x, deq));
+            f[8 + 2 * j + 1] = __fsub_rn(f[8 + 2 * j + 1], __fmul_rn(d1.y, deq));
         }
     }
     return sc.sf8;
