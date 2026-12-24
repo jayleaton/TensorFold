@@ -2,6 +2,7 @@
 
 #include "common/arch.hpp"
 #include "ops/common.hpp"
+#include "tiles/wmma12_gemm.hpp"
 
 struct DraftSegment {
     unsigned long long ring;
@@ -264,6 +265,53 @@ tf_draft_attn_partial_wmma(const float* __restrict__ Q, const float* __restrict_
 #else
     (void)Q; (void)KB; (void)VB; (void)mask; (void)segments; (void)kind; (void)block_rows;
     (void)heads; (void)kv_heads; (void)W; (void)window; (void)layer; (void)PM; (void)PL; (void)PO;
+#endif
+}
+
+struct DraftBf16Args {
+    const uint16_t* x;
+    const uint32_t* words;
+    uint16_t* out16;
+    int m, n, k;
+};
+static_assert(sizeof(DraftBf16Args) == 40, "launches/draft.zig mirrors DraftBf16Args");
+
+struct DraftBf16Act {
+    static __device__ __forceinline__ const uint16_t* row(const DraftBf16Args& a, int r) {
+        return a.x + static_cast<long long>(r) * a.k;
+    }
+};
+
+struct DraftBf16Epi {
+    static __device__ __forceinline__ void store(const DraftBf16Args& a, int r, int c, float v) {
+        const uint32_t u = __float_as_uint(v);
+        a.out16[static_cast<long long>(r) * a.n + c] =
+            v != v ? 0x7fc0 : static_cast<uint16_t>((u + (((u >> 16) & 1u) + 0x7fffu)) >> 16);
+    }
+};
+
+// Batch-invariant gfx12 BF16 WMMA GEMM tiles for DFlash2 BF16 projections (exact K-order across all shapes).
+__global__ void __launch_bounds__(128) tf_draft_bf16_gemm_16x64(DraftBf16Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf::rocm::wmma12_gemm_tile<tf::rocm::W12Geo<16, 64, 64, 1, 4>, DraftBf16Act, DraftBf16Epi>(a);
+#else
+    (void)a;
+#endif
+}
+
+__global__ void __launch_bounds__(256) tf_draft_bf16_gemm_64x64(DraftBf16Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf::rocm::wmma12_gemm_tile<tf::rocm::W12Geo<64, 64, 64, 4, 2>, DraftBf16Act, DraftBf16Epi>(a);
+#else
+    (void)a;
+#endif
+}
+
+__global__ void __launch_bounds__(256) tf_draft_bf16_gemm_128x64(DraftBf16Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf::rocm::wmma12_gemm_tile<tf::rocm::W12Geo<128, 64, 64, 4, 2>, DraftBf16Act, DraftBf16Epi>(a);
+#else
+    (void)a;
 #endif
 }
 

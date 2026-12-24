@@ -53,6 +53,12 @@ typedef unsigned nv4f_u32x4 __attribute__((ext_vector_type(4)));
 typedef unsigned nv4f_u32x2 __attribute__((ext_vector_type(2)));
 typedef int nv4f_i32x2 __attribute__((ext_vector_type(2)));
 
+template <bool NT>
+__device__ __forceinline__ nv4f_u32x4 nv4f_wload(const void* p) {
+    if constexpr (NT) return __builtin_nontemporal_load(reinterpret_cast<const nv4f_u32x4*>(p));
+    return *reinterpret_cast<const nv4f_u32x4*>(p);
+}
+
 template <class F>
 __device__ __forceinline__ auto nv4f_pick(const Nv4Fp8Args& a, int i, F f) {
     return i == 0 ? f(a.mem[0]) : i == 1 ? f(a.mem[1]) : i == 2 ? f(a.mem[2]) : f(a.mem[3]);
@@ -355,20 +361,38 @@ __device__ __forceinline__ void nv4f_epilogue(const Nv4Fp8Args& a, const Nv4Fp8T
         if (!active) return;
         const float fc = tile.cfold[c16] * tile.global;
         const int col = tile.col + c16;
+        if (__builtin_expect(a.epi != 0, 1)) {
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
+            for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int r = row0 + mt * 16 + h * 8 + i;
-                if (r >= a.m) continue;
-                const float v = BLK256 ? (acc[mt][i] * fc) : (acc[mt][i] * a.xsc[r] * fc);
-                const long long at = static_cast<long long>(r) * tile.ldo + col;
-                if (a.epi == 0) {
-                    static_cast<float*>(tile.out)[at] = v;
-                } else {
-                    uint16_t b = nv4f_bf16_bits(v);
-                    if (a.softcap > 0.0f) b = nv4f_bf16_bits(a.softcap * tanhf(nv4f_bf2f(b) / a.softcap));
-                    static_cast<uint16_t*>(tile.out)[at] = b;
+                for (int i = 0; i < 8; ++i) {
+                    const int r = row0 + mt * 16 + h * 8 + i;
+                    if (r >= a.m) continue;
+                    const float v = BLK256 ? (acc[mt][i] * fc) : (acc[mt][i] * a.xsc[r] * fc);
+                    static_cast<uint16_t*>(tile.out)[static_cast<long long>(r) * tile.ldo + col] = nv4f_bf16_bits(v);
+                }
+            }
+            if (__builtin_expect(a.softcap > 0.0f, 0)) {
+#pragma nounroll
+                for (int mt = 0; mt < MT; ++mt) {
+#pragma nounroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int r = row0 + mt * 16 + h * 8 + i;
+                        if (r >= a.m) continue;
+                        uint16_t* dst = static_cast<uint16_t*>(tile.out) + static_cast<long long>(r) * tile.ldo + col;
+                        *dst = nv4f_bf16_bits(a.softcap * tanhf(nv4f_bf2f(*dst) / a.softcap));
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r = row0 + mt * 16 + h * 8 + i;
+                    if (r >= a.m) continue;
+                    const float v = BLK256 ? (acc[mt][i] * fc) : (acc[mt][i] * a.xsc[r] * fc);
+                    static_cast<float*>(tile.out)[static_cast<long long>(r) * tile.ldo + col] = v;
                 }
             }
         }
@@ -553,3 +577,5 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
 #include "quant/nvfp4_fp8_m96.hpp"
 #include "quant/nvfp4_fp8_wn1.hpp"
 #include "quant/nvfp4_fp8_w256.hpp"
+#include "quant/nvfp4_fp8_m22.hpp"
+#include "quant/nvfp4_fp8_wn2.hpp"

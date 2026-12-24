@@ -19,13 +19,71 @@ __device__ __forceinline__ void nv4f_band(int& bx, int& by) {
     bx = in_band / height;
 }
 
+// Stores N_MAX (or runtime tn <= N_MAX) 16-col tiles for one 8-row wave half; keeps tanhf in a single cold pass.
+template <int N_MAX, bool BLK256 = false>
+__device__ __forceinline__ void nv4f_store_row(const Nv4Fp8Args& a, const nv4f_f32x8 (&acc)[N_MAX],
+                                               int t0, int tn, int rbase, int c16) {
+    if (__builtin_expect(a.epi != 0, 1)) {
+#pragma unroll
+        for (int j = 0; j < N_MAX; ++j) {
+            if (j >= tn) break;
+            const int t_out = t0 + j;
+            if (t_out >= a.tiles) break;
+            const Nv4Fp8Tile ot = nv4f_tile(a, t_out);
+            const int col = ot.col + c16;
+            const float fc = ot.cfold[c16] * ot.global;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int row = rbase + e;
+                if (row >= a.m) continue;
+                const float v = BLK256 ? (acc[j][e] * fc) : (acc[j][e] * a.xsc[row] * fc);
+                static_cast<uint16_t*>(ot.out)[static_cast<long long>(row) * ot.ldo + col] = nv4f_bf16_bits(v);
+            }
+        }
+        if (__builtin_expect(a.softcap > 0.0f, 0)) {
+#pragma nounroll
+            for (int j = 0; j < N_MAX; ++j) {
+                if (j >= tn) break;
+                const int t_out = t0 + j;
+                if (t_out >= a.tiles) break;
+                const Nv4Fp8Tile ot = nv4f_tile(a, t_out);
+                const int col = ot.col + c16;
+#pragma nounroll
+                for (int e = 0; e < 8; ++e) {
+                    const int row = rbase + e;
+                    if (row >= a.m) continue;
+                    uint16_t* dst = static_cast<uint16_t*>(ot.out) + static_cast<long long>(row) * ot.ldo + col;
+                    *dst = nv4f_bf16_bits(a.softcap * tanhf(nv4f_bf2f(*dst) / a.softcap));
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < N_MAX; ++j) {
+            if (j >= tn) break;
+            const int t_out = t0 + j;
+            if (t_out >= a.tiles) break;
+            const Nv4Fp8Tile ot = nv4f_tile(a, t_out);
+            const int col = ot.col + c16;
+            const float fc = ot.cfold[c16] * ot.global;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int row = rbase + e;
+                if (row >= a.m) continue;
+                const float v = BLK256 ? (acc[j][e] * fc) : (acc[j][e] * a.xsc[row] * fc);
+                static_cast<float*>(ot.out)[static_cast<long long>(row) * ot.ldo + col] = v;
+            }
+        }
+    }
+}
+
 // Parameterized B-in-LDS DTVB supporting any N % 32 == 0 and any 1..4 grouped members or fused SwiGLU (PAIR=true):
 //   f64_w32:      <2, 4, 1, 1, 2, false, B256> -> BM=64,  BN=32, 128-K/sync, 128 threads, 8 KiB LDS
 //   f64:          <4, 4, 2, 1, 2, PAIR, B256>  -> BM=64,  BN=64, 128-K/sync, 256 threads, 16 KiB LDS
 //   f128:         <4, 8, 1, 1, 4, PAIR, B256>  -> BM=128, BN=64, 128-K/sync, 256 threads, 16 KiB LDS
 //   f128_w32:     <2, 8, 1, 1, 2, false, B256> -> BM=128, BN=32, 256-K/sync, 256 threads, 16 KiB LDS
 //   f256:         <4, 8, 1, 2, 4, PAIR>        -> BM=256, BN=64, 128-K/sync, 256 threads, 16 KiB LDS
-template <int BN_TILES, int WM, int WN, int TM, int TN, bool PAIR, bool BLK256 = false>
+template <int BN_TILES, int WM, int WN, int TM, int TN, bool PAIR, bool BLK256 = false, bool NT = false>
 __device__ __forceinline__ void nv4_fp8_dtvb(const Nv4Fp8Args& a) {
     constexpr int W = WM * WN;
     static_assert(WN * TN == BN_TILES);
@@ -105,13 +163,13 @@ __device__ __forceinline__ void nv4_fp8_dtvb(const Nv4Fp8Args& a) {
         }
         if constexpr (PIECES == 4) {
             const long long rb = static_cast<long long>(rel) * kNv4Fp8Record;
-            rw = *reinterpret_cast<const nv4f_u32x4*>(wptr + rb);
+            rw = nv4f_wload<NT>(wptr + rb);
             rs = *reinterpret_cast<const uint16_t*>(wptr + rb + sdelta);
         } else {
             const int q_base = rel * PIECES;
             const long long rb = static_cast<long long>(q_base >> 2) * kNv4Fp8Record;
             const int sub = q_base & 3;
-            rw = *reinterpret_cast<const nv4f_u32x4*>(wptr + rb + sub * 512);
+            rw = nv4f_wload<NT>(wptr + rb + sub * 512);
             rs = *reinterpret_cast<const uint16_t*>(wptr + rb + sdelta + sub * 2);
         }
     };
@@ -459,29 +517,9 @@ __device__ __forceinline__ void nv4_fp8_dtvb(const Nv4Fp8Args& a) {
         }
     } else {
 #pragma unroll
-        for (int j = 0; j < TN; ++j) {
-            const int t_out = bx * BN_TILES + wn * TN + j;
-            if (t_out >= a.tiles) break;
-            const Nv4Fp8Tile ot = nv4f_tile(a, t_out);
-            const int col = ot.col + c16;
-            const float fc = ot.cfold[c16] * ot.global;
-#pragma unroll
-            for (int i = 0; i < TM; ++i) {
-#pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const int row = rbase + 16 * i + e;
-                    if (row >= a.m) continue;
-                    const float v = BLK256 ? (tot[i][j][e] * fc) : (acc[i][j][e] * a.xsc[row] * fc);
-                    const long long at = static_cast<long long>(row) * ot.ldo + col;
-                    if (a.epi == 0) {
-                        static_cast<float*>(ot.out)[at] = v;
-                    } else {
-                        uint16_t b = nv4f_bf16_bits(v);
-                        if (a.softcap > 0.0f) b = nv4f_bf16_bits(a.softcap * tanhf(nv4f_bf2f(b) / a.softcap));
-                        static_cast<uint16_t*>(ot.out)[at] = b;
-                    }
-                }
-            }
+        for (int i = 0; i < TM; ++i) {
+            if constexpr (BLK256) nv4f_store_row<TN, true>(a, tot[i], bx * BN_TILES + wn * TN, TN, rbase + 16 * i, c16);
+            else nv4f_store_row<TN, false>(a, acc[i], bx * BN_TILES + wn * TN, TN, rbase + 16 * i, c16);
         }
     }
 }

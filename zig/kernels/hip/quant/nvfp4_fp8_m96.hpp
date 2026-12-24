@@ -10,7 +10,7 @@ namespace rocm {
 #if TF_DEVICE_WMMA_GFX12
 
 // BM=96, BN=128, 128-K/sync, 384 threads (WM=6, WN=2, TM=1, TN=4), 32 KiB LDS (2 CTAs/CU).
-template <bool PAIR, int BAND = 4>
+template <bool PAIR, int BAND = 4, bool NT = false>
 __device__ __forceinline__ void nv4_fp8_w96x128_12w(const Nv4Fp8Args& a) {
     constexpr int BN_TILES = 8;
     constexpr int NK = 8;
@@ -74,8 +74,8 @@ __device__ __forceinline__ void nv4_fp8_w96x128_12w(const Nv4Fp8Args& a) {
             const int q_base = rel * 2;
             const long long rb = static_cast<long long>(q_base >> 2) * kNv4Fp8Record;
             const int sub = q_base & 3;
-            rw0 = *reinterpret_cast<const nv4f_u32x4*>(wptr + rb + sub * 512);
-            rw1 = *reinterpret_cast<const nv4f_u32x4*>(wptr + rb + (sub + 1) * 512);
+            rw0 = nv4f_wload<NT>(wptr + rb + sub * 512);
+            rw1 = nv4f_wload<NT>(wptr + rb + (sub + 1) * 512);
             rs = *reinterpret_cast<const uint32_t*>(wptr + rb + sdelta + sub * 2);
         } else {
             rw0 = nv4f_u32x4{0, 0, 0, 0};
@@ -230,28 +230,7 @@ __device__ __forceinline__ void nv4_fp8_w96x128_12w(const Nv4Fp8Args& a) {
             }
         }
     } else {
-#pragma unroll
-        for (int j = 0; j < TN; ++j) {
-            const int t_out = bx * 8 + wn * 4 + j;
-            if (t_out >= a.tiles) break;
-            const Nv4Fp8Tile ot = nv4f_tile(a, t_out);
-            const int col = ot.col + c16;
-            const float fc = ot.cfold[c16] * ot.global;
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int row = rbase + e;
-                if (row >= a.m) continue;
-                const float v = acc[j][e] * a.xsc[row] * fc;
-                const long long at = static_cast<long long>(row) * ot.ldo + col;
-                if (a.epi == 0) {
-                    static_cast<float*>(ot.out)[at] = v;
-                } else {
-                    uint16_t b = nv4f_bf16_bits(v);
-                    if (a.softcap > 0.0f) b = nv4f_bf16_bits(a.softcap * tanhf(nv4f_bf2f(b) / a.softcap));
-                    static_cast<uint16_t*>(ot.out)[at] = b;
-                }
-            }
-        }
+        nv4f_store_row<TN, false>(a, acc, bx * 8 + wn * 4, TN, rbase, c16);
     }
 }
 #endif

@@ -36,9 +36,21 @@ pub const GatherBatch = extern struct { count: c_int = 0, pad: c_int = 0, items:
 pub const RingPutItem = extern struct { rk: u64 = 0, rv: u64 = 0, pos0: i64 = 0, in_row: c_int = 0, n: c_int = 0 };
 pub const RingPutBatch = extern struct { count: c_int = 0, pad: c_int = 0, items: [batch_max]RingPutItem = @splat(.{}) };
 
+/// attn_wmma.hip's DraftBf16Args: batch-invariant gfx12 BF16 WMMA GEMM arguments.
+pub const Bf16GemmArgs = extern struct {
+    x: u64,
+    words: u64,
+    out16: u64,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    pad: c_int = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(GatherItem) == 32 and @sizeOf(GatherBatch) == 8 + batch_max * 32);
     std.debug.assert(@sizeOf(RingPutItem) == 32 and @sizeOf(RingPutBatch) == 8 + batch_max * 32);
+    std.debug.assert(@sizeOf(Bf16GemmArgs) == 40);
 }
 
 /// The fp32 partials of `rows` rows of `heads` heads: max and sum `chunks` a head, then the unnormalized outputs.
@@ -74,6 +86,9 @@ pub const Fns = struct {
     attn_partial: Function,
     attn_partial_wmma: Function,
     attn_merge: Function,
+    bf16_gemm_16x64: Function,
+    bf16_gemm_64x64: Function,
+    bf16_gemm_128x64: Function,
 
     pub fn load(m: Module, wmma: Module) Error!Fns {
         return .{
@@ -92,6 +107,9 @@ pub const Fns = struct {
             .attn_partial = try m.function("tf_draft_attn_partial"),
             .attn_partial_wmma = try wmma.function("tf_draft_attn_partial_wmma"),
             .attn_merge = try m.function("tf_draft_attn_merge"),
+            .bf16_gemm_16x64 = try wmma.function("tf_draft_bf16_gemm_16x64"),
+            .bf16_gemm_64x64 = try wmma.function("tf_draft_bf16_gemm_64x64"),
+            .bf16_gemm_128x64 = try wmma.function("tf_draft_bf16_gemm_128x64"),
         };
     }
 };
@@ -396,6 +414,33 @@ pub fn attentionQ8(l: *const Launcher, q: u64, kb: u64, vb: u64, mask: u64, segm
     try b.add(q_out);
     try b.add(sc_out);
     try l.go(l.draft.attn_merge_q8, dim(at.rows, 1, 1), dim(256, 1, 1), 0, s, &b);
+}
+
+/// Whether gfx12 batch-invariant BF16 WMMA GEMM takes `(m, n, k)` and pointers.
+pub fn bf16GemmFits(l: *const Launcher, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize) bool {
+    return l.dense.wmma12 and m != 0 and n != 0 and k != 0 and k % 64 == 0 and (x | w | out) % 16 == 0 and
+        m <= std.math.maxInt(c_int) and n <= std.math.maxInt(c_int) and k <= std.math.maxInt(c_int);
+}
+
+/// Batch-invariant gfx12 BF16 WMMA GEMM (`out = x @ w^T`, BF16 -> BF16) for narrow BF16 projections.
+pub fn bf16Gemm(l: *const Launcher, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize, s: S) Error!void {
+    if (!bf16GemmFits(l, x, w, out, m, n, k)) return invalid("draft bf16 gemm");
+    var a: Args = .{};
+    try a.add(Bf16GemmArgs{
+        .x = x,
+        .words = w,
+        .out16 = out,
+        .m = @intCast(m),
+        .n = @intCast(n),
+        .k = @intCast(k),
+    });
+    if (m <= 32) {
+        try l.go(l.draft.bf16_gemm_16x64, dim(cdiv(n, 64), cdiv(m, 16), 1), dim(128, 1, 1), 0, s, &a);
+    } else if (m <= 96 or (m > 128 and m <= 192)) {
+        try l.go(l.draft.bf16_gemm_64x64, dim(cdiv(n, 64), cdiv(m, 64), 1), dim(256, 1, 1), 0, s, &a);
+    } else {
+        try l.go(l.draft.bf16_gemm_128x64, dim(cdiv(n, 64), cdiv(m, 128), 1), dim(256, 1, 1), 0, s, &a);
+    }
 }
 
 test "the ring put refuses more rows than ring slots, a zero width and a first position past i64" {

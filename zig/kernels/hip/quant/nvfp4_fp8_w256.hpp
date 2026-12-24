@@ -11,7 +11,7 @@ namespace rocm {
 
 #if TF_DEVICE_WMMA_GFX12
 
-template <bool PAIR, int BAND = 4>
+template <bool PAIR, int BAND = 4, bool NT = false, bool RX2 = true>
 __device__ __forceinline__ void nv4_fp8_w256x128_16w_rr(const Nv4Fp8Args& a) {
     constexpr int BN_TILES = 8;
     constexpr int WM = 8;
@@ -80,7 +80,7 @@ __device__ __forceinline__ void nv4_fp8_w256x128_16w_rr(const Nv4Fp8Args& a) {
             const int q_base = rel * 2;
             const long long rb = static_cast<long long>(q_base >> 2) * kNv4Fp8Record;
             const int sub = q_base & 3;
-            rw = *reinterpret_cast<const nv4f_u32x4*>(wptr + rb + sub * 512);
+            rw = nv4f_wload<NT>(wptr + rb + sub * 512);
             rs = *reinterpret_cast<const uint16_t*>(wptr + rb + sdelta + sub * 2);
         } else {
             rw = nv4f_u32x4{0, 0, 0, 0};
@@ -122,36 +122,39 @@ __device__ __forceinline__ void nv4_fp8_w256x128_16w_rr(const Nv4Fp8Args& a) {
         if (live1) {
             nv4f_i32x2 rx0 = *reinterpret_cast<const nv4f_i32x2*>(xrow0);
             nv4f_i32x2 rx1 = *reinterpret_cast<const nv4f_i32x2*>(xrow1);
-            auto run_step = [&](int rel, int buf, bool has_next, bool has_w2) {
+            auto run_step = [&](int rel, int buf) {
 #pragma unroll
                 for (int kk = 0; kk < NK; ++kk) {
-                    if (has_next) {
-                        if (kk == 2) stash_pair(buf ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3f(rs & 0xffu) * cfold);
-                        else if (kk == 4) stash_pair(buf ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3f((rs >> 8) & 0xffu) * cfold);
+                    nv4f_i32x2 rx0_nxt{}, rx1_nxt{};
+                    if constexpr (RX2) {
+                        const int off = (kk + 1 < NK) ? xoff(rel, kk + 1) : xoff(rel + 1, 0);
+                        rx0_nxt = *reinterpret_cast<const nv4f_i32x2*>(xrow0 + off);
+                        rx1_nxt = *reinterpret_cast<const nv4f_i32x2*>(xrow1 + off);
                     }
+                    if (kk == 2) stash_pair(buf ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3f(rs & 0xffu) * cfold);
+                    else if (kk == 4) stash_pair(buf ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3f((rs >> 8) & 0xffu) * cfold);
 #pragma unroll
                     for (int j = 0; j < TN; ++j) {
                         const nv4f_i32x2 b = __builtin_bit_cast(nv4f_i32x2, ws[buf][kk * SLICE + b_tile(j) * 32 + lane]);
                         acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx0, b, acc[0][j]);
                         acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx1, b, acc[1][j]);
                     }
-                    if (kk + 1 < NK) {
-                        const int off = xoff(rel, kk + 1);
-                        rx0 = *reinterpret_cast<const nv4f_i32x2*>(xrow0 + off);
-                        rx1 = *reinterpret_cast<const nv4f_i32x2*>(xrow1 + off);
-                    } else if (has_next) {
-                        const int off = xoff(rel + 1, 0);
+                    if constexpr (RX2) {
+                        rx0 = rx0_nxt;
+                        rx1 = rx1_nxt;
+                    } else {
+                        const int off = (kk + 1 < NK) ? xoff(rel, kk + 1) : xoff(rel + 1, 0);
                         rx0 = *reinterpret_cast<const nv4f_i32x2*>(xrow0 + off);
                         rx1 = *reinterpret_cast<const nv4f_i32x2*>(xrow1 + off);
                     }
-                    if (kk == 4 && has_w2) wfetch_rel(rel + 2);
+                    if (kk == 4) wfetch_rel(rel + 2);
                 }
-                if (has_next) nv4f_lds_sync();
+                nv4f_lds_sync();
             };
             int s = 0;
             for (; s + 2 <= steps - 2; s += 2) {
-                run_step(0, 0, true, true);
-                run_step(1, 1, true, true);
+                run_step(0, 0);
+                run_step(1, 1);
                 xrow0 += 256;
                 xrow1 += 256;
                 wptr += kNv4Fp8Record;
@@ -187,28 +190,26 @@ __device__ __forceinline__ void nv4_fp8_w256x128_16w_rr(const Nv4Fp8Args& a) {
             }
         } else if (live0) {
             nv4f_i32x2 rx0 = *reinterpret_cast<const nv4f_i32x2*>(xrow0);
-            auto run_step = [&](int rel, int buf, bool has_next, bool has_w2) {
+            auto run_step = [&](int rel, int buf) {
 #pragma unroll
                 for (int kk = 0; kk < NK; ++kk) {
-                    if (has_next) {
-                        if (kk == 2) stash_pair(buf ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3f(rs & 0xffu) * cfold);
-                        else if (kk == 4) stash_pair(buf ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3f((rs >> 8) & 0xffu) * cfold);
-                    }
+                    const nv4f_i32x2 rx0_nxt = *reinterpret_cast<const nv4f_i32x2*>(xrow0 + ((kk + 1 < NK) ? xoff(rel, kk + 1) : xoff(rel + 1, 0)));
+                    if (kk == 2) stash_pair(buf ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3f(rs & 0xffu) * cfold);
+                    else if (kk == 4) stash_pair(buf ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3f((rs >> 8) & 0xffu) * cfold);
 #pragma unroll
                     for (int j = 0; j < TN; ++j) {
                         const nv4f_i32x2 b = __builtin_bit_cast(nv4f_i32x2, ws[buf][kk * SLICE + b_tile(j) * 32 + lane]);
                         acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx0, b, acc[0][j]);
                     }
-                    if (kk + 1 < NK) rx0 = *reinterpret_cast<const nv4f_i32x2*>(xrow0 + xoff(rel, kk + 1));
-                    else if (has_next) rx0 = *reinterpret_cast<const nv4f_i32x2*>(xrow0 + xoff(rel + 1, 0));
-                    if (kk == 4 && has_w2) wfetch_rel(rel + 2);
+                    rx0 = rx0_nxt;
+                    if (kk == 4) wfetch_rel(rel + 2);
                 }
-                if (has_next) nv4f_lds_sync();
+                nv4f_lds_sync();
             };
             int s = 0;
             for (; s + 2 <= steps - 2; s += 2) {
-                run_step(0, 0, true, true);
-                run_step(1, 1, true, true);
+                run_step(0, 0);
+                run_step(1, 1);
                 xrow0 += 256;
                 wptr += kNv4Fp8Record;
             }
@@ -282,44 +283,8 @@ __device__ __forceinline__ void nv4_fp8_w256x128_16w_rr(const Nv4Fp8Args& a) {
             }
         }
     } else {
-#pragma unroll
-        for (int j = 0; j < TN; ++j) {
-            const int t_out = bx * 8 + wn * TN + j;
-            if (t_out >= a.tiles) break;
-            const Nv4Fp8Tile ot = nv4f_tile(a, t_out);
-            const int col = ot.col + c16;
-            const float fc = ot.cfold[c16] * ot.global;
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int row = r0_base + hi8 + e;
-                if (row >= a.m) continue;
-                const float v = acc[0][j][e] * a.xsc[row] * fc;
-                const long long at = static_cast<long long>(row) * ot.ldo + col;
-                if (a.epi == 0) {
-                    static_cast<float*>(ot.out)[at] = v;
-                } else {
-                    uint16_t b = nv4f_bf16_bits(v);
-                    if (a.softcap > 0.0f) b = nv4f_bf16_bits(a.softcap * tanhf(nv4f_bf2f(b) / a.softcap));
-                    static_cast<uint16_t*>(ot.out)[at] = b;
-                }
-            }
-            if (live1) {
-#pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const int row = r1_base + hi8 + e;
-                    if (row >= a.m) continue;
-                    const float v = acc[1][j][e] * a.xsc[row] * fc;
-                    const long long at = static_cast<long long>(row) * ot.ldo + col;
-                    if (a.epi == 0) {
-                        static_cast<float*>(ot.out)[at] = v;
-                    } else {
-                        uint16_t b = nv4f_bf16_bits(v);
-                        if (a.softcap > 0.0f) b = nv4f_bf16_bits(a.softcap * tanhf(nv4f_bf2f(b) / a.softcap));
-                        static_cast<uint16_t*>(ot.out)[at] = b;
-                    }
-                }
-            }
-        }
+        nv4f_store_row<TN, false>(a, acc[0], bx * 8 + wn * TN, TN, r0_base + hi8, c16);
+        if (live1) nv4f_store_row<TN, false>(a, acc[1], bx * 8 + wn * TN, TN, r1_base + hi8, c16);
     }
 }
 

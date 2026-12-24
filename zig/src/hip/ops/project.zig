@@ -69,6 +69,10 @@ pub fn project(o: Ops, x: Tensor, proj: Projection, m: usize, f32_out: bool) Err
             const out: Tensor = .{ .ptr = try o.arena.take(m * proj.n * 2), .kind = .bf16 };
             // the counting stream sizes the arena: no product runs on its addresses
             if (o.stream == counting) return out;
+            if (launches.draft.bf16GemmFits(o.l, x.ptr, h.weight, out.ptr, m, proj.n, proj.k)) {
+                try launches.draft.bf16Gemm(o.l, x.ptr, h.weight, out.ptr, m, proj.n, proj.k, o.stream);
+                return out;
+            }
             const b = o.blas orelse return error.BadShape;
             if (b.stream.handle != o.stream) return error.BadShape;
             b.project(x.ptr, h.weight, out.ptr, m, proj.n, proj.k) catch |err| return if (err == error.Invalid) error.BadShape else error.HipFailed;
