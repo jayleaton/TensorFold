@@ -13,9 +13,10 @@ __device__ __forceinline__ void gqa_tree_segs_i8_wht(const GqaSegsI8& sg, const 
     using namespace tf_prefill_attention;
     constexpr int WARPS = 4, THREADS = 32 * WARPS;
     extern __shared__ uint4 smem[];
-    __shared__ float tbuf[WARPS][16][16];
-    __shared__ uint8_t tu[WARPS][16][16];
-    __shared__ int8_t pklut[WARPS][16][16];
+    // Tail scratch overlaid in slot 1 past rows 0..15 [8448..10496) before scales [16640..16896): 0 static SMEM.
+    float (*tbuf)[16][16] = reinterpret_cast<float (*)[16][16]>(reinterpret_cast<char*>(smem) + 10496);
+    uint8_t (*tu)[16][16] = reinterpret_cast<uint8_t (*)[16][16]>(reinterpret_cast<char*>(smem) + 14592);
+    int8_t (*pklut)[16][16] = reinterpret_cast<int8_t (*)[16][16]>(reinterpret_cast<char*>(smem) + 15616);
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, qd = lane % 4, mt = lane / 8;
     const int flat = static_cast<int>(blockIdx.y) * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x);
     const int hy = flat % static_cast<int>(gridDim.y), seg = flat / static_cast<int>(gridDim.y);
@@ -30,19 +31,22 @@ __device__ __forceinline__ void gqa_tree_segs_i8_wht(const GqaSegsI8& sg, const 
     const int rem = p0 - whole * BN;
     const bool has_t1 = (rem + W) > BN;
 
-    auto stage_tile = [&](int tile, int is_v, int slot_idx) {
+    auto stage_tile = [&](int tile, int is_v, int slot_idx, auto rows16_only) {
+        constexpr bool R16 = decltype(rows16_only)::value;
+        constexpr int NCODES = R16 ? (16 * 8) : I8_CODES;
+        constexpr int NSCALE = R16 ? 16 : BN;
         const int key0 = tile * BN, into = key0 % PAGE;
         const int64_t page = (PT ? static_cast<int64_t>(PT[key0 / PAGE]) : static_cast<int64_t>(key0 / PAGE)) * PS;
         const char* codes = reinterpret_cast<const char*>(is_v ? vc : kc) + page;
         const char* scales = reinterpret_cast<const char*>(is_v ? vs_ptr : ks_ptr) + page;
         uint4* dst = smem + slot_idx * I8_SLOT;
 #pragma unroll
-        for (int j = 0; j < I8_CODES / THREADS; ++j) {
+        for (int j = 0; j < NCODES / THREADS; ++j) {
             const int i = threadIdx.x + j * THREADS, r = i / 8, u = i % 8;
             cp16z(dst + sw<64>(r, u), codes + (static_cast<int64_t>(into + r) * HK + hk) * D + u * 16,
                   key0 + r < limit);
         }
-        if (threadIdx.x < BN)
+        if (threadIdx.x < NSCALE)
             cp4z(reinterpret_cast<float*>(dst + I8_CODES) + threadIdx.x,
                  scales + (static_cast<int64_t>(into + threadIdx.x) * HK + hk) * 4,
                  key0 + static_cast<int>(threadIdx.x) < limit);
@@ -85,14 +89,15 @@ __device__ __forceinline__ void gqa_tree_segs_i8_wht(const GqaSegsI8& sg, const 
     for (int i = 0; i < 64; ++i) o[i / 8][(i / 4) % 2][i % 4] = 0.0f;
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
 
-    // 1. Whole prefix tiles [0 .. whole - 1]: identical to plain decode.
+    // 1. Whole prefix tiles [0 .. whole - 1]: identical to plain decode; prefetch tile `whole` K on last iter.
+    bool prefetched_k = false;
     if (whole > 0) {
-        stage_tile(0, 0, 0);
+        stage_tile(0, 0, 0, std::false_type{});
         commit();
         for (int t = 0; t < whole; ++t) {
             cp_wait<0>();
             __syncthreads();
-            stage_tile(t, 1, 1);
+            stage_tile(t, 1, 1, std::false_type{});
             commit();
             const uint4* ks = smem;
             const float* kf = reinterpret_cast<const float*>(ks + I8_CODES);
@@ -129,7 +134,12 @@ __device__ __forceinline__ void gqa_tree_segs_i8_wht(const GqaSegsI8& sg, const 
 
             cp_wait<0>();
             __syncthreads();
-            if (t + 1 < whole) stage_tile(t + 1, 0, 0);
+            if (t + 1 < whole) {
+                stage_tile(t + 1, 0, 0, std::false_type{});
+            } else {
+                stage_tile(whole, 0, 0, std::false_type{});
+                prefetched_k = true;
+            }
             commit();
             const uint4* vs = smem + I8_SLOT;
             const float* vf = reinterpret_cast<const float*>(vs + I8_CODES);
@@ -186,14 +196,15 @@ __device__ __forceinline__ void gqa_tree_segs_i8_wht(const GqaSegsI8& sg, const 
                         __fmaf_rn(static_cast<float>(pv[i / 4][i % 4]), i % 4 < 2 ? u0 : u1, o[c][i / 4][i % 4]);
             }
         }
-        cp_wait<0>();
-        __syncthreads();
     }
 
-    // 2. Tail Q*K scores on physical tile `whole` (and `whole + 1` if rem + W > 64).
-    stage_tile(whole, 0, 0);
-    if (has_t1) stage_tile(whole + 1, 0, 1);
-    commit();
+    // 2. Tail Q*K scores on physical tile `whole` (and `whole + 1` rows 0..15 if rem + W > 64).
+    if (!prefetched_k) stage_tile(whole, 0, 0, std::false_type{});
+    if (has_t1) {
+        if (prefetched_k) __syncthreads();
+        stage_tile(whole + 1, 0, 1, std::true_type{});
+    }
+    if (!prefetched_k || has_t1) commit();
     cp_wait<0>();
     __syncthreads();
 
@@ -260,9 +271,9 @@ __device__ __forceinline__ void gqa_tree_segs_i8_wht(const GqaSegsI8& sg, const 
     }
     __syncthreads();
 
-    // Stage V of physical tile `whole` into slot 0 (and `whole + 1` into slot 1 if has_t1).
-    stage_tile(whole, 1, 0);
-    if (has_t1) stage_tile(whole + 1, 1, 1);
+    // Stage V of physical tile `whole` into slot 0 (and `whole + 1` rows 0..15 into slot 1 if has_t1).
+    stage_tile(whole, 1, 0, std::false_type{});
+    if (has_t1) stage_tile(whole + 1, 1, 1, std::true_type{});
     commit();
     if (lane < 16) {
         const uint32_t wmask = (W >= 16) ? 0xffffu : ((1u << W) - 1u);

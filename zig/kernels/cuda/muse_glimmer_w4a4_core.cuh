@@ -155,6 +155,21 @@ __device__ __forceinline__ uint64_t l2_evict_normal() {
     return policy;
 }
 
+// Stage layout: standard [AH][KS*PAIR][A_BM] for BM != 192; 6-piece split (128 + 64 rows) for BM == 192.
+template <int BM, int NB, int KS, int PAIR>
+struct StageMem {
+    static constexpr int AH = BM == 256 ? 2 : 1, A_BM = BM / AH;
+    uint4 a[AH][KS * PAIR][A_BM][2];  // PAIR 2: a 64-input step's hi then lo rows
+    uint32_t sa[AH][KS * PAIR][A_BM];
+    uint2 b[NB][KS][256];
+    uint32_t sb[NB][KS][64];
+};
+template <int NB>
+struct StageMem<192, NB, 1, 2> {
+    uint4 a0[2][128][2]; uint32_t sa0[2][128]; uint4 a1[2][64][2]; uint32_t sa1[2][64];
+    uint2 b[NB][1][256]; uint32_t sb[NB][1][64];
+};
+
 // Tile geometry: BMxBN, WMxWN compute warps (+1 copy warp when COPY), STAGES of KS 64-input steps, PAIR A planes.
 template <int BM_, int BN_, int WM_, int WN_, int STAGES_, int KS_ = 2, int PAIR_ = 1, bool COPY_ = false,
           bool DB_A_ = false, bool EVICT_B_ = true>
@@ -163,13 +178,7 @@ struct Geo {
     static constexpr bool COPY = COPY_, DB_A = DB_A_, EVICT_B = EVICT_B_;
     static constexpr int WARPS = WM * WN, THREADS = (WARPS + (COPY ? 1 : 0)) * 32;
     static constexpr int MT = BM / WM / 16, NT = BN / WN / 8, NB = BN / 64;
-    static constexpr int AH = BM == 256 ? 2 : 1, A_BM = BM / AH;  // BM 256: two 128-row tiles; BM 192: unified [192]
-    struct Stage {
-        uint4 a[AH][KS * PAIR][A_BM][2];  // PAIR 2: a 64-input step's hi then lo rows
-        uint32_t sa[AH][KS * PAIR][A_BM];
-        uint2 b[NB][KS][256];
-        uint32_t sb[NB][KS][64];
-    };
+    using Stage = StageMem<BM, NB, KS, PAIR>;
     static constexpr int BYTES = sizeof(Stage), BAR = STAGES * BYTES;
     // Warp wn j-th 8-col fragment; SwiGLU pairs NT/2 gate and up fragments in place.
     template <int OUT>
@@ -179,34 +188,38 @@ struct Geo {
     static constexpr int SMEM = BAR + 2 * STAGES * 8;
     static_assert(BYTES == KS * (PAIR * BM * 36 + NB * 2304), "a stage is exactly its bulk copies");
     static_assert(((BM <= 128 && 128 % BM == 0) || BM == 192 || BM == 256) && BM >= 16 && STAGES >= 3 &&
-                      (BM == 128 || PAIR == 2) && (BM <= 128 || KS == 1) && (BM == 128 || (!DB_A && (BM == 192 || !COPY))),
+                      (BM == 128 || PAIR == 2) && (BM <= 128 || KS == 1) && (BM == 128 || BM == 192 || (!DB_A && !COPY)),
                   "tf_mg4_quant 128-row blocks: BM < 128 slices one, BM 192/256 spans two; a stage refilled before use");
 };
 
 using Wide = Geo<128, 256, 1, 8, 3, 2>;
 using Narrow = Geo<128, 192, 1, 8, 4, 2>;
 using Decode = Geo<128, 128, 1, 8, 3, 2>;
-using Pair1 = Geo<128, 128, 1, 8, 4, 1, 1, true, true, false>;
-using Pair1Swi = Geo<128, 128, 1, 8, 4, 1, 1, true, true, false>;
 using Narrow2 = Geo<128, 192, 1, 8, 5, 1, 2>;
 #if TF_QMM_FRAG
+using Pair1 = Geo<128, 128, 2, 4, 4, 1, 1, true, true, false>;
+using Pair1Swi = Geo<128, 128, 2, 4, 4, 1, 1, true, true, false>;
 using Pair2 = Geo<128, 128, 2, 4, 3, 1, 2, true, true, false>;
+using Dec2Swi64 = Geo<64, 128, 2, 4, 5, 1, 2, false, false, false>;
+using Dec2Out64W = Geo<64, 128, 2, 4, 5, 1, 2, false, false, false>;
 #else
+using Pair1 = Geo<128, 128, 1, 8, 4, 1, 1, true, true, false>;
+using Pair1Swi = Geo<128, 128, 1, 8, 4, 1, 1, true, true, false>;
 using Pair2 = Geo<128, 128, 1, 8, 3, 1, 2, true, true, false>;
+using Dec2Swi64 = Geo<64, 128, 1, 8, 5, 1, 2, false, false, false>;
+using Dec2Out64W = Geo<64, 128, 1, 8, 5, 1, 2, false, false, false>;
 #endif
 // Decode and verify two-term tiles for 1 to 256 rows: the same sums in the same order as Narrow2 and Pair2.
 using Dec2Swi16 = Geo<16, 128, 1, 4, 4, 2, 2>;
-using Dec2Swi64 = Geo<64, 128, 1, 8, 4, 1, 2, false, false, false>;
 using Dec2Swi256 = Geo<256, 128, 2, 4, 4, 1, 2>;
 using Dec2Out16 = Geo<16, 64, 1, 4, 4, 2, 2>;
 using Dec2Out64 = Geo<64, 64, 2, 2, 4, 1, 2, false, false, false>;
-using Dec2Out64W = Geo<64, 128, 1, 8, 4, 1, 2, false, false, false>;
-using Dec2Out192 = Geo<192, 128, 3, 4, 5, 1, 2, true, false, false>;
+using Dec2Out192 = Geo<192, 128, 3, 4, 5, 1, 2, true, true, true>;
 static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Decode::SMEM == 55344 && Pair1::SMEM == 36928 &&
               Pair1Swi::SMEM == 36928 && Narrow2::SMEM == 80720 && Pair2::SMEM == 41520 && Pair2::THREADS == 288);
-static_assert(Dec2Swi16::SMEM == 46144 && Dec2Swi64::SMEM == 36928 &&
+static_assert(Dec2Swi16::SMEM == 46144 && Dec2Swi64::SMEM == 46160 &&
               Dec2Swi256::SMEM == 92224 && Dec2Out16::SMEM == 27712 && Dec2Out64::SMEM == 27712 &&
-              Dec2Out64W::SMEM == 36928 && Dec2Out192::SMEM == 92240 && Dec2Out192::THREADS == 416);
+              Dec2Out64W::SMEM == 46160 && Dec2Out192::SMEM == 92240 && Dec2Out192::THREADS == 416);
 
 struct Operands {
     const uint8_t* codes;
@@ -255,18 +268,21 @@ struct Mainloop {
         }
         __syncthreads();
         tf_common::pdl_wait();
-        // A pieces: BM 128 codes and scales; BM 256 both for two row tiles; BM < 128 a slice of each step's plane
         constexpr int A_PIECES = BM == 128 ? 2 : (BM == 256 ? 4 : 2 * KS * PAIR);
         constexpr int PROD = G::COPY ? G::WARPS : 0, PIECES = A_PIECES + 2 * NB;
-        static_assert(PIECES <= 32, "a lane a piece");
+        constexpr bool CAN_HALF = (BM == 128 && WM == 2 && G::COPY && KS == 1 && !B1);
+        const bool do_half = CAN_HALF ? (m0 + 64 >= o.M) : false;
+        const int active_pieces = (CAN_HALF && PAIR == 2) ? (do_half ? PIECES + 2 : PIECES) : PIECES;
+        const int expect_bytes = CAN_HALF ? (do_half ? BYTES - PAIR * 2304 : BYTES) : BYTES;
+        static_assert(PIECES + (CAN_HALF && PAIR == 2 ? 2 : 0) <= 32, "a lane a piece");
         const uint8_t* src = nullptr;
         uint32_t dst = 0, stride = 0, xfer = 0;
         uint64_t pol = 0;
-        if (warp == PROD && lane < PIECES) {
+        if (warp == PROD && lane < active_pieces) {
             if (lane < A_PIECES) {
                 if constexpr (BM == 128) {
                     stride = (lane == 0 ? 4096 : 512) * PAIR;
-                    xfer = KS * stride;
+                    xfer = CAN_HALF ? (do_half ? (lane == 0 ? 2048 : 256) : KS * stride) : KS * stride;
                     src = (lane == 0 ? codes : xs) + static_cast<size_t>(rt) * KG * stride;
                     dst = lane == 0 ? offsetof(Stage, a) : offsetof(Stage, sa);
                 } else if constexpr (BM == 256) {
@@ -286,7 +302,7 @@ struct Mainloop {
                     dst = (is_sa ? offsetof(Stage, sa) : offsetof(Stage, a)) + uh * xfer;
                 }
                 pol = tf_common::l2_evict_last_policy();
-            } else {
+            } else if (lane < PIECES) {
                 const int bt = (lane - A_PIECES) % NB, sc = (lane - A_PIECES) / NB;
                 const bool second = OUT != BF16 && bt >= NB / 2;
                 const int tile = min(n0 / 64 + (OUT != BF16 ? bt % (NB / 2) : bt), NBt - 1);
@@ -296,13 +312,21 @@ struct Mainloop {
                       static_cast<size_t>(tile) * KG * stride;
                 dst = sc ? offsetof(Stage, sb) + bt * KS * 256 : offsetof(Stage, b) + bt * KS * 2048;
                 pol = G::EVICT_B ? tf_common::l2_evict_first_policy() : l2_evict_normal();
+            } else if constexpr (CAN_HALF && PAIR == 2) {
+                const bool is_sa = (lane == PIECES + 1);
+                stride = is_sa ? 1024 : 8192;
+                xfer = is_sa ? 256 : 2048;
+                src = (is_sa ? xs : codes) + static_cast<size_t>(rt) * KG * stride + (is_sa ? 512 : 4096);
+                dst = (is_sa ? offsetof(Stage, sa) + 512 : offsetof(Stage, a) + 4096);
+                pol = tf_common::l2_evict_last_policy();
             }
         }
         auto issue = [&](int s, int step) {
             const uint32_t bar = full + s * 8;
-            if (lane == 0) mbar_expect(bar, BYTES);
+            if (lane == 0) mbar_expect(bar, expect_bytes);
             __syncwarp();
-            if (lane < PIECES) bulk(base + s * BYTES + dst, src + static_cast<size_t>(step) * KS * stride, xfer, bar, pol);
+            if (lane < active_pieces)
+                bulk(base + s * BYTES + dst, src + static_cast<size_t>(step) * KS * stride, xfer, bar, pol);
         };
         if constexpr (G::COPY) {
             if (warp == PROD) {
@@ -319,6 +343,17 @@ struct Mainloop {
 #pragma unroll
             for (int s = 0; s < STAGES - 1; ++s)
                 if (s < steps) issue(s, s);
+        }
+        if constexpr (CAN_HALF) {
+            if (do_half && wm == 1) {
+                for (int step = 0; step < steps; ++step) {
+                    const int s = step % STAGES;
+                    mbar_wait(full + s * 8, (step / STAGES) & 1);
+                    __syncwarp();
+                    if (lane == 0) mbar_arrive(empty + s * 8);
+                }
+                return true;
+            }
         }
 #pragma unroll
         for (int i = 0; i < MT; ++i)

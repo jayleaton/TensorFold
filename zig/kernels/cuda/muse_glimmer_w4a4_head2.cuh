@@ -10,7 +10,7 @@ using Head2_64s4 = Geo<64, 128, 2, 4, 4, 1, 2>;
 using Head2_128_192 = Geo<128, 192, 2, 4, 3, 1, 2>;
 using Head2_64_64 = Geo<64, 64, 2, 2, 4, 1, 2, false, false, false>;
 using Head2_128_64 = Geo<128, 64, 4, 2, 4, 1, 2, false, false, false>;
-using Head2_192_64 = Geo<192, 64, 6, 2, 5, 1, 2, true, false, false>;
+using Head2_192_64 = Geo<192, 64, 6, 2, 5, 1, 2, true, true, true>;
 static_assert(Head2_64s3::SMEM == 27696 && Head2_64s4::SMEM == 36928 && Head2_128_192::SMEM == 48432);
 static_assert(Head2_64_64::SMEM == 27712 && Head2_128_64::SMEM == 46144 && Head2_192_64::SMEM == 80720 &&
               Head2_64_64::THREADS == 128 && Head2_128_64::THREADS == 256 && Head2_192_64::THREADS == 416);
@@ -122,17 +122,42 @@ __device__ __forceinline__ void gemm2_head128(const uint8_t* __restrict__ codes,
 #endif
             sb[j] = p.sb[nt_idx >> 3][0][(nt_idx & 7) * 8 + g];
         }
+        if constexpr (BM == 192) {
+            const int wr0 = wm * (BM / WM);
+            const bool in_hi = wr0 >= 128;
+            const int r_base = in_hi ? (wr0 - 128) : wr0;
+            auto load_a = [&](uint32_t (&da)[4], uint32_t& dsa, int i, int h) {
+                const int r0 = r_base + i * 16, r = r0 + lrow;
+                if (in_hi) {
+                    qmm_frag::ldmatrix4(da, &p.a1[h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
+                    dsa = p.sa1[h][r0 + g + (t & 1) * 8];
+                } else {
+                    qmm_frag::ldmatrix4(da, &p.a0[h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
+                    dsa = p.sa0[h][r0 + g + (t & 1) * 8];
+                }
+            };
+            uint32_t a[2][4], sa[2];
+            load_a(a[0], sa[0], 0, 0);
 #pragma unroll
-        for (int i = 0; i < MT; ++i) {
-            const int r0 = wm * (BM / WM) + i * 16;
-            const int r = r0 + lrow;
+            for (int idx = 0; idx < MT * PAIR; ++idx) {
+                const int i = idx / PAIR, cur = idx & 1;
+                if (idx + 1 < MT * PAIR) load_a(a[cur ^ 1], sa[cur ^ 1], (idx + 1) / PAIR, (idx + 1) % PAIR);
 #pragma unroll
-            for (int h = 0; h < PAIR; ++h) {
-                uint32_t a[4];
-                qmm_frag::ldmatrix4(a, &p.a[0][h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
-                const uint32_t sa = p.sa[0][h][r0 + g + (t & 1) * 8];
+                for (int j = 0; j < NT; ++j) mma4::mma_fp4(sub[i][j], a[cur], b[j].x, b[j].y, sa[cur], sb[j]);
+            }
+        } else {
 #pragma unroll
-                for (int j = 0; j < NT; ++j) mma4::mma_fp4(sub[i][j], a, b[j].x, b[j].y, sa, sb[j]);
+            for (int i = 0; i < MT; ++i) {
+                const int r0 = wm * (BM / WM) + i * 16;
+                const int r = r0 + lrow;
+#pragma unroll
+                for (int h = 0; h < PAIR; ++h) {
+                    uint32_t a[4];
+                    qmm_frag::ldmatrix4(a, &p.a[0][h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
+                    const uint32_t sa = p.sa[0][h][r0 + g + (t & 1) * 8];
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) mma4::mma_fp4(sub[i][j], a, b[j].x, b[j].y, sa, sb[j]);
+                }
             }
         }
         if ((step & 1) == 1) {
@@ -234,7 +259,7 @@ __device__ __forceinline__ void gemm2_head128_fsk(const uint8_t* __restrict__ co
     }
     __syncthreads();
     tf_common::pdl_wait();
-    constexpr int A_PIECES = BM == 128 ? 2 : (BM == 192 ? 12 : 2 * PAIR);
+    constexpr int A_PIECES = BM == 128 ? 2 : (BM == 192 ? 6 : 2 * PAIR);
     constexpr int PROD = G::COPY ? G::WARPS : 0, PIECES = A_PIECES + 2 * NB;
     const uint8_t* src = nullptr;
     uint32_t dst = 0, stride = 0, xfer = 0;
@@ -247,15 +272,30 @@ __device__ __forceinline__ void gemm2_head128_fsk(const uint8_t* __restrict__ co
                 src = (lane == 0 ? codes : xs) + static_cast<size_t>(rt) * KG * stride;
                 dst = lane == 0 ? offsetof(Stage, a) : offsetof(Stage, sa);
             } else if constexpr (BM == 192) {
-                const bool is_sa = lane >= 6;
-                const int idx = is_sa ? lane - 6 : lane, c = idx >> 1, h = idx & 1;
-                const int rc = m0 + c * 64, tr = min(rc >> 7, (M - 1) >> 7), ro = rc & 127;
-                const int chunk = is_sa ? 512 : 4096;
-                stride = chunk * PAIR;
-                xfer = is_sa ? 256 : 2048;
-                src = (is_sa ? xs : codes) + static_cast<size_t>(tr) * KG * stride + static_cast<size_t>(h) * chunk +
-                      static_cast<size_t>(ro) * (is_sa ? 4 : 32);
-                dst = (is_sa ? offsetof(Stage, sa) + h * 768 : offsetof(Stage, a) + h * 6144) + c * xfer;
+                const int tr1 = min(1, (M - 1) >> 7);
+                if (lane == 0) {
+                    stride = 8192;
+                    xfer = 8192;
+                    src = codes;
+                    dst = offsetof(Stage, a0);
+                } else if (lane == 1) {
+                    stride = 1024;
+                    xfer = 1024;
+                    src = xs;
+                    dst = offsetof(Stage, sa0);
+                } else if (lane < 4) {
+                    const int h = lane - 2;
+                    stride = 8192;
+                    xfer = 2048;
+                    src = codes + static_cast<size_t>(tr1) * KG * 8192 + static_cast<size_t>(h) * 4096;
+                    dst = offsetof(Stage, a1) + h * 2048;
+                } else {
+                    const int h = lane - 4;
+                    stride = 1024;
+                    xfer = 256;
+                    src = xs + static_cast<size_t>(tr1) * KG * 1024 + static_cast<size_t>(h) * 512;
+                    dst = offsetof(Stage, sa1) + h * 256;
+                }
             } else {
                 const bool is_sa = lane >= PAIR;
                 const int uh = is_sa ? lane - PAIR : lane, chunk = is_sa ? 512 : 4096;
@@ -329,17 +369,42 @@ __device__ __forceinline__ void gemm2_head128_fsk(const uint8_t* __restrict__ co
 #endif
             sb[j] = p.sb[nt_idx >> 3][0][(nt_idx & 7) * 8 + g];
         }
+        if constexpr (BM == 192) {
+            const int wr0 = wm * (BM / WM);
+            const bool in_hi = wr0 >= 128;
+            const int r_base = in_hi ? (wr0 - 128) : wr0;
+            auto load_a = [&](uint32_t (&da)[4], uint32_t& dsa, int i, int h) {
+                const int r0 = r_base + i * 16, r = r0 + lrow;
+                if (in_hi) {
+                    qmm_frag::ldmatrix4(da, &p.a1[h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
+                    dsa = p.sa1[h][r0 + g + (t & 1) * 8];
+                } else {
+                    qmm_frag::ldmatrix4(da, &p.a0[h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
+                    dsa = p.sa0[h][r0 + g + (t & 1) * 8];
+                }
+            };
+            uint32_t a[2][4], sa[2];
+            load_a(a[0], sa[0], 0, 0);
 #pragma unroll
-        for (int i = 0; i < MT; ++i) {
-            const int r0 = wm * (BM / WM) + i * 16;
-            const int r = r0 + lrow;
+            for (int idx = 0; idx < MT * PAIR; ++idx) {
+                const int i = idx / PAIR, cur = idx & 1;
+                if (idx + 1 < MT * PAIR) load_a(a[cur ^ 1], sa[cur ^ 1], (idx + 1) / PAIR, (idx + 1) % PAIR);
 #pragma unroll
-            for (int h = 0; h < PAIR; ++h) {
-                uint32_t a[4];
-                qmm_frag::ldmatrix4(a, &p.a[0][h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
-                const uint32_t sa = p.sa[0][h][r0 + g + (t & 1) * 8];
+                for (int j = 0; j < NT; ++j) mma4::mma_fp4(sub[i][j], a[cur], b[j].x, b[j].y, sa[cur], sb[j]);
+            }
+        } else {
 #pragma unroll
-                for (int j = 0; j < NT; ++j) mma4::mma_fp4(sub[i][j], a, b[j].x, b[j].y, sa, sb[j]);
+            for (int i = 0; i < MT; ++i) {
+                const int r0 = wm * (BM / WM) + i * 16;
+                const int r = r0 + lrow;
+#pragma unroll
+                for (int h = 0; h < PAIR; ++h) {
+                    uint32_t a[4];
+                    qmm_frag::ldmatrix4(a, &p.a[0][h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
+                    const uint32_t sa = p.sa[0][h][r0 + g + (t & 1) * 8];
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) mma4::mma_fp4(sub[i][j], a, b[j].x, b[j].y, sa, sb[j]);
+                }
             }
         }
         if ((step & 1) == 1) {

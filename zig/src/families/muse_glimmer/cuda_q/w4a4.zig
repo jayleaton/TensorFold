@@ -98,7 +98,7 @@ pub const W4a4 = struct {
     pub const smem2_narrow: u32 = shared2BM(bm, 5, 1, 3);
     /// Decode and verify tiles for 1 to 256 rows: the same bits as Pair2 and Narrow2.
     pub const smem2_d16: u32 = shared2BM(16, 4, 2, 2);
-    pub const smem2_d64: u32 = shared2BM(64, 4, 1, 2);
+    pub const smem2_d64: u32 = shared2BM(64, 5, 1, 2);
     pub const smem2_d192: u32 = shared2BM(192, 5, 1, 2);
     pub const smem2_d256: u32 = shared2BM(256, 4, 1, 2);
     pub const smem2_d16n: u32 = shared2BM(16, 4, 2, 1);

@@ -39,28 +39,47 @@ __device__ __forceinline__ bool mainloop_range(const Operands& o, int m0, int n0
     }
     __syncthreads();
     tf_common::pdl_wait();
-    constexpr int A_PIECES = BM == 128 ? 2 : (BM == 256 ? 4 : (BM == 192 ? 12 : 2 * KS * PAIR));
+    constexpr int A_PIECES = BM == 128 ? 2 : (BM == 256 ? 4 : (BM == 192 ? 6 : 2 * KS * PAIR));
     constexpr int PROD = G::COPY ? G::WARPS : 0, PIECES = A_PIECES + 2 * NB;
+    constexpr bool CAN_HALF = (BM == 128 && WM == 2 && G::COPY && KS == 1);
+    const bool do_half = CAN_HALF && (m0 + 64 >= o.M);
+    const int active_pieces = (CAN_HALF && PAIR == 2 && do_half) ? (PIECES + 2) : PIECES;
+    const int expect_bytes = (CAN_HALF && do_half) ? (BYTES - PAIR * 2304) : BYTES;
     const uint8_t* src = nullptr;
     uint32_t dst = 0, stride = 0, xfer = 0;
     uint64_t pol = 0;
-    if (warp == PROD && lane < PIECES) {
+    if (warp == PROD && lane < active_pieces) {
         if (lane < A_PIECES) {
             if constexpr (BM == 128) {
                 stride = (lane == 0 ? 4096 : 512) * PAIR;
-                xfer = KS * stride;
+                xfer = (CAN_HALF && do_half) ? (lane == 0 ? 2048 : 256) : (KS * stride);
                 src = (lane == 0 ? codes : xs) + static_cast<size_t>(rt) * KG * stride;
                 dst = lane == 0 ? offsetof(Stage, a) : offsetof(Stage, sa);
             } else if constexpr (BM == 192) {
-                const bool is_sa = lane >= 6;
-                const int idx = is_sa ? lane - 6 : lane, c = idx >> 1, h = idx & 1;
-                const int rc = m0 + c * 64, tr = min(rc >> 7, (o.M - 1) >> 7), ro = rc & 127;
-                const int chunk = is_sa ? 512 : 4096;
-                stride = chunk * PAIR;
-                xfer = is_sa ? 256 : 2048;
-                src = (is_sa ? xs : codes) + static_cast<size_t>(tr) * KG * stride + static_cast<size_t>(h) * chunk +
-                      static_cast<size_t>(ro) * (is_sa ? 4 : 32);
-                dst = (is_sa ? offsetof(Stage, sa) + h * 768 : offsetof(Stage, a) + h * 6144) + c * xfer;
+                const int tr1 = min(1, (o.M - 1) >> 7);
+                if (lane == 0) {
+                    stride = 8192;
+                    xfer = 8192;
+                    src = codes;
+                    dst = offsetof(Stage, a0);
+                } else if (lane == 1) {
+                    stride = 1024;
+                    xfer = 1024;
+                    src = xs;
+                    dst = offsetof(Stage, sa0);
+                } else if (lane < 4) {
+                    const int h = lane - 2;
+                    stride = 8192;
+                    xfer = 2048;
+                    src = codes + static_cast<size_t>(tr1) * KG * 8192 + static_cast<size_t>(h) * 4096;
+                    dst = offsetof(Stage, a1) + h * 2048;
+                } else {
+                    const int h = lane - 4;
+                    stride = 1024;
+                    xfer = 256;
+                    src = xs + static_cast<size_t>(tr1) * KG * 1024 + static_cast<size_t>(h) * 512;
+                    dst = offsetof(Stage, sa1) + h * 256;
+                }
             } else {
                 const bool is_sa = lane >= KS * PAIR;
                 const int uh = is_sa ? lane - KS * PAIR : lane, chunk = is_sa ? 512 : 4096;
@@ -71,7 +90,7 @@ __device__ __forceinline__ bool mainloop_range(const Operands& o, int m0, int n0
                 dst = (is_sa ? offsetof(Stage, sa) : offsetof(Stage, a)) + uh * xfer;
             }
             pol = tf_common::l2_evict_last_policy();
-        } else {
+        } else if (lane < PIECES) {
             const int bt = (lane - A_PIECES) % NB, sc = (lane - A_PIECES) / NB;
             const int tile = min(n0 / 64 + bt, NBt - 1);
             stride = sc ? 256 : 2048;
@@ -79,13 +98,20 @@ __device__ __forceinline__ bool mainloop_range(const Operands& o, int m0, int n0
             src = (sc ? ws : reinterpret_cast<const uint8_t*>(w)) + static_cast<size_t>(tile) * KG * stride;
             dst = sc ? offsetof(Stage, sb) + bt * KS * 256 : offsetof(Stage, b) + bt * KS * 2048;
             pol = G::EVICT_B ? tf_common::l2_evict_first_policy() : l2_evict_normal();
+        } else if constexpr (CAN_HALF && PAIR == 2) {
+            const bool is_sa = (lane == PIECES + 1);
+            stride = is_sa ? 1024 : 8192;
+            xfer = is_sa ? 256 : 2048;
+            src = (is_sa ? xs : codes) + static_cast<size_t>(rt) * KG * stride + (is_sa ? 512 : 4096);
+            dst = (is_sa ? offsetof(Stage, sa) + 512 : offsetof(Stage, a) + 4096);
+            pol = tf_common::l2_evict_last_policy();
         }
     }
     auto issue = [&](int s, int step) {
         const uint32_t bar = full + s * 8;
-        if (lane == 0) mbar_expect(bar, BYTES);
+        if (lane == 0) mbar_expect(bar, expect_bytes);
         __syncwarp();
-        if (lane < PIECES)
+        if (lane < active_pieces)
             bulk(base + s * BYTES + dst, src + static_cast<size_t>(step_beg + step) * KS * stride, xfer, bar, pol);
     };
     if constexpr (G::COPY) {
@@ -103,6 +129,17 @@ __device__ __forceinline__ bool mainloop_range(const Operands& o, int m0, int n0
 #pragma unroll
         for (int s = 0; s < STAGES - 1; ++s)
             if (s < nsteps) issue(s, s);
+    }
+    if constexpr (CAN_HALF) {
+        if (do_half && wm == 1) {
+            for (int step = 0; step < nsteps; ++step) {
+                const int s = step % STAGES;
+                mbar_wait(full + s * 8, (step / STAGES) & 1);
+                __syncwarp();
+                if (lane == 0) mbar_arrive(empty + s * 8);
+            }
+            return true;
+        }
     }
 #pragma unroll
     for (int i = 0; i < MT; ++i)
@@ -129,7 +166,30 @@ __device__ __forceinline__ bool mainloop_range(const Operands& o, int m0, int n0
 #endif
                 sb[j] = p.sb[nt >> 3][u][(nt & 7) * 8 + g];
             }
-            if constexpr (G::DB_A) {
+            if constexpr (BM == 192) {
+                const int wr0 = wm * (BM / WM);
+                const bool in_hi = wr0 >= 128;
+                const int r_base = in_hi ? (wr0 - 128) : wr0;
+                auto load_a = [&](uint32_t (&da)[4], uint32_t& dsa, int i, int h) {
+                    const int r0 = r_base + i * 16, r = r0 + lrow;
+                    if (in_hi) {
+                        qmm_frag::ldmatrix4(da, &p.a1[h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
+                        dsa = p.sa1[h][r0 + g + (t & 1) * 8];
+                    } else {
+                        qmm_frag::ldmatrix4(da, &p.a0[h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
+                        dsa = p.sa0[h][r0 + g + (t & 1) * 8];
+                    }
+                };
+                uint32_t a[2][4], sa[2];
+                load_a(a[0], sa[0], 0, 0);
+#pragma unroll
+                for (int idx = 0; idx < MT * PAIR; ++idx) {
+                    const int i = idx / PAIR, cur = idx & 1;
+                    if (idx + 1 < MT * PAIR) load_a(a[cur ^ 1], sa[cur ^ 1], (idx + 1) / PAIR, (idx + 1) % PAIR);
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) mma4::mma_fp4(acc[i][j], a[cur], b[j].x, b[j].y, sa[cur], sb[j]);
+                }
+            } else if constexpr (G::DB_A) {
                 uint32_t a[2][4], sa[2];
                 const int r0_0 = wm * (BM / WM), r_0 = r0_0 + lrow;
                 qmm_frag::ldmatrix4(a[0], &p.a[0][u * PAIR][r_0][mma4::chunk<mma4::A4>(r_0, lchunk)]);

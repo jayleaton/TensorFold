@@ -226,7 +226,7 @@ fn flushAbsorb(self: *Drafter) !void {
         if (abs_q1) {
             const ms = self.m.s;
             const kvw_w = L.kv.?.nvfp4;
-            try kern.W4a4.draft.rows1Pre(&self.tk.w4a4.?, self.s, kvw_w, ms.q4_codes, ms.q4_scales, ms.q4_inv, kvw_w.scale, self.kv_pack, rows);
+            try kern.W4a4.draft.rows1SkPre(&self.tk.w4a4.?, self.s, kvw_w, ms.q4_codes, ms.q4_scales, ms.q4_inv, kvw_w.scale, self.kv_pack, ms.q4_sk, rows);
         } else {
             if (rows <= 256) {
                 try projectMany(self, &.{ L.k, L.v }, self.hctx, &.{ self.k_abs, self.v_abs }, rows);

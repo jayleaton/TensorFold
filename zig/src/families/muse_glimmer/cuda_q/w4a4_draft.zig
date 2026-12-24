@@ -35,7 +35,7 @@ pub fn rows1(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64,
     try rows1Pre(q, s, w, codes, sf, inv, w.scale, out, rows);
 }
 
-/// One-term GEMM on already-quantized rows with Fixed-Zone Split-K on drafter shapes (down, o_proj).
+/// One-term GEMM on quantized rows with Fixed-Zone Split-K on drafter shapes (down, o, conv.proj, absorb kv).
 pub fn rows1SkPre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, partials: u64, rows: usize) !void {
     const fsk: ?struct { usize, usize } = if (partials == 0)
         null
@@ -43,6 +43,10 @@ pub fn rows1SkPre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf
         .{ 6144, 6 }
     else if (w.n == 6656 and w.k == 4096 and rows > 128)
         .{ 6144, 4 }
+    else if (w.n == 1664 and w.k == 6656)
+        .{ 0, 3 }
+    else if (w.n == 2048 and w.k == 6656 and rows <= 128)
+        .{ 0, 3 }
     else
         null;
     if (fsk) |cfg| {
