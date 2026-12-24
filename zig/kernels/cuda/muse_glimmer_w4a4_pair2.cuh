@@ -34,7 +34,7 @@ __device__ __forceinline__ void lds_m4(uint32_t (&r)[4], uint32_t saddr) {
 }
 
 #if TF_QMM_FRAG
-// Register-clean Pair2 frag mainloop keeping full LDSM double-buffering across all 3 unrolled stages at <= 96 regs.
+// Register-clean Pair2 frag mainloop: H-outer MMA schedule, inter-stage prefetch, early mbar_arrive, unrolled producer.
 template <class G, int OUT>
 __device__ __forceinline__ bool run_pair2_snake(const Operands& o, int group, float (&acc)[G::MT][G::NT][4]) {
     constexpr int BM = G::BM, BN = G::BN, STAGES = G::STAGES, PAIR = G::PAIR;
@@ -45,12 +45,12 @@ __device__ __forceinline__ bool run_pair2_snake(const Operands& o, int group, fl
     extern __shared__ __align__(128) unsigned char smem_raw[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int KG = o.K / 64;
-    const uint32_t base = shared_of(smem_raw), full = base + G::BAR, empty = full + STAGES * 8;
+    const uint32_t base = shared_of(smem_raw), full = base + G::BAR;
     if (tid == 0) {
 #pragma unroll
         for (int s = 0; s < STAGES; ++s) {
             mbar_init(full + s * 8, 1);
-            mbar_init(empty + s * 8, G::WARPS);
+            mbar_init(full + STAGES * 8 + s * 8, G::WARPS);
         }
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     }
@@ -82,19 +82,31 @@ __device__ __forceinline__ bool run_pair2_snake(const Operands& o, int group, fl
                 pol = tf_common::l2_evict_first_policy();
             }
         }
-        for (int step = 0; step < KG; ++step) {
-            const int s = step % STAGES;
-            if (step >= STAGES) {
-                mbar_wait(empty + s * 8, (step / STAGES - 1) & 1);
+        auto issue = [&](int s, int step, int wait_phase, bool do_wait) __attribute__((always_inline)) {
+            if (do_wait) {
+                mbar_wait(full + STAGES * 8 + s * 8, wait_phase);
                 asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
             }
             const uint32_t bar = full + s * 8;
             if (lane == 0) mbar_expect(bar, BYTES);
             __syncwarp();
             if (lane < PIECES) bulk(base + s * BYTES + dst, src + static_cast<size_t>(step) * stride, xfer, bar, pol);
+        };
+        const int pre = min(KG, STAGES);
+        if (pre > 0) issue(0, 0, 0, false);
+        if (pre > 1) issue(1, 1, 0, false);
+        if (pre > 2) issue(2, 2, 0, false);
+        int step = STAGES, wphase = 0;
+        for (; step + 2 < KG; step += 3) {
+            issue(0, step, wphase, true);
+            issue(1, step + 1, wphase, true);
+            issue(2, step + 2, wphase, true);
+            wphase ^= 1;
         }
-        for (int step = KG > STAGES ? KG - STAGES : 0; step < KG; ++step)
-            mbar_wait(full + (step % STAGES) * 8, (step / STAGES) & 1);
+        if (step < KG) issue(0, step, wphase, true);
+        if (step + 1 < KG) issue(1, step + 1, wphase, true);
+        for (int dr = KG > STAGES ? KG - STAGES : 0; dr < KG; ++dr)
+            mbar_wait(full + (dr % STAGES) * 8, (dr / STAGES) & 1);
         return false;
     }
     const int g = lane >> 2, t = lane & 3, wn = warp;
@@ -109,46 +121,64 @@ __device__ __forceinline__ bool run_pair2_snake(const Operands& o, int group, fl
                           static_cast<uint32_t>((nt0 >> 3) * 2048 + ((nt0 & 7) * 32 + g * 4 + t) * 8);
     const uint32_t sb_s0 = base + offsetof(Stage, sb) +
                            static_cast<uint32_t>((nt0 >> 3) * 256 + ((nt0 & 7) * 8 + g) * 4);
-    const bool is_lane0 = (lane == 0);
 #pragma unroll
     for (int i = 0; i < MT; ++i)
 #pragma unroll
         for (int j = 0; j < NT; ++j)
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
-    auto consume = [&](int s, int phase) __attribute__((always_inline)) {
-        mbar_wait(full + s * 8, phase);
+    if (KG == 0) return true;
+    mbar_wait(full, 0);
+    uint2 b0 = lds_u32x2(b_s0);
+    uint2 b1 = lds_u32x2(b_s0 + B_DELTA);
+    uint32_t sb0 = lds_u32(sb_s0);
+    uint32_t sb1 = lds_u32(sb_s0 + SB_DELTA);
+    uint32_t a[2][4], sa[2];
+    lds_m4(a[0], a_s0);
+    sa[0] = lds_u32(sa_s0);
+    auto consume_pipe = [&](int s, int ns, int nphase, bool has_next) __attribute__((always_inline)) {
         const uint32_t soff = static_cast<uint32_t>(s * BYTES);
-        const uint2 b0 = lds_u32x2(b_s0 + soff);
-        const uint2 b1 = lds_u32x2(b_s0 + soff + B_DELTA);
-        const uint32_t sb0 = lds_u32(sb_s0 + soff);
-        const uint32_t sb1 = lds_u32(sb_s0 + soff + SB_DELTA);
-        uint32_t a[2][4], sa[2];
-        lds_m4(a[0], a_s0 + soff);
-        sa[0] = lds_u32(sa_s0 + soff);
+        const uint32_t nsoff = static_cast<uint32_t>(ns * BYTES);
 #pragma unroll
-        for (int idx = 0; idx < MT * PAIR; ++idx) {
-            const int i = idx >> 1, cur = idx & 1;
-            if (idx + 1 < MT * PAIR) {
-                const int ni = (idx + 1) >> 1, nh = (idx + 1) & 1, nxt = cur ^ 1;
-                lds_m4(a[nxt], a_s0 + soff + static_cast<uint32_t>(nh * 4096 + ni * 512));
-                sa[nxt] = lds_u32(sa_s0 + soff + static_cast<uint32_t>(nh * 512 + ni * 64));
-            }
+        for (int idx = 0; idx < MT * PAIR - 1; ++idx) {
+            const int i = idx & (MT - 1), cur = idx & 1;
+            const int ni = (idx + 1) & (MT - 1), nh = (idx + 1) >> 3, nxt = cur ^ 1;
+            lds_m4(a[nxt], a_s0 + soff + static_cast<uint32_t>(nh * 4096 + ni * 512));
+            sa[nxt] = lds_u32(sa_s0 + soff + static_cast<uint32_t>(nh * 512 + ni * 64));
             mma4::mma_fp4(acc[i][0], a[cur], b0.x, b0.y, sa[cur], sb0);
             mma4::mma_fp4(acc[i][1], a[cur], b1.x, b1.y, sa[cur], sb1);
         }
+        if (has_next) {
+            mbar_wait(full + ns * 8, nphase);
+            lds_m4(a[0], a_s0 + nsoff);
+            sa[0] = lds_u32(sa_s0 + nsoff);
+        }
+        mma4::mma_fp4(acc[MT - 1][0], a[1], b0.x, b0.y, sa[1], sb0);
         __syncwarp();
-        if (is_lane0) mbar_arrive(empty + s * 8);
+        if ((threadIdx.x & 31) == 0) mbar_arrive(full + STAGES * 8 + s * 8);
+        if (has_next) {
+            b0 = lds_u32x2(b_s0 + nsoff);
+            sb0 = lds_u32(sb_s0 + nsoff);
+        }
+        mma4::mma_fp4(acc[MT - 1][1], a[1], b1.x, b1.y, sa[1], sb1);
+        if (has_next) {
+            b1 = lds_u32x2(b_s0 + nsoff + B_DELTA);
+            sb1 = lds_u32(sb_s0 + nsoff + SB_DELTA);
+        }
     };
     int rem = KG, phase = 0;
     for (; rem >= 3; rem -= 3) {
-        consume(0, phase);
-        consume(1, phase);
-        consume(2, phase);
+        consume_pipe(0, 1, phase, true);
+        consume_pipe(1, 2, phase, true);
+        consume_pipe(2, 0, phase ^ 1, rem > 3);
         phase ^= 1;
     }
-    if (rem >= 1) consume(0, phase);
-    if (rem >= 2) consume(1, phase);
+    if (rem == 1) {
+        consume_pipe(0, 1, phase, false);
+    } else if (rem == 2) {
+        consume_pipe(0, 1, phase, true);
+        consume_pipe(1, 2, phase, false);
+    }
     return true;
 }
 #endif
@@ -283,8 +313,6 @@ __device__ __forceinline__ void gemm_swiglu_q2(const uint8_t* __restrict__ codes
         const int b = tid + rep * 256;
         const int r_loc = b >> 2, c = b & 3;
         const int row = m0 + r_loc;
-        const int ch = mma4::chunk<mma4::A4>(r_loc, c >> 1);
-        const int word_idx = ch * 2 + (c & 1);
         uint2 q0 = make_uint2(0u, 0u), q1 = make_uint2(0u, 0u);
         uint32_t sf0 = 0u, sf1 = 0u;
         if (row < M) {
@@ -297,10 +325,23 @@ __device__ __forceinline__ void gemm_swiglu_q2(const uint8_t* __restrict__ codes
         }
         const size_t base_hi = tile_hi + r_loc;
         const size_t base_lo = tile_lo + r_loc;
-        reinterpret_cast<uint2*>(codes_out + base_hi * 32)[word_idx] = q0;
-        scales_out[base_hi * 4 + c] = static_cast<uint8_t>(sf0);
-        reinterpret_cast<uint2*>(codes_out + base_lo * 32)[word_idx] = q1;
-        scales_out[base_lo * 4 + c] = static_cast<uint8_t>(sf1);
+        const uint32_t q0px = __shfl_down_sync(0xffffffffu, q0.x, 1);
+        const uint32_t q0py = __shfl_down_sync(0xffffffffu, q0.y, 1);
+        const uint32_t q1px = __shfl_down_sync(0xffffffffu, q1.x, 1);
+        const uint32_t q1py = __shfl_down_sync(0xffffffffu, q1.y, 1);
+        const uint32_t sf0_01 = sf0 | (__shfl_down_sync(0xffffffffu, sf0, 1) << 8);
+        const uint32_t sf1_01 = sf1 | (__shfl_down_sync(0xffffffffu, sf1, 1) << 8);
+        const uint32_t sf0_23 = __shfl_down_sync(0xffffffffu, sf0_01, 2);
+        const uint32_t sf1_23 = __shfl_down_sync(0xffffffffu, sf1_01, 2);
+        if ((c & 1) == 0) {
+            const int ch = mma4::chunk<mma4::A4>(r_loc, c >> 1);
+            reinterpret_cast<uint4*>(codes_out + base_hi * 32)[ch] = make_uint4(q0.x, q0.y, q0px, q0py);
+            reinterpret_cast<uint4*>(codes_out + base_lo * 32)[ch] = make_uint4(q1.x, q1.y, q1px, q1py);
+            if (c == 0) {
+                *reinterpret_cast<uint32_t*>(scales_out + base_hi * 4) = sf0_01 | (sf0_23 << 16);
+                *reinterpret_cast<uint32_t*>(scales_out + base_lo * 4) = sf1_01 | (sf1_23 << 16);
+            }
+        }
     }
     tf_common::pdl_launch();
 }

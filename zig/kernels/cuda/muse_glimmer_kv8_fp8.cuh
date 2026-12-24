@@ -115,6 +115,7 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
                  float g_out = 0.0f) {
     using namespace tf_prefill_attention;
     constexpr int BK = FP8_BK, ROLE = 128;
+    constexpr bool FUSED_GT = GATE && Q2;
     const int row_b = HK_ * D;
     const int tile_b = BK * row_b;
     extern __shared__ uint4 smem[];
@@ -336,8 +337,13 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
         __syncthreads();
         if constexpr (Q2) {
             __syncthreads();
-            store_q2_smem<32>(reinterpret_cast<const uint2*>(smem), row0, head - hw, W_, H_, g_out, codes_out,
-                              scales_out);
+            if constexpr (FUSED_GT) {
+                store_q2_smem_gated<32>(reinterpret_cast<const uint2*>(smem), gate, gate_ld, row0, head - hw, W_, H_,
+                                        g_out, codes_out, scales_out);
+            } else {
+                store_q2_smem<32>(reinterpret_cast<const uint2*>(smem), row0, head - hw, W_, H_, g_out, codes_out,
+                                  scales_out);
+            }
         }
         return;
     }
@@ -538,7 +544,7 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
                 const float y0 = __fmul_rn(o[m][c][0][2 * r], f), y1 = __fmul_rn(o[m][c][1][2 * r], f);
                 const float y2 = __fmul_rn(o[m][c][0][2 * r + 1], f), y3 = __fmul_rn(o[m][c][1][2 * r + 1], f);
                 uint2 v;
-                if constexpr (GATE) {
+                if constexpr (GATE && !FUSED_GT) {
                     const __nv_bfloat16* gp = gate + static_cast<int64_t>(row_o) * gate_ld + d;
                     v = make_uint2(gqa_gate_pack(y0, y1, gp), gqa_gate_pack(y2, y3, gp + 2));
                 } else {
@@ -554,7 +560,11 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
     }
     if constexpr (Q2) {
         __syncthreads();
-        store_q2_smem<32>(smem_y, row0, head - hw, W_, H_, g_out, codes_out, scales_out);
+        if constexpr (FUSED_GT) {
+            store_q2_smem_gated<32>(smem_y, gate, gate_ld, row0, head - hw, W_, H_, g_out, codes_out, scales_out);
+        } else {
+            store_q2_smem<32>(smem_y, row0, head - hw, W_, H_, g_out, codes_out, scales_out);
+        }
     }
 }
 
