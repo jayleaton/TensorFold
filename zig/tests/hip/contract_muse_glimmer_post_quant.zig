@@ -24,10 +24,12 @@ const full = smoke ++ [_]c.Shape{
     .{ .rows = 2048, .n = m.hidden, .k = m.hidden },
 };
 
-fn spec(profile: Profile, control: bool) c.Spec {
+fn spec(profile: Profile, write_x: bool, control: bool) c.Spec {
     return .{
         .name = if (control)
             "control: tf_mg_post_add_rms_quant_i8_128 with the next norm's eps 1.0"
+        else if (write_x)
+            "hip Muse Glimmer post-add rms + bf16 x + quant_i8_128"
         else
             "hip Muse Glimmer post-add rms + quant_i8_128",
         .replaces = "tf_mg_post_add_rms then tf_mg_pre_quant_i8_128",
@@ -47,11 +49,12 @@ pub const PostAddQuant = struct {
     ops: *const mg.Ops,
     pre_k: *const pre.Kernels,
     profile: Profile,
+    write_x: bool = false,
     control: bool = false,
     arena: std.heap.ArenaAllocator,
     shape: c.Shape = undefined,
     want: []const u8 = &.{},
-    dev: struct { o: u64 = 0, h0: u64 = 0, pw: u64 = 0, nw: u64 = 0, h: u64 = 0, xq: u64 = 0, xsc: u64 = 0 } = .{},
+    dev: struct { o: u64 = 0, h0: u64 = 0, pw: u64 = 0, nw: u64 = 0, h: u64 = 0, x: u64 = 0, xq: u64 = 0, xsc: u64 = 0 } = .{},
 
     pub fn init(a: std.mem.Allocator, r: *const hip.Runtime, s: hip.Stream, ops: *const mg.Ops, pre_k: *const pre.Kernels, profile: Profile) PostAddQuant {
         return .{ .rig = .{ .a = a, .r = r, .s = s }, .ops = ops, .pre_k = pre_k, .profile = profile, .arena = .init(a) };
@@ -63,7 +66,7 @@ pub const PostAddQuant = struct {
     }
 
     pub fn kernel(p: *PostAddQuant) g.Kernel {
-        return .{ .spec = spec(p.profile, p.control), .ctx = p, .vt = &vt, .control = if (p.control) .shapes else null };
+        return .{ .spec = spec(p.profile, p.write_x, p.control), .ctx = p, .vt = &vt, .control = if (p.control) .shapes else null };
     }
 
     pub fn count(p: *PostAddQuant) usize {
@@ -97,6 +100,7 @@ pub const PostAddQuant = struct {
         const q_bytes = s.rows * s.n;
         const sc_bytes = (s.n / @as(usize, @intCast(pre.k_i8_group))) * s.rows * 4;
         p.dev.h = try p.rig.output(h_bytes);
+        p.dev.x = if (p.write_x) try p.rig.output(h_bytes) else 0;
         p.dev.xq = try p.rig.output(q_bytes);
         p.dev.xsc = try p.rig.output(sc_bytes);
         p.want = try p.merged(a, h_bytes, q_bytes, sc_bytes);
@@ -116,6 +120,7 @@ pub const PostAddQuant = struct {
         try p.pre_k.quantI8_128(p.rig.r, x, @intCast(s.n), @intCast(s.rows), @intCast(s.n), xq, xsc, st.handle);
         var all: std.ArrayList(u8) = .empty;
         try all.appendSlice(a, try p.rig.bytes(h, h_bytes));
+        if (p.write_x) try all.appendSlice(a, try p.rig.bytes(x, h_bytes));
         try all.appendSlice(a, try p.rig.bytes(xq, q_bytes));
         try all.appendSlice(a, try p.rig.bytes(xsc, sc_bytes));
         return all.items;
@@ -128,7 +133,7 @@ pub const PostAddQuant = struct {
         const hb: hip.DeviceBuffer = .{ .r = p.rig.r, .ptr = @ptrFromInt(p.dev.h), .len = h_bytes };
         try hb.copyFromAsync(0, p.dev.h0, h_bytes, st);
         const neps: f32 = if (p.control) 1.0 else m.rms_eps;
-        try p.ops.postAddRmsQuantI8(st, p.dev.o, p.dev.h, p.dev.pw, m.post_eps, p.dev.nw, neps, p.dev.xq, p.dev.xsc, s.rows);
+        try p.ops.postAddRmsQuantI8(st, p.dev.o, p.dev.h, p.dev.pw, m.post_eps, p.dev.nw, neps, p.dev.x, p.dev.xq, p.dev.xsc, s.rows);
         try st.synchronize();
     }
 
@@ -141,12 +146,14 @@ pub const PostAddQuant = struct {
         if (!std.mem.eql(u8, got, p.want)) return "fused post_add_rms_quant_i8_128 bytes differ from post_add_rms then quant_i8_128";
         if (at != .nonfinite) return null;
         const h_bytes = p.shape.rows * p.shape.n * 2;
+        const x_bytes = if (p.write_x) h_bytes else 0;
         const q_bytes = p.shape.rows * p.shape.n;
-        const sc_bytes = got.len - h_bytes - q_bytes;
+        const sc_off = h_bytes + x_bytes + q_bytes;
+        const sc_bytes = got.len - sc_off;
         const sc_count = sc_bytes / 4;
         var bad: usize = 0;
         for (0..sc_count) |i| {
-            const bits = std.mem.readInt(u32, got[h_bytes + q_bytes + 4 * i ..][0..4], .little);
+            const bits = std.mem.readInt(u32, got[sc_off + 4 * i ..][0..4], .little);
             if ((bits & 0x7f800000) == 0x7f800000) bad += 1;
         }
         if (bad == 0 or bad == sc_count) return "expected a mix of finite and non-finite scales";

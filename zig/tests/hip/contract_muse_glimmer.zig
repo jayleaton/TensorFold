@@ -23,6 +23,7 @@ const Set = struct {
     tails: [2]tail.Tail = undefined,
     tail_ctl: tail.Tail = undefined,
     post_q: post_quant.PostAddQuant = undefined,
+    post_q_dual: post_quant.PostAddQuant = undefined,
     post_q_ctl: post_quant.PostAddQuant = undefined,
 
     fn init(t: *Set, a: std.mem.Allocator, r: *const hip.Runtime, s: hip.Stream, ops: *const Ops, l: *const hip.Launcher, pre_k: *const hip.mg_prefill.Kernels, profile: Profile) void {
@@ -42,6 +43,8 @@ const Set = struct {
         t.tail_ctl = .init(a, r, s, ops, l, .o, profile);
         t.tail_ctl.control = true;
         t.post_q = .init(a, r, s, ops, pre_k, profile);
+        t.post_q_dual = .init(a, r, s, ops, pre_k, profile);
+        t.post_q_dual.write_x = true;
         t.post_q_ctl = .init(a, r, s, ops, pre_k, profile);
         t.post_q_ctl.control = true;
     }
@@ -56,6 +59,7 @@ const Set = struct {
         for (&t.tails) |*x| x.deinit();
         t.tail_ctl.deinit();
         t.post_q.deinit();
+        t.post_q_dual.deinit();
         t.post_q_ctl.deinit();
     }
 
@@ -68,6 +72,7 @@ const Set = struct {
             for (&t.tails) |*x| try out.append(a, x.kernel());
             try out.append(a, t.tail_ctl.kernel());
             try out.append(a, t.post_q.kernel());
+            try out.append(a, t.post_q_dual.kernel());
             try out.append(a, t.post_q_ctl.kernel());
         } else std.debug.print("N/A  hip Muse Glimmer nv4 tail: not served off gfx12\n", .{});
         try out.append(a, t.short.kernel());

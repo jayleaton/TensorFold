@@ -149,10 +149,10 @@ pub const Ops = struct {
         try go(o.post_add, s, .{ .x = @intCast(rows) }, threads, .{ out, h, pw, peps, nw, neps, x, @as(c_int, @intCast(n)) });
     }
 
-    /// h += rmsnorm(o) * pw; (xq, xsc_t) = quant_i8_128(rmsnorm(h) * nw) for tail_width rows (gfx12 only).
-    pub fn postAddRmsQuantI8(o: *const Ops, s: Stream, out: u64, h: u64, pw: u64, peps: f32, nw: u64, neps: f32, xq: u64, xsc_t: u64, rows: usize) !void {
+    /// h += rmsnorm(o) * pw; optional bf16 `x` (when != 0) and (xq, xsc_t) = quant_i8_128(rmsnorm(h) * nw) for tail_width rows (gfx12 only).
+    pub fn postAddRmsQuantI8(o: *const Ops, s: Stream, out: u64, h: u64, pw: u64, peps: f32, nw: u64, neps: f32, x: u64, xq: u64, xsc_t: u64, rows: usize) !void {
         if (!o.gfx12 or rows == 0) return error.Invalid;
-        try go(o.post_add_quant_i8, s, .{ .x = @intCast(rows) }, threads, .{ out, h, pw, peps, nw, neps, xq, xsc_t, @as(c_int, @intCast(rows)) });
+        try go(o.post_add_quant_i8, s, .{ .x = @intCast(rows) }, threads, .{ out, h, pw, peps, nw, neps, x, xq, xsc_t, @as(c_int, @intCast(rows)) });
     }
 
     /// Per-head QK norms and RoPE where `inv` is set: the q rows into `q_out`, the k rows into `k_out` (may be `k`).

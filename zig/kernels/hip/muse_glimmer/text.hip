@@ -138,10 +138,10 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms(const 
 }
 
 // Fused tf_mg_post_add_rms + tf_mg_pre_quant_i8_128 for kHidden (6656): exact same sum order as post_add_held<26>,
-// producing bit-identical h, xq (m, 6656) int8, and xsc_t (52, m) fp32 without materializing intermediate bf16 x.
+// producing bit-identical h, optional bf16 x (when x != nullptr), xq (m, 6656) int8, and xsc_t (52, m) fp32.
 extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms_quant_i8_128(
     const B* __restrict__ o, B* __restrict__ h, const float* __restrict__ pw, float peps, const float* __restrict__ nw,
-    float neps, int8_t* __restrict__ xq, float* __restrict__ xsc_t, int m) {
+    float neps, B* __restrict__ x, int8_t* __restrict__ xq, float* __restrict__ xsc_t, int m) {
 #if TF_DEVICE_WMMA_GFX12
     constexpr int P = kHidden / kThreads;
     constexpr int G = kHidden / 128;
@@ -183,7 +183,9 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms_quant_
     float xv[P];
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-        const float v = float(B(hv[j] * inv2 * nv[j]));
+        const B bv = B(hv[j] * inv2 * nv[j]);
+        if (x) x[base + tid + j * kThreads] = bv;
+        const float v = float(bv);
         xv[j] = v;
         float wm = fabsf(v);
         uint32_t wb = static_cast<uint32_t>(v != v);
@@ -222,6 +224,7 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms_quant_
     (void)peps;
     (void)nw;
     (void)neps;
+    (void)x;
     (void)xq;
     (void)xsc_t;
     (void)m;

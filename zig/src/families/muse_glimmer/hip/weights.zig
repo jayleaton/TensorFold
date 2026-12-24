@@ -190,11 +190,11 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, r: *const hip.Runtime, dir: []co
             .q = try x.proj(try n(&b2, lp, "self_attn.q_proj"), c.q_width, c.hidden, false),
             .k = try x.proj(try n(&b2, lp, "self_attn.k_proj"), c.kv_width, c.hidden, false),
             .v = try x.proj(try n(&b2, lp, "self_attn.v_proj"), c.kv_width, c.hidden, false),
-            .gate = try x.proj(try n(&b2, lp, "self_attn.gate_proj"), c.q_width, c.hidden, false),
+            .gate = try x.proj(try n(&b2, lp, "self_attn.gate_proj"), c.q_width, c.hidden, true),
             .o = try x.proj(try n(&b2, lp, "self_attn.o_proj"), c.hidden, c.q_width, false),
-            .mlp_gate = try x.proj(try n(&b2, lp, "mlp.gate_proj"), c.intermediate, c.hidden, i + 1 < c.layers),
-            .mlp_up = try x.proj(try n(&b2, lp, "mlp.up_proj"), c.intermediate, c.hidden, i + 1 < c.layers),
-            .mlp_down = try x.proj(try n(&b2, lp, "mlp.down_proj"), c.hidden, c.intermediate, i >= 2 and i + 2 < c.layers),
+            .mlp_gate = try x.proj(try n(&b2, lp, "mlp.gate_proj"), c.intermediate, c.hidden, true),
+            .mlp_up = try x.proj(try n(&b2, lp, "mlp.up_proj"), c.intermediate, c.hidden, true),
+            .mlp_down = try x.proj(try n(&b2, lp, "mlp.down_proj"), c.hidden, c.intermediate, i >= 2 and i + 1 < c.layers),
         };
         ck.release();
     }

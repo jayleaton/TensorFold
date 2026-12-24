@@ -238,16 +238,29 @@ pub const Engine = struct {
         return .{ .q = q_buf, .xsc = xsc_buf };
     }
 
-    /// W4A8 INT8 per-G128 prompt projection over pre-quantized `(q_buf, xsc_buf)` in dead `d.q..d.att` scratch.
-    fn projectI8W128Quantized(e: *Engine, projs: []const ops.Proj, out: u64, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !void {
-        const s = e.i8Scratch(k, rows);
+    fn i8ActScratch(e: *const Engine, rows: usize) struct { q: u64, xsc: u64 } {
+        const q_buf = e.scratch.act;
+        const xsc_buf = std.mem.alignForward(u64, q_buf + rows * c.hidden, 256);
+        const need = (xsc_buf - q_buf) + (c.hidden / @as(usize, @intCast(pre.k_i8_group))) * rows * 4;
+        std.debug.assert(need <= e.chunk * c.intermediate * 2);
+        return .{ .q = q_buf, .xsc = xsc_buf };
+    }
+
+    /// W4A8 INT8 per-G128 prompt projection over pre-quantized `(q_buf, xsc_buf)`.
+    fn projectI8W128At(e: *Engine, projs: []const ops.Proj, out: u64, q_buf: u64, xsc_buf: u64, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !void {
         var parts: [2]hip.nvfp4_wmma.Part = undefined;
         for (projs, 0..) |p, i| parts[i] = p.part(out);
-        var a = try gemmArgs(s.q, parts[0..projs.len], k, rows, epi);
-        a.xsc = s.xsc;
+        var a = try gemmArgs(q_buf, parts[0..projs.len], k, rows, epi);
+        a.xsc = xsc_buf;
         for (projs, 0..) |p, i| a.seg[i].c = p.col_scale;
         if (epi == .swiglu) return e.pre.swigluI8W128(&e.driver, a, e.stream.handle);
         try e.pre.gemmI8W128(&e.driver, a, e.stream.handle);
+    }
+
+    /// W4A8 INT8 per-G128 prompt projection over pre-quantized `(q_buf, xsc_buf)` in dead `d.q..d.att` scratch.
+    fn projectI8W128Quantized(e: *Engine, projs: []const ops.Proj, out: u64, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !void {
+        const s = e.i8Scratch(k, rows);
+        try e.projectI8W128At(projs, out, s.q, s.xsc, k, rows, epi);
     }
 
     /// o = x . p then h += rms(o)*pw, x = rms(h)*nw (unfused r16/DTVB1 + postAddRms beats atomic tail on gfx12).
@@ -258,14 +271,24 @@ pub const Engine = struct {
         try e.ops.postAddRms(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, rows, c.hidden);
     }
 
-    /// W4A8 INT8 per-G128 prompt `mlp_down`: quantize `x` into dead `d.q..d.att`, run `gemmI8W128`, then `postAddRms`.
-    fn projectAddI8W128(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64) !void {
+    /// o = x . p (exact BF16 prompt GEMM) then h += rms(o)*pw, writing bf16 `d.x` and G=128 int8 into dead `d.act`.
+    fn projectAddDual(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64) !void {
+        const d = e.scratch;
+        const cfg = &e.w.config;
+        const act_s = e.i8ActScratch(rows);
+        try e.project(x, &.{p.part(d.o)}, k, rows, .bf16, true);
+        try e.ops.postAddRmsQuantI8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, act_s.q, act_s.xsc, rows);
+    }
+
+    /// W4A8 INT8 per-G128 prompt `mlp_down`: quantize `x` into dead `d.q..d.att`, run `gemmI8W128`, then fused dual norm into `d.x` + dead `d.act`.
+    fn projectAddI8W128Dual(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64) !void {
         const d = e.scratch;
         const cfg = &e.w.config;
         const s = e.i8Scratch(k, rows);
+        const act_s = e.i8ActScratch(rows);
         try e.pre.quantI8_128(&e.driver, x, @intCast(k), @intCast(rows), @intCast(k), s.q, s.xsc, e.stream.handle);
-        try e.projectI8W128Quantized(&.{p}, d.o, k, rows, .bf16);
-        try e.ops.postAddRms(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, rows, c.hidden);
+        try e.projectI8W128At(&.{p}, d.o, s.q, s.xsc, k, rows, .bf16);
+        try e.ops.postAddRmsQuantI8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, act_s.q, act_s.xsc, rows);
     }
 
     /// o = x . p then fused h += rms(o)*pw and G=128 int8 quantization of rms(h)*nw into dead `d.q` scratch.
@@ -274,7 +297,7 @@ pub const Engine = struct {
         const cfg = &e.w.config;
         const s = e.i8Scratch(c.hidden, rows);
         try e.project(x, &.{p.part(d.o)}, k, rows, .bf16, true);
-        try e.ops.postAddRmsQuantI8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, s.q, s.xsc, rows);
+        try e.ops.postAddRmsQuantI8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, 0, s.q, s.xsc, rows);
     }
 
     /// The rows' ids, positions, table rows and verify groups to the device; the round's plan per layer kind.
@@ -457,23 +480,36 @@ pub const Engine = struct {
             at += seg.tokens.len;
         }
         try e.ops.rms(s, d.h, e.w.layers[0].input_norm, d.x, rows, hidden, cfg.rms_norm_eps);
+        if (prompt) {
+            const act_s = e.i8ActScratch(rows);
+            try e.pre.quantI8_128(&e.driver, d.x, @intCast(hidden), @intCast(rows), @intCast(hidden), act_s.q, act_s.xsc, s.handle);
+        }
         for (e.w.layers, 0..) |l, li| {
-            try e.project(d.x, &.{ l.q.part(d.q), l.k.part(d.k), l.v.part(d.v), l.gate.part(d.g) }, hidden, rows, .bf16, prompt);
+            if (prompt) {
+                try e.project(d.x, &.{ l.q.part(d.q), l.k.part(d.k), l.v.part(d.v) }, hidden, rows, .bf16, true);
+                const act_s = e.i8ActScratch(rows);
+                try e.projectI8W128At(&.{l.gate}, d.g, act_s.q, act_s.xsc, hidden, rows, .bf16);
+            } else {
+                try e.project(d.x, &.{ l.q.part(d.q), l.k.part(d.k), l.v.part(d.v), l.gate.part(d.g) }, hidden, rows, .bf16, false);
+            }
             const inv = if (l.sliding) e.w.inv else 0;
             try e.qkKv(li, inv, rows, if (prompt) slot else null);
             try e.attend(li, slot, rows, prompt);
-            // Final layer before final_norm -> lm_head stays exact BF16; layers 0..50 fuse post-add norm + G=128 int8 quant for SwiGLU.
-            if (prompt and li + 1 < c.layers) {
+            // All 52 prompt layers fuse post-attn norm + G=128 int8 quant for W4A8 INT8 SwiGLU.
+            if (prompt) {
                 try e.projectAddQuantI8(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm);
                 try e.projectI8W128Quantized(&.{ l.mlp_gate, l.mlp_up }, d.act, hidden, rows, .swiglu);
             } else {
-                try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, prompt);
-                try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu, prompt);
+                try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, false);
+                try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu, false);
             }
             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
-            // Edge layers (0, 1, 50, 51) keep exact BF16 mlp_down; interior layers 2..49 use per-G=128 W4A8 INT8.
-            if (prompt and li >= 2 and li + 2 < c.layers) {
-                try e.projectAddI8W128(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next);
+            // Edge layers (0, 1, 51) keep exact BF16 mlp_down; layers 2..50 use per-G=128 W4A8 INT8.
+            // Layers 0..50 fuse post-ffn norm with G=128 int8 quant into dead d.act for next layer's gate_proj.
+            if (prompt and li >= 2 and li + 1 < c.layers) {
+                try e.projectAddI8W128Dual(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next);
+            } else if (prompt and li + 1 < c.layers) {
+                try e.projectAddDual(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next);
             } else {
                 try e.projectAdd(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, prompt);
             }
