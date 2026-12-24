@@ -262,21 +262,25 @@ pub const Engine = struct {
         return .{ .q = q_buf, .xsc = xsc_buf };
     }
 
-    /// W4A8 INT8 per-G128 prompt projection over pre-quantized `(q_buf, xsc_buf)`.
-    fn projectI8W128At(e: *Engine, projs: []const ops.Proj, out: u64, q_buf: u64, xsc_buf: u64, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !void {
+    /// W4A8 INT8 prompt projection over pre-quantized `(q_buf, xsc_buf)` with per-column (`!w128`) or per-G=128 (`w128`) weight scales.
+    fn projectI8At(e: *Engine, projs: []const ops.Proj, out: u64, q_buf: u64, xsc_buf: u64, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi, w128: bool) !void {
         var parts: [2]hip.nvfp4_wmma.Part = undefined;
         for (projs, 0..) |p, i| parts[i] = p.part(out);
         var a = try gemmArgs(q_buf, parts[0..projs.len], k, rows, epi);
         a.xsc = xsc_buf;
         for (projs, 0..) |p, i| a.seg[i].c = p.col_scale;
-        if (epi == .swiglu) return e.pre.swigluI8W128(&e.driver, a, e.stream.handle);
-        try e.pre.gemmI8W128(&e.driver, a, e.stream.handle);
+        if (w128) {
+            if (epi == .swiglu) return e.pre.swigluI8W128(&e.driver, a, e.stream.handle);
+            return e.pre.gemmI8W128(&e.driver, a, e.stream.handle);
+        }
+        if (epi == .swiglu) return e.pre.swigluI8(&e.driver, a, e.stream.handle);
+        try e.pre.gemmI8(&e.driver, a, e.stream.handle);
     }
 
-    /// W4A8 INT8 per-G128 prompt projection over pre-quantized `(q_buf, xsc_buf)` in dead `d.q..d.att` scratch.
-    fn projectI8W128Quantized(e: *Engine, projs: []const ops.Proj, out: u64, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !void {
+    /// W4A8 INT8 prompt projection over pre-quantized `(q_buf, xsc_buf)` in dead `d.q..d.att` scratch.
+    fn projectI8Quantized(e: *Engine, projs: []const ops.Proj, out: u64, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi, w128: bool) !void {
         const s = e.i8Scratch(k, rows);
-        try e.projectI8W128At(projs, out, s.q, s.xsc, k, rows, epi);
+        try e.projectI8At(projs, out, s.q, s.xsc, k, rows, epi, w128);
     }
 
     /// o = x . p then h += rms(o)*pw, x = rms(h)*nw (unfused r16/DTVB1 + postAddRms beats atomic tail on gfx12).
@@ -296,14 +300,14 @@ pub const Engine = struct {
         try e.ops.postAddRmsQuantI8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, act_s.q, act_s.xsc, rows);
     }
 
-    /// W4A8 INT8 per-G128 prompt `mlp_down`: quantize `x` into dead `d.q..d.att`, run `gemmI8W128`, then fused dual norm into `d.x` + dead `d.act`.
-    fn projectAddI8W128Dual(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64) !void {
+    /// W4A8 INT8 prompt `mlp_down`: quantize `x` into dead `d.q..d.att`, run `gemmI8`/`gemmI8W128`, then fused dual norm into `d.x` + dead `d.act`.
+    fn projectAddI8Dual(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64, w128: bool) !void {
         const d = e.scratch;
         const cfg = &e.w.config;
         const s = e.i8Scratch(k, rows);
         const act_s = e.i8ActScratch(rows);
         try e.pre.quantI8_128(&e.driver, x, @intCast(k), @intCast(rows), @intCast(k), s.q, s.xsc, e.stream.handle);
-        try e.projectI8W128At(&.{p}, d.o, s.q, s.xsc, k, rows, .bf16);
+        try e.projectI8At(&.{p}, d.o, s.q, s.xsc, k, rows, .bf16, w128);
         try e.ops.postAddRmsQuantI8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, act_s.q, act_s.xsc, rows);
     }
 
@@ -512,26 +516,26 @@ pub const Engine = struct {
             if (prompt) {
                 try e.project(d.x, &.{ l.q.part(d.q), l.k.part(d.k), l.v.part(d.v) }, hidden, rows, .bf16, true);
                 const act_s = e.i8ActScratch(rows);
-                try e.projectI8W128At(&.{l.gate}, d.g, act_s.q, act_s.xsc, hidden, rows, .bf16);
+                try e.projectI8At(&.{l.gate}, d.g, act_s.q, act_s.xsc, hidden, rows, .bf16, false);
             } else {
                 try e.project(d.x, &.{ l.q.part(d.q), l.k.part(d.k), l.v.part(d.v), l.gate.part(d.g) }, hidden, rows, .bf16, false);
             }
             const inv = if (l.sliding) e.w.inv else 0;
             try e.qkKv(li, inv, rows, if (prompt) slot else null);
             try e.attend(li, slot, rows, prompt);
-            // All 52 prompt layers fuse post-attn norm + G=128 int8 quant for W4A8 INT8 SwiGLU.
+            // All 52 prompt layers fuse post-attn norm + G=128 int8 quant for per-column W4A8 INT8 SwiGLU.
             if (prompt) {
                 try e.projectAddQuantI8(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm);
-                try e.projectI8W128Quantized(&.{ l.mlp_gate, l.mlp_up }, d.act, hidden, rows, .swiglu);
+                try e.projectI8Quantized(&.{ l.mlp_gate, l.mlp_up }, d.act, hidden, rows, .swiglu, false);
             } else {
                 try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, false);
                 try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu, false);
             }
             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
-            // Edge layers (0, 1, 51) keep exact BF16 mlp_down; layers 2..50 use per-G=128 W4A8 INT8.
+            // Edge layers (0, 1, 51) keep exact BF16 mlp_down; layers 2..3 use per-G=128 and layers 4..50 use per-column W4A8 INT8.
             // Layers 0..50 fuse post-ffn norm with G=128 int8 quant into dead d.act for next layer's gate_proj.
             if (prompt and li >= 2 and li + 1 < c.layers) {
-                try e.projectAddI8W128Dual(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next);
+                try e.projectAddI8Dual(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, li < 4);
             } else if (prompt and li + 1 < c.layers) {
                 try e.projectAddDual(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next);
             } else {
