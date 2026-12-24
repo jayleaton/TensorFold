@@ -384,6 +384,19 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
     tf_mg4::gemm<tf_mg4::Pair2, tf_mg4::SWIGLU, false, true>(TF_MG4_PASS, row_amax);
 }
 
+#define TF_MG4_SWI_Q2(name, G, B)                                                                                    \
+    extern "C" __global__ void __launch_bounds__(tf_mg4::G::THREADS, B)                                              \
+        name(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs, const float* __restrict__ inv,       \
+             const uint32_t* __restrict__ w, const uint8_t* __restrict__ ws, float alpha,                            \
+             const uint32_t* __restrict__ w2, const uint8_t* __restrict__ ws2, float alpha2, float g_out,            \
+             uint8_t* __restrict__ codes_out, uint8_t* __restrict__ scales_out, int M, int N, int K, int group) {    \
+        tf_mg4::gemm_swiglu_q2<tf_mg4::G>(codes, xs, inv, w, ws, alpha, w2, ws2, alpha2, g_out, codes_out,           \
+                                          scales_out, M, N, K, group);                                               \
+    }
+TF_MG4_SWI_Q2(tf_mg4_gemm2_swiglu_q2, Pair2, 2)
+TF_MG4_SWI_Q2(tf_mg4_gemm2_swiglu_d64_q2, Dec2Swi64, 2)
+TF_MG4_SWI_Q2(tf_mg4_gemm2_swiglu_d16_q2, Dec2Swi16, 1)
+
 // Batch-invariant Fixed-Zone Split-K two-term GEMMs and deterministic fixup.
 #define TF_MG4_FSK(name, G, B)                                                                                    \
     extern "C" __global__ void __launch_bounds__(tf_mg4::G::THREADS, B)                                           \

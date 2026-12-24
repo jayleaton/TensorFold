@@ -200,9 +200,9 @@ using Dec2Out64W = Geo<64, 128, 1, 8, 4, 1, 2>;
 using Dec2Out192 = Geo<192, 128, 3, 4, 5, 1, 2, true, false>;
 static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Decode::SMEM == 55344 && Pair1::SMEM == 36928 &&
               Pair1Swi::SMEM == 55344 && Narrow2::SMEM == 80720 && Pair2::SMEM == 41520 && Pair2::THREADS == 288);
-static_assert(Dec2Swi16::SMEM == 46144 && Dec2Swi64::SMEM == 36928 && Dec2Swi256::SMEM == 92224 &&
-              Dec2Out16::SMEM == 27712 && Dec2Out64::SMEM == 27712 && Dec2Out64W::SMEM == 36928 &&
-              Dec2Out192::SMEM == 92240 && Dec2Out192::THREADS == 416);
+static_assert(Dec2Swi16::SMEM == 46144 && Dec2Swi64::SMEM == 36928 &&
+              Dec2Swi256::SMEM == 92224 && Dec2Out16::SMEM == 27712 && Dec2Out64::SMEM == 27712 &&
+              Dec2Out64W::SMEM == 36928 && Dec2Out192::SMEM == 92240 && Dec2Out192::THREADS == 416);
 
 struct Operands {
     const uint8_t* codes;
@@ -473,6 +473,79 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
         }
         tf_common::pdl_launch();
     }
+}
+
+// Fused gate|up + SwiGLU + two-term NVFP4 quant via SMEM staging into down's 128-row tiles; bit-exact across M.
+template <class G, bool B1 = false>
+__device__ __forceinline__ void gemm_swiglu_q2(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                               const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                               const uint8_t* __restrict__ ws, float alpha,
+                                               const uint32_t* __restrict__ w2, const uint8_t* __restrict__ ws2,
+                                               float alpha2, float g_out, uint8_t* __restrict__ codes_out,
+                                               uint8_t* __restrict__ scales_out, int M, int N, int K, int group) {
+    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, WN = G::WN, MT = G::MT, NT = G::NT, NB = G::NB;
+    constexpr int LD = 72, C_THR = G::WARPS * 32;
+    static_assert(BN == 128 && BM * LD * 2 <= G::SMEM, "64-col SwiGLU tile fits in mainloop SMEM");
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const int wm = warp / WN, wn = warp % WN;
+    const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, BM, 64, group);
+    const int m0 = at.x, n0 = at.y;
+    float acc[MT][NT][4];
+    if (!Mainloop<G, SWIGLU, B1>::run(Operands{codes, xs, w, ws, w2, ws2, M, N, K}, m0, n0, acc)) return;
+    extern __shared__ __align__(128) unsigned char smem_raw[];
+    if constexpr (G::COPY) {
+        static_assert(C_THR == 256, "named barrier matches compute thread count");
+        asm volatile("bar.sync 1, 256;\n" ::: "memory");
+    } else {
+        __syncthreads();
+    }
+    __nv_bfloat16* s_y = reinterpret_cast<__nv_bfloat16*>(smem_raw);
+#pragma unroll
+    for (int i = 0; i < MT; ++i)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int r_loc = wm * (BM / WM) + i * 16 + g + h * 8;
+            const int row = m0 + r_loc;
+            if (row < M) {
+                const float iv = inv ? inv[row] : 1.0f;
+#pragma unroll
+                for (int j = 0; j < NT / 2; ++j) {
+                    const int col_loc = (G::template frag<SWIGLU>(wn, j) % (NB * 4)) * 8 + t * 2;
+                    if (n0 + col_loc >= N) continue;
+                    float v[2];
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const float gt = __bfloat162float(__float2bfloat16_rn(acc[i][j][2 * h + e] * alpha * iv));
+                        const float u =
+                            __bfloat162float(__float2bfloat16_rn(acc[i][j + NT / 2][2 * h + e] * alpha2 * iv));
+                        v[e] = __fmul_rn(__fmul_rn(gt, tf_common::sigmoid_rn(gt)), u);
+                    }
+                    *reinterpret_cast<__nv_bfloat162*>(s_y + r_loc * LD + col_loc) = __floats2bfloat162_rn(v[0], v[1]);
+                }
+            }
+        }
+    if constexpr (G::COPY) {
+        asm volatile("bar.sync 1, 256;\n" ::: "memory");
+    } else {
+        __syncthreads();
+    }
+    for (int b = threadIdx.x; b < BM * 4; b += C_THR) {
+        const int r_loc = b >> 2, q = b & 3;
+        const int row = m0 + r_loc, blk = (n0 >> 4) + q;
+        if (row < M && blk * 16 < N) {
+            const uint4* src = reinterpret_cast<const uint4*>(s_y + r_loc * LD + q * 16);
+            float f[16];
+            unpack8(src[0], *reinterpret_cast<float(*)[8]>(f));
+            unpack8(src[1], *reinterpret_cast<float(*)[8]>(f + 8));
+            uint2 hi, lo;
+            const uint32_t sf_hi = block4f<true>(f, g_out, hi);
+            const uint32_t sf_lo = block4f<false>(f, g_out, lo);
+            const int at2 = (blk >> 2) * 8 + (blk & 3);
+            put(codes_out, scales_out, row, at2, 2 * N, hi, sf_hi);
+            put(codes_out, scales_out, row, at2 + 4, 2 * N, lo, sf_lo);
+        }
+    }
+    tf_common::pdl_launch();
 }
 
 __device__ __forceinline__ void load8w(const float* __restrict__ w, float (&v)[8]) {

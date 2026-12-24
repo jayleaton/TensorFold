@@ -11,6 +11,7 @@ const draft_k = @import("contract_muse_glimmer_draft.zig");
 const tree_k = @import("contract_muse_glimmer_tree.zig");
 const keep_k = @import("contract_muse_glimmer_keep.zig");
 const fsk_k = @import("contract_muse_glimmer_fsk.zig");
+const q2_k = @import("contract_muse_glimmer_q2.zig");
 
 const c = core.contract.spec;
 const g = core.contract.gates;
@@ -168,6 +169,7 @@ pub const Set = struct {
     tree: tree_k.Set = .{},
     keep: keep_k.Set = .{},
     fsk: fsk_k.Set = .{},
+    q2: q2_k.Set = .{},
 
     pub fn add(self: *Set, gpu: check.Gpu, s: cuda.Stream, ctl_mod: cuda.Module, kernels: *std.ArrayList(g.Kernel)) !void {
         self.mod = try cuda.Module.load(gpu.d, cuda.kernels.muse_glimmer);
@@ -192,9 +194,11 @@ pub const Set = struct {
         try self.tree.add(gpu, s, kernels);
         try self.keep.add(gpu, s, self.mod.?, kernels);
         try self.fsk.add(gpu, s, kernels);
+        try self.q2.add(gpu, s, kernels);
     }
 
     pub fn deinit(self: *Set) void {
+        self.q2.deinit();
         self.fsk.deinit();
         self.keep.deinit();
         self.tree.deinit();
