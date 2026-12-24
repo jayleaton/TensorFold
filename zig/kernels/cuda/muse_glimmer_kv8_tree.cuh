@@ -3,12 +3,6 @@
 
 namespace tf_mg_kv8 {
 
-__device__ __forceinline__ int kv8_nth_bit(uint32_t mask, int d) {
-    if (d < 0 || d >= __popc(mask)) return -1;
-    for (int i = 0; i < d; ++i) mask &= (mask - 1u);
-    return __ffs(static_cast<int>(mask)) - 1;
-}
-
 // Exact logical-tile tree verify GQA on INT8 MMA: 100% bit-identical to 1-row plain decode for every tree and p0.
 __device__ __forceinline__ void gqa_tree_segs_i8_wht(const GqaSegsI8& sg, const __nv_bfloat16* __restrict__ q,
                                                      const int8_t* __restrict__ kc, const int8_t* __restrict__ vc,
@@ -21,8 +15,10 @@ __device__ __forceinline__ void gqa_tree_segs_i8_wht(const GqaSegsI8& sg, const 
     extern __shared__ uint4 smem[];
     __shared__ float tbuf[WARPS][16][16];
     __shared__ uint8_t tu[WARPS][16][16];
+    __shared__ int8_t pklut[WARPS][16][16];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, qd = lane % 4, mt = lane / 8;
-    const int seg = blockIdx.x, hy = blockIdx.y;
+    const int flat = static_cast<int>(blockIdx.y) * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x);
+    const int hy = flat % static_cast<int>(gridDim.y), seg = flat / static_cast<int>(gridDim.y);
     const int groups = G / WARPS;
     const int hk = hy / groups, head = hk * G + (hy % groups) * WARPS + warp;
     const int row_base = sg.ROW0[seg], W = sg.ROWS[seg];
@@ -53,13 +49,6 @@ __device__ __forceinline__ void gqa_tree_segs_i8_wht(const GqaSegsI8& sg, const 
     };
 
     const int r0 = g, r1 = g + 8;
-    const uint32_t wmask = (W >= 16) ? 0xffffu : ((1u << W) - 1u);
-    const uint32_t mask0 =
-        (r0 < W) ? ((anc_mask ? static_cast<uint32_t>(anc_mask[row_base + r0]) : ((1u << (r0 + 1)) - 1u)) & wmask)
-                 : 0u;
-    const uint32_t mask1 =
-        (r1 < W) ? ((anc_mask ? static_cast<uint32_t>(anc_mask[row_base + r1]) : ((1u << (r1 + 1)) - 1u)) & wmask)
-                 : 0u;
     const __nv_bfloat16* q_seg = q + static_cast<int64_t>(row_base) * H * D;
     __nv_bfloat16* out_seg = out + static_cast<int64_t>(row_base) * H * D;
 
@@ -275,6 +264,22 @@ __device__ __forceinline__ void gqa_tree_segs_i8_wht(const GqaSegsI8& sg, const 
     stage_tile(whole, 1, 0);
     if (has_t1) stage_tile(whole + 1, 1, 1);
     commit();
+    if (lane < 16) {
+        const uint32_t wmask = (W >= 16) ? 0xffffu : ((1u << W) - 1u);
+        uint32_t m =
+            (lane < W) ? ((anc_mask ? static_cast<uint32_t>(anc_mask[row_base + lane]) : ((1u << (lane + 1)) - 1u)) &
+                          wmask)
+                       : 0u;
+#pragma unroll 1
+        for (int d = 0; d < 16; ++d) {
+            if (m) {
+                pklut[warp][lane][d] = static_cast<int8_t>(__ffs(static_cast<int>(m)) - 1);
+                m &= (m - 1u);
+            } else {
+                pklut[warp][lane][d] = -1;
+            }
+        }
+    }
     cp_wait<0>();
     __syncthreads();
 
@@ -288,8 +293,13 @@ __device__ __forceinline__ void gqa_tree_segs_i8_wht(const GqaSegsI8& sg, const 
         constexpr float MAGIC = 12582912.0f;
         return static_cast<uint8_t>(__float_as_uint(__fmaf_rn(v, inv_w, MAGIC)) & 0xffu);
     };
+    auto pk_of = [&](int row, int d) -> int {
+        return (d >= 0 && d < 16) ? static_cast<int>(pklut[warp][row][d]) : -1;
+    };
 
-    auto logical_tail_tile = [&](int lt) {
+    const int n_lt = has_t1 ? 2 : 1;
+#pragma unroll 1
+    for (int lt = 0; lt < n_lt; ++lt) {
         float tm0 = -INFINITY, tm1 = -INFINITY;
 #pragma unroll
         for (int n = 0; n < 8; ++n) {
@@ -297,9 +307,9 @@ __device__ __forceinline__ void gqa_tree_segs_i8_wht(const GqaSegsI8& sg, const 
             for (int e = 0; e < 4; ++e) {
                 const int col = lt * BN + 8 * n + 2 * qd + (e & 1);
                 if (col >= rem) {
-                    const bool is_r1 = e >= 2;
-                    const int pk = kv8_nth_bit(is_r1 ? mask1 : mask0, col - rem);
-                    sc[n][e] = pk >= 0 ? tbuf[warp][is_r1 ? r1 : r0][pk] : -INFINITY;
+                    const int row = (e >= 2) ? r1 : r0;
+                    const int pk = pk_of(row, col - rem);
+                    sc[n][e] = pk >= 0 ? tbuf[warp][row][pk] : -INFINITY;
                 }
             }
             tm0 = fmaxf(tm0, fmaxf(sc[n][0], sc[n][1]));
@@ -329,7 +339,7 @@ __device__ __forceinline__ void gqa_tree_segs_i8_wht(const GqaSegsI8& sg, const 
                     ok = act;
                     vsc = vf0[col];
                 } else {
-                    const int pk = kv8_nth_bit(is_r1 ? mask1 : mask0, col - rem);
+                    const int pk = pk_of(is_r1 ? r1 : r0, col - rem);
                     if (pk >= 0 && act) {
                         ok = true;
                         const int pc = rem + pk;
@@ -363,8 +373,9 @@ __device__ __forceinline__ void gqa_tree_segs_i8_wht(const GqaSegsI8& sg, const 
                 const int col = lt * BN + 8 * n + 2 * qd + (e & 1);
                 if (col >= rem) {
                     const bool is_r1 = e >= 2;
-                    const int pk = kv8_nth_bit(is_r1 ? mask1 : mask0, col - rem);
-                    if (pk >= 0) tu[warp][is_r1 ? r1 : r0][pk] = quant_u8(sc[n][e], is_r1 ? i1 : i0);
+                    const int row = is_r1 ? r1 : r0;
+                    const int pk = pk_of(row, col - rem);
+                    if (pk >= 0) tu[warp][row][pk] = quant_u8(sc[n][e], is_r1 ? i1 : i0);
                 }
             }
         }
@@ -441,10 +452,7 @@ __device__ __forceinline__ void gqa_tree_segs_i8_wht(const GqaSegsI8& sg, const 
                         __fmaf_rn(static_cast<float>(pv[i / 4][i % 4]), i % 4 < 2 ? u0 : u1, o[c][i / 4][i % 4]);
             }
         }
-    };
-
-    logical_tail_tile(0);
-    if (has_t1) logical_tail_tile(1);
+    }
 
     wht128_out(o, qd);
     const float d0 = __fmul_rn(tdiv(1.0f, l0), WHT_SCALE), d1 = __fmul_rn(tdiv(1.0f, l1), WHT_SCALE);

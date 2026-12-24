@@ -275,11 +275,11 @@ pub const cuda = [_]R{
     .{
         .launch = .{ .name = "muse_glimmer tf_wattn_gqa_128_tree_segs", .image = "window_attention", .symbol = "tf_wattn_gqa_128_tree_segs", .threads = 128, .dynamic = 32768 },
         .usage = .{
-            .{ .regs = 255, .static = 4096, .bound = 128 },
-            .{ .regs = 255, .static = 4096, .bound = 128 },
-            .{ .regs = 255, .static = 4096, .bound = 128 },
-            .{ .regs = 255, .static = 4096, .bound = 128 },
-            .{ .regs = 255, .static = 4096, .bound = 128 },
+            .{ .regs = 255, .static = 5120, .bound = 128 },
+            .{ .regs = 255, .static = 5120, .bound = 128 },
+            .{ .regs = 255, .static = 5120, .bound = 128 },
+            .{ .regs = 255, .static = 5120, .bound = 128 },
+            .{ .regs = 255, .static = 5120, .bound = 128 },
         },
     },
     .{
@@ -295,11 +295,11 @@ pub const cuda = [_]R{
     .{
         .launch = .{ .name = "muse_glimmer_kv8 tf_mg_attn_gqa_128_i8_wht_tree_segs", .image = "muse_glimmer_kv8", .symbol = "tf_mg_attn_gqa_128_i8_wht_tree_segs", .threads = 128, .dynamic = 16896 },
         .usage = .{
-            .{ .regs = 250, .static = 5120, .bound = 128 },
-            .{ .regs = 254, .static = 5120, .bound = 128 },
-            .{ .regs = 254, .static = 5120, .bound = 128 },
-            .{ .regs = 254, .static = 5120, .bound = 128 },
-            .{ .regs = 254, .static = 5120, .bound = 128 },
+            .{ .regs = 225, .static = 6144, .bound = 128 },
+            .{ .regs = 221, .static = 6144, .bound = 128 },
+            .{ .regs = 221, .static = 6144, .bound = 128 },
+            .{ .regs = 251, .static = 6144, .bound = 128 },
+            .{ .regs = 251, .static = 6144, .bound = 128 },
         },
     },
 };
