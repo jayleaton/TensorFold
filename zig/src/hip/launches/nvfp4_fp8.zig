@@ -52,6 +52,13 @@ pub const PostQ8 = extern struct {
     neps: f32,
 };
 
+/// quant/nvfp4_fp8_posttail.hpp's Nv4Fp8PairQ256.
+pub const PairQ256 = extern struct {
+    xq: u64,
+    xsc: u64,
+    ticket: u64,
+};
+
 pub const post_q8_width: usize = 6656;
 pub const post_q8_max_m: usize = 48;
 pub const post_q8_grid: u32 = 52;
@@ -60,6 +67,7 @@ comptime {
     std.debug.assert(@sizeOf(Member) == 40);
     std.debug.assert(@sizeOf(Args) == 200);
     std.debug.assert(@sizeOf(PostQ8) == 56);
+    std.debug.assert(@sizeOf(PairQ256) == 24);
 }
 
 /// One projection of an FP8 launch: its records, column folds, out (m, ldo), global scale and columns.
@@ -223,6 +231,8 @@ pub const Kernels = struct {
     fns: std.EnumArray(Kind, Function),
     f16_b256_post_q8_fn: Function,
     f64_w128_16w_b256_post_q8_fn: Function,
+    f128_w128_16w_pair_q256_fn: Function,
+    f256_w128_16w_pair_q256_fn: Function,
     col_fold_fn: Function,
     quant_x_fn: Function,
     quant_x_blk256_fn: Function,
@@ -237,6 +247,8 @@ pub const Kernels = struct {
             .fns = fns,
             .f16_b256_post_q8_fn = try mod.function("tf_nv4_f16_b256_post_q8"),
             .f64_w128_16w_b256_post_q8_fn = try mod.function("tf_nv4_f64_w128_16w_b256_post_q8"),
+            .f128_w128_16w_pair_q256_fn = try mod.function("tf_nv4_f128_w128_16w_pair_q256"),
+            .f256_w128_16w_pair_q256_fn = try mod.function("tf_nv4_f256_w128_16w_pair_q256"),
             .col_fold_fn = try mod.function("tf_nv4_col_fold"),
             .quant_x_fn = try mod.function("tf_nv4_quant_x"),
             .quant_x_blk256_fn = try mod.function("tf_nv4_quant_x_blk256"),
@@ -332,6 +344,19 @@ pub const Kernels = struct {
         const f = if (m <= 16) k.f16_b256_post_q8_fn else k.f64_w128_16w_b256_post_q8_fn;
         const blk: hl.Dim3 = .{ .x = if (m <= 16) 256 else 512 };
         try go_(r, f, .{ .x = post_q8_grid }, blk, s, &la);
+    }
+
+    /// Fused SwiGLU pair (`m > 64`, `n % 256 == 0`, `ldo == n`) + 4-CTA block-256 E4M3 quantization tail.
+    pub fn goPairQ256(k: *const Kernels, r: *const runtime.Runtime, x: u64, xsc: u64, m: usize, kdim: usize, parts: [2]Part, q256: PairQ256, s: abi.Stream) Error!void {
+        if (!k.wmma12 or m <= 64 or parts[0].n % block != 0 or parts[0].ldo != parts[0].n) return error.Invalid;
+        if (q256.xq % 16 != 0 or q256.xsc % 4 != 0 or q256.ticket % 4 != 0) return error.Invalid;
+        const a = try args(x, xsc, m, kdim, &parts, .swiglu);
+        const tiles: u32 = @intCast(a.tiles);
+        var la: hl.Args = .{};
+        try la.add(a);
+        try la.add(q256);
+        const f, const bm: u32 = if (m <= 128) .{ k.f128_w128_16w_pair_q256_fn, 128 } else .{ k.f256_w128_16w_pair_q256_fn, 256 };
+        try go_(r, f, .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), bm) }, .{ .x = 512 }, s, &la);
     }
 
     /// FP8 WMMA product with optional BF16 tanh softcap (`softcap > 0`) fused into the epilogue.
@@ -449,6 +474,8 @@ test "nvfp4_fp8 ABI matches quant/nvfp4_fp8.hpp" {
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(PostQ8));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(PostQ8, "ticket"));
     try std.testing.expectEqual(@as(usize, 48), @offsetOf(PostQ8, "peps"));
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(PairQ256));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(PairQ256, "ticket"));
 }
 
 test "nvfp4_fp8 chooses pipelined A-in-LDS and LUT DTVB across all row counts" {

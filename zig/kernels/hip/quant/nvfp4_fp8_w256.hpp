@@ -11,8 +11,8 @@ namespace rocm {
 
 #if TF_DEVICE_WMMA_GFX12
 
-template <bool PAIR, int BAND = 4, bool NT = false, bool RX2 = true>
-__device__ __forceinline__ void nv4_fp8_w256x128_16w_rr(const Nv4Fp8Args& a) {
+template <bool PAIR, int BAND = 4, bool NT = false, bool RX2 = true, bool FUSE_Q256 = false>
+__device__ __forceinline__ void nv4_fp8_w256x128_16w_rr(const Nv4Fp8Args& a, const Nv4Fp8PairQ256* q256 = nullptr) {
     constexpr int BN_TILES = 8;
     constexpr int WM = 8;
     constexpr int WN = 2;
@@ -225,8 +225,47 @@ __device__ __forceinline__ void nv4_fp8_w256x128_16w_rr(const Nv4Fp8Args& a) {
                     nv4f_lds_sync();
                 }
             }
-            return;
+            if constexpr (!FUSE_Q256) return;
         }
+    }
+
+    if constexpr (FUSE_Q256 && PAIR) {
+        if (live0) {
+            const int c16 = lane & 15;
+            const int hi8 = 8 * (lane >> 4);
+            uint16_t* out = static_cast<uint16_t*>(a.mem[0].out);
+            const int ldo = a.mem[0].ldo;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int t_out = bx * 4 + wn * 2 + j;
+                if (t_out >= a.tiles) break;
+                const int f = t_out * 16 + c16;
+                const float fg = a.mem[0].cfold[f] * a.mem[0].global;
+                const float fu = a.mem[1].cfold[f] * a.mem[1].global;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int row = r0_base + hi8 + e;
+                    if (row >= a.m) continue;
+                    const float xr = a.xsc[row];
+                    const float gt = acc[0][j][e] * xr * fg;
+                    const float up = acc[0][j + 2][e] * xr * fu;
+                    out[static_cast<long long>(row) * ldo + f] = nv4f_bf16_bits(gt / (1.0f + __expf(-gt)) * up);
+                }
+                if (live1) {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const int row = r1_base + hi8 + e;
+                        if (row >= a.m) continue;
+                        const float xr = a.xsc[row];
+                        const float gt = acc[1][j][e] * xr * fg;
+                        const float up = acc[1][j + 2][e] * xr * fu;
+                        out[static_cast<long long>(row) * ldo + f] = nv4f_bf16_bits(gt / (1.0f + __expf(-gt)) * up);
+                    }
+                }
+            }
+        }
+        nv4f_pair_q256_tail<256, 512>(a, q256, bx, by, &ws[0][0]);
+        return;
     }
 
     if (!live0) return;

@@ -33,6 +33,12 @@ pub const Scratch = struct {
     rmeta: u64,
     groups: u64,
     post_ticket: u64,
+    pair_ticket: u64,
+
+    /// Bytes of zeroed device counters for fused SwiGLU + block-256 quantization across up to `chunk` rows.
+    pub fn pairTicketBytes(chunk: usize) usize {
+        return ((chunk + 255) / 256) * (c.intermediate / 256) * @sizeOf(u32);
+    }
 
     /// Contiguous decode/verify metadata offsets (round_rows=256 -> every section 1024-byte aligned).
     pub const round_meta_pos: usize = round_rows * 4;
@@ -124,6 +130,7 @@ pub const Scratch = struct {
             Take.f(&at, r * @sizeOf(attn.RowMeta)),
             Take.f(&at, round_meta_bytes),
             Take.f(&at, 2 * @sizeOf(u32)),
+            Take.f(&at, pairTicketBytes(r)),
         };
         if (out) |s| {
             const b = s.buffer.base();
@@ -149,6 +156,7 @@ pub const Scratch = struct {
             s.rmeta = b + offs[19];
             s.groups = s.rmeta + round_meta_groups;
             s.post_ticket = b + offs[20];
+            s.pair_ticket = b + offs[21];
         }
         return at;
     }

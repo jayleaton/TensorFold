@@ -158,6 +158,7 @@ pub const Engine = struct {
         errdefer e.scratch.buffer.free();
         _ = try Scratch.plan(chunk, o.window, &e.scratch);
         try check(&e.driver, e.driver.api.hipMemset(@ptrFromInt(e.scratch.post_ticket), 0, 2 * @sizeOf(u32)));
+        try check(&e.driver, e.driver.api.hipMemset(@ptrFromInt(e.scratch.pair_ticket), 0, Scratch.pairTicketBytes(chunk)));
         e.meta = try hip.HostBuffer.alloc(&e.driver, metaBytes(chunk));
         errdefer e.meta.free();
         e.cache_bytes = cache;
@@ -225,11 +226,9 @@ pub const Engine = struct {
         return e.launcher.nvfp4_fp8.go(&e.driver, xq, xsc, rows, k, fp[0..ps.len], epi, e.stream.handle);
     }
 
-    /// Hidden E4M3 scratch: disjoint from `d.xq`/`d.xsc` for prompt or fused post-add tail (`rows <= post_q8_max_m`).
-    fn hiddenQ8(e: *const Engine, rows: usize, prompt: bool) Scratch.Q8 {
-        if (prompt) return e.scratch.promptHiddenQ8(e.chunk);
-        if (rows <= e.post_q8_max_m) return e.scratch.decodeHiddenQ8();
-        return .{ .xq = e.scratch.xq, .xsc = e.scratch.xsc };
+    /// Hidden E4M3 scratch in `d.x` (disjoint from `d.xq`/`d.xsc` for fused post-add and SwiGLU-q256 tails).
+    fn hiddenQ8(e: *const Engine, prompt: bool) Scratch.Q8 {
+        return if (prompt) e.scratch.promptHiddenQ8(e.chunk) else e.scratch.decodeHiddenQ8();
     }
 
     /// o = x . p via BLK256 FP8 WMMA, then h += rms(o)*pw and fused next-projection E4M3 quantization into `next_q8`.
@@ -415,7 +414,7 @@ pub const Engine = struct {
             };
             at += seg.tokens.len;
         }
-        const hq = e.hiddenQ8(rows, prompt);
+        const hq = e.hiddenQ8(prompt);
         const oq: Scratch.Q8 = if (prompt) d.promptAttnQ8(e.chunk) else .{ .xq = d.xq, .xsc = d.xsc };
         const mq: Scratch.Q8 = if (prompt) d.promptMlpQ8(e.chunk) else .{ .xq = d.xq, .xsc = d.xsc };
         try e.ops.rmsQ8(s, d.h, e.w.layers[0].input_norm, hq.xq, hq.xsc, rows, hidden, cfg.rms_norm_eps);
@@ -425,15 +424,12 @@ pub const Engine = struct {
             try e.qkKv(li, inv, rows, prompt, if (use_wide) segments[0].slot else null);
             try e.attend(li, segments, rows, prompt, use_wide);
             try e.projectAdd(d.att, oq, hq, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, !prompt);
-            try e.project(hq.xq, hq.xsc, &.{ l.mlp_gate, l.mlp_up }, &.{ d.act, d.act }, hidden, rows, .swiglu);
+            const fused_pair = rows > 64;
+            if (fused_pair) try e.launcher.nvfp4_fp8.goPairQ256(&e.driver, hq.xq, hq.xsc, rows, hidden, .{ l.mlp_gate.partFp8(d.act), l.mlp_up.partFp8(d.act) }, .{ .xq = mq.xq, .xsc = mq.xsc, .ticket = d.pair_ticket }, s.handle) else try e.project(hq.xq, hq.xsc, &.{ l.mlp_gate, l.mlp_up }, &.{ d.act, d.act }, hidden, rows, .swiglu);
             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
-            try e.projectAdd(d.act, mq, hq, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, false);
+            try e.projectAdd(d.act, mq, hq, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, fused_pair);
             if (e.taps) |t| if (std.mem.indexOfScalar(u32, t.layers, @intCast(li)) != null) {
-                if (!prompt and t.takePlan != null) {
-                    try t.takePlan.?(t.ctx, @intCast(li), d.h, ma.pos, ma.slot, rows, s);
-                } else {
-                    try t.take(t.ctx, @intCast(li), d.h, segments, s);
-                }
+                if (!prompt and t.takePlan != null) try t.takePlan.?(t.ctx, @intCast(li), d.h, ma.pos, ma.slot, rows, s) else try t.take(t.ctx, @intCast(li), d.h, segments, s);
             };
         }
     }
@@ -445,7 +441,7 @@ pub const Engine = struct {
         const s = e.stream;
         const cfg = &e.w.config;
         const hidden = c.hidden;
-        const hq = e.hiddenQ8(rows, prompt);
+        const hq = e.hiddenQ8(prompt);
         const head_part = [_]hip.nvfp4_fp8.Part{e.w.head.partFp8(d.logits)};
         if (!prompt or segments.len == 1) {
             const off = rows - heads;

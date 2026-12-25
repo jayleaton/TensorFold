@@ -160,8 +160,8 @@ __device__ __forceinline__ void nv4_fp8_b144_wn3(const Nv4Fp8Args& a) {
     nv4f_store_row<TN, false>(a, acc, bx * BN_TILES + wn * TN, TN, rbase, lane & 15);
 }
 
-template <int WM, bool PAIR, int BAND = 4, bool NT = false, bool RX2 = true>
-__device__ __forceinline__ void nv4_fp8_w128_tm1(const Nv4Fp8Args& a) {
+template <int WM, bool PAIR, int BAND = 4, bool NT = false, bool RX2 = true, bool FUSE_Q256 = false>
+__device__ __forceinline__ void nv4_fp8_w128_tm1(const Nv4Fp8Args& a, const Nv4Fp8PairQ256* q256 = nullptr) {
     static_assert(WM >= 8, "WM*2*32 must cover 512 ONE_LOAD threads");
     constexpr int BN_TILES = 8;
     constexpr int TN = 4;
@@ -356,8 +356,35 @@ __device__ __forceinline__ void nv4_fp8_w128_tm1(const Nv4Fp8Args& a) {
                     nv4f_lds_sync();
                 }
             }
-            return;
+            if constexpr (!FUSE_Q256) return;
         }
+    }
+
+    if constexpr (FUSE_Q256 && PAIR) {
+        if (any_live) {
+            const int c16 = lane & 15;
+            uint16_t* out = static_cast<uint16_t*>(a.mem[0].out);
+            const int ldo = a.mem[0].ldo;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int t_out = bx * 4 + wn * 2 + j;
+                if (t_out >= a.tiles) break;
+                const int f = t_out * 16 + c16;
+                const float fg = a.mem[0].cfold[f] * a.mem[0].global;
+                const float fu = a.mem[1].cfold[f] * a.mem[1].global;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int row = rbase + e;
+                    if (row >= a.m) continue;
+                    const float xr = a.xsc[row];
+                    const float gt = acc[j][e] * xr * fg;
+                    const float up = acc[j + 2][e] * xr * fu;
+                    out[static_cast<long long>(row) * ldo + f] = nv4f_bf16_bits(gt / (1.0f + __expf(-gt)) * up);
+                }
+            }
+        }
+        nv4f_pair_q256_tail<BM, WM * 2 * 32>(a, q256, bx, by, &ws[0][0]);
+        return;
     }
 
     if (!any_live) return;

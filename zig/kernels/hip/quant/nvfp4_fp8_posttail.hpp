@@ -19,6 +19,13 @@ struct Nv4Fp8PostQ8 {
 };
 static_assert(sizeof(Nv4Fp8PostQ8) == 56, "launches/nvfp4_fp8.zig mirrors this ABI");
 
+struct Nv4Fp8PairQ256 {
+    uint8_t* xq;       // (m, n) e4m3 output for next BLK256 projection (disjoint from a.x)
+    float* xsc;        // (n / 256, m) f32 per-256-col block scales (disjoint from a.xsc)
+    uint32_t* ticket;  // [ceil(m / BM) * (n / 256)] zero before launch, self-reset by the 4th CTA
+};
+static_assert(sizeof(Nv4Fp8PairQ256) == 24, "launches/nvfp4_fp8.zig mirrors this ABI");
+
 #if TF_DEVICE_WMMA_GFX12
 
 __device__ __forceinline__ uint32_t nv4f_pk_bf16(float a, float b) {
@@ -43,7 +50,7 @@ __device__ __forceinline__ void nv4f_post_add_q8_tail(const Nv4Fp8Args& a, const
     float* red2 = red1 + 8;
 
     // Drain every wave's global stores to `o` out to L2 before CTA arrival increments `ticket[0]`.
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    asm volatile("s_wait_storecnt 0" ::: "memory");
     nv4f_lds_sync();
     if (tid == 0) {
         slot_lds[0] = static_cast<int>(__hip_atomic_fetch_add(t.ticket, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT));
@@ -174,6 +181,71 @@ __device__ __forceinline__ void nv4f_post_add_q8_tail(const Nv4Fp8Args& a, const
                                static_cast<unsigned>(tails - 1)) {
         __hip_atomic_store(t.ticket, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         __hip_atomic_store(t.ticket + 1, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+}
+
+// Fire-and-forget 4-CTA (256-col) block-256 E4M3 quantization tail for 64-col SwiGLU PAIR kernels.
+// Zero spin-wait, zero global_inv, works for all M (gridDim.y >= 1), bit-exact with tf_nv4_quant_x_blk256.
+template <int BM, int BLOCK_THREADS>
+__device__ __forceinline__ void nv4f_pair_q256_tail(const Nv4Fp8Args& a, const Nv4Fp8PairQ256* q256,
+                                                    int bx, int by, void* lds_scratch) {
+    constexpr int kWaves = BLOCK_THREADS / 32;
+    const Nv4Fp8PairQ256& q = *q256;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int blk = bx >> 2;
+    const int nblk = a.mem[0].n >> 8;
+    int* go_lds = reinterpret_cast<int*>(lds_scratch);
+
+    // Drain every wave's global stores to `out` out to L2 before incrementing this 256-col block's arrival count.
+    asm volatile("s_wait_storecnt 0" ::: "memory");
+    nv4f_lds_sync();
+    if (tid == 0) {
+        uint32_t* ctr = q.ticket + static_cast<long long>(by) * nblk + blk;
+        const uint32_t prev = __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        const int last = (prev == 3u) ? 1 : 0;
+        if (last) __hip_atomic_store(ctr, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        go_lds[0] = last;
+    }
+    nv4f_lds_sync();
+    if (!go_lds[0]) return;
+
+    const int m0 = by * BM;
+    const int m1 = min(m0 + BM, a.m);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int n = a.mem[0].n;
+    const int ldo = a.mem[0].ldo;
+    const int off = blk * kNv4Fp8Block + lane * 8;
+    const uint16_t* out = static_cast<const uint16_t*>(a.mem[0].out);
+
+    for (int r = m0 + wave; r < m1; r += kWaves) {
+        const uint64_t* src64 = reinterpret_cast<const uint64_t*>(out + static_cast<long long>(r) * ldo + off);
+        const uint64_t lo64 = __hip_atomic_load(src64, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const uint64_t hi64 = __hip_atomic_load(src64 + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const uint32_t raw[4] = {
+            static_cast<uint32_t>(lo64 & 0xffffffffu),
+            static_cast<uint32_t>(lo64 >> 32),
+            static_cast<uint32_t>(hi64 & 0xffffffffu),
+            static_cast<uint32_t>(hi64 >> 32),
+        };
+        float v[8];
+        float m = 0.f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            v[2 * w] = nv4f_bf2f(static_cast<uint16_t>(raw[w] & 0xffffu));
+            v[2 * w + 1] = nv4f_bf2f(static_cast<uint16_t>(raw[w] >> 16));
+            m = fmaxf(m, fmaxf(fabsf(v[2 * w]), fabsf(v[2 * w + 1])));
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
+        const float s = m > 0.f ? m / 448.f : 1.f;
+        const float inv = 1.f / s;
+        if (lane == 0) q.xsc[static_cast<long long>(blk) * a.m + r] = s;
+        unsigned p0 = __builtin_amdgcn_cvt_pk_fp8_f32(v[0] * inv, v[1] * inv, 0, false);
+        p0 = __builtin_amdgcn_cvt_pk_fp8_f32(v[2] * inv, v[3] * inv, p0, true);
+        unsigned p1 = __builtin_amdgcn_cvt_pk_fp8_f32(v[4] * inv, v[5] * inv, 0, false);
+        p1 = __builtin_amdgcn_cvt_pk_fp8_f32(v[6] * inv, v[7] * inv, p1, true);
+        *reinterpret_cast<nv4f_u32x2*>(q.xq + static_cast<long long>(r) * n + off) = nv4f_u32x2{p0, p1};
     }
 }
 
