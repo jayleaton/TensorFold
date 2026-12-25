@@ -2,6 +2,8 @@
 
 #include "muse_glimmer_w4a4_core.cuh"
 #include "muse_glimmer_w4a4_head2.cuh"
+#include "muse_glimmer_w4a4_fused_norm.cuh"
+#include "muse_glimmer_w4a4_qkvg.cuh"
 
 // Static scale rows (the serving package\x27s input_scale, g = 1 / input_scale), laid out by put() for the GEMMs.
 extern "C" __global__ void __launch_bounds__(128)
@@ -122,7 +124,7 @@ __device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__
     constexpr int NT = tf_rms_tail::NT;
     tf_common::pdl_wait();  // the previous kernel's rows first
     tf_common::pdl_launch();
-    const int row = blockIdx.x;
+    const int row = static_cast<int>(gridDim.x) - 1 - static_cast<int>(blockIdx.x);
     const int64_t at = static_cast<int64_t>(row) * width;
     const int chunks = width / 8;
     __shared__ uint4 s_row[1024];  // up to width 8192 (16 KiB)
@@ -236,13 +238,13 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Wide::THREADS, 1) tf_mg4_ge
     tf_mg4::gemm<tf_mg4::Wide, tf_mg4::SWIGLU>(TF_MG4_PASS);
 }
 extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2) tf_mg4_gemm2(TF_MG4_ARGS) {
-    tf_mg4::gemm<tf_mg4::Pair2, tf_mg4::BF16>(TF_MG4_PASS);
+    tf_mg4::gemm_pair2<tf_mg4::Pair2, tf_mg4::BF16>(TF_MG4_PASS);
 }
 extern "C" __global__ void __launch_bounds__(tf_mg4::Narrow2::THREADS, 1) tf_mg4_gemm2_narrow(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Narrow2, tf_mg4::BF16>(TF_MG4_PASS);
 }
 extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2) tf_mg4_gemm2_swiglu(TF_MG4_ARGS) {
-    tf_mg4::gemm<tf_mg4::Pair2, tf_mg4::SWIGLU>(TF_MG4_PASS);
+    tf_mg4::gemm_pair2<tf_mg4::Pair2, tf_mg4::SWIGLU>(TF_MG4_PASS);
 }
 extern "C" __global__ void __launch_bounds__(tf_mg4::Decode::THREADS, 1) tf_mg4_gemm_swiglu_decode(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Decode, tf_mg4::SWIGLU>(TF_MG4_PASS);
@@ -367,7 +369,63 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Head2_128_192::THREADS, 1)
 
 extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
     tf_mg4_gemm2_swiglu_amax(TF_MG4_ARGS, uint32_t* __restrict__ row_amax) {
-    tf_mg4::gemm<tf_mg4::Pair2, tf_mg4::SWIGLU, false, true>(TF_MG4_PASS, row_amax);
+    tf_mg4::gemm_pair2<tf_mg4::Pair2, tf_mg4::SWIGLU, false, true>(TF_MG4_PASS, row_amax);
+}
+
+#define TF_MG4_Q2_ARGS                                                                                                \
+    const uint8_t *__restrict__ codes, const uint8_t *__restrict__ xs, const float *__restrict__ inv,                 \
+        const uint32_t *__restrict__ w, const uint8_t *__restrict__ ws, float alpha, const uint32_t *__restrict__ w2, \
+        const uint8_t *__restrict__ ws2, float alpha2, uint8_t *__restrict__ codes_out,                               \
+        uint8_t *__restrict__ scales_out, float g_out, int M, int N, int K, int group
+#define TF_MG4_Q2_PASS codes, xs, inv, w, ws, alpha, w2, ws2, alpha2, codes_out, scales_out, g_out, M, N, K, group
+
+extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2) tf_mg4_gemm2_swiglu_q2(TF_MG4_Q2_ARGS) {
+    tf_mg4::gemm_swiglu_q2<tf_mg4::Pair2, false>(TF_MG4_Q2_PASS);
+}
+
+extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
+    tf_mg4_gemm2_rms_add_rms_quant2(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                    const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                    const uint8_t* __restrict__ ws, float alpha, __nv_bfloat16* __restrict__ o, int M,
+                                    int N, int K, int group, const float* __restrict__ wb, float eps_b,
+                                    const __nv_bfloat16* __restrict__ r, const float* __restrict__ w_next,
+                                    __nv_bfloat16* __restrict__ h, float eps_next, uint8_t* __restrict__ codes_out,
+                                    uint8_t* __restrict__ scales_out, float* __restrict__ inv_out,
+                                    unsigned int* __restrict__ row_state, int K_early, int K_mid, int K_last) {
+    tf_mg4::gemm_rms_add_rms_quant2<tf_mg4::Pair2>(codes, xs, inv, w, ws, alpha, o, M, N, K, group, wb, eps_b, r,
+                                                   w_next, h, eps_next, codes_out, scales_out, inv_out, row_state,
+                                                   K_early, K_mid, K_last);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+    tf_mg4_rope_cs(const float* __restrict__ inv, float* __restrict__ cos_out, float* __restrict__ sin_out, int p0,
+                   int M) {
+    tf_mg4::rope_cs_body(inv, cos_out, sin_out, p0, M);
+}
+
+extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
+    tf_mg4_gemm2_qkvg_sliding(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                              const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                              const uint8_t* __restrict__ ws, float alpha, const float* __restrict__ q_norm,
+                              const float* __restrict__ k_norm, const float* __restrict__ rope_cos,
+                              const float* __restrict__ rope_sin, void* __restrict__ q_out,
+                              __nv_bfloat16* __restrict__ gate_out, __nv_bfloat16* __restrict__ kr,
+                              __nv_bfloat16* __restrict__ vr, int p0, int ring, int M, int H, int HK, int K, float eps,
+                              int group, int q_fp8) {
+    tf_mg4::gemm2_qkvg<true, false>(codes, xs, inv, w, ws, alpha, q_norm, k_norm, rope_cos, rope_sin, q_out, gate_out,
+                                    kr, vr, nullptr, 0, p0, ring, M, H, HK, K, eps, group, q_fp8);
+}
+
+extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
+    tf_mg4_gemm2_qkvg_full(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                           const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                           const uint8_t* __restrict__ ws, float alpha, const float* __restrict__ q_norm,
+                           const float* __restrict__ k_norm, void* __restrict__ q_out,
+                           __nv_bfloat16* __restrict__ gate_out, uint8_t* __restrict__ kc, uint8_t* __restrict__ vc,
+                           const int* __restrict__ pt, long long page_bytes, int p0, int M, int H, int HK, int K,
+                           float eps, int group, int q_fp8) {
+    tf_mg4::gemm2_qkvg<false, false>(codes, xs, inv, w, ws, alpha, q_norm, k_norm, nullptr, nullptr, q_out, gate_out,
+                                     kc, vc, pt, page_bytes, p0, 0, M, H, HK, K, eps, group, q_fp8);
 }
 
 // The gate-3 baselines: the same GEMMs with B fragments by frag_b1; the contract wants every output byte equal.
@@ -384,4 +442,7 @@ TF_MG4_B1(tf_mg4_gemm2_swiglu_b1, Pair2, SWIGLU, 2)
 extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
     tf_mg4_gemm2_swiglu_amax_b1(TF_MG4_ARGS, uint32_t* __restrict__ row_amax) {
     tf_mg4::gemm<tf_mg4::Pair2, tf_mg4::SWIGLU, true, true>(TF_MG4_PASS, row_amax);
+}
+extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2) tf_mg4_gemm2_swiglu_q2_b1(TF_MG4_Q2_ARGS) {
+    tf_mg4::gemm_swiglu_q2<tf_mg4::Pair2, true>(TF_MG4_Q2_PASS);
 }

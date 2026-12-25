@@ -3,8 +3,11 @@ const std = @import("std");
 const cuda = @import("cuda");
 const c = @import("config.zig");
 pub const kv8_mod = @import("kv8.zig");
+pub const w4a4_mod = @import("w4a4.zig");
 pub const KvFmt = kv8_mod.KvFmt;
 pub const AttnSegsI8 = kv8_mod.AttnSegsI8;
+pub const Down4 = w4a4_mod.Down4;
+pub const W4a4 = w4a4_mod.W4a4;
 
 const Args = cuda.Args;
 const Function = cuda.Function;
@@ -127,7 +130,7 @@ pub const Kernels = struct {
         errdefer k.win.unload();
         k.w4a4 = if (cap_major == 12) try W4a4.loadImage(d, if (k.frag) cuda.kernels.muse_glimmer_w4a4_frag else cuda.kernels.muse_glimmer_w4a4) else null;
         errdefer if (k.w4a4) |*q| q.mod.unload();
-        k.kv8 = try kv8_mod.Kv8.load(d);
+        k.kv8 = try kv8_mod.Kv8.load(d, cap_major);
         const env = @import("sys").environment;
         k.kv_fmt = kv8_mod.selectKvFmt(try env.read(?u32, "TF_MG_CUDA_KV", null), cap);
         const ffn = promptFfn(precision, try env.read(?u32, "TF_MG_MLP4", null), try env.read(?u32, "TF_MG_DOWN4", null));
@@ -239,42 +242,36 @@ pub fn promptFfn(precision: ?Precision, mlp4_env: ?u32, down4_env: ?u32) struct 
 
 test "prompt FFN: two-term by default, --precision over the environment, unset down follows gate|up" {
     const two = promptFfn(null, null, null);
-    try std.testing.expectEqual(Mlp4.two, two.mlp4);
-    try std.testing.expectEqual(Down4.two, two.down4);
+    try std.testing.expect(two.mlp4 == .two and two.down4 == .two);
     const ck = promptFfn(.checkpoint, @backingInt(Mlp4.two), @backingInt(Down4.two));
-    try std.testing.expectEqual(Mlp4.prompt, ck.mlp4);
-    try std.testing.expectEqual(Down4.off, ck.down4);
+    try std.testing.expect(ck.mlp4 == .prompt and ck.down4 == .off);
     const full = promptFfn(.full, null, null);
-    try std.testing.expectEqual(Mlp4.off, full.mlp4);
-    try std.testing.expectEqual(Down4.off, full.down4);
-    const one = promptFfn(null, @backingInt(Mlp4.prompt), null);
-    try std.testing.expectEqual(Down4.off, one.down4);
+    try std.testing.expect(full.mlp4 == .off and full.down4 == .off);
+    try std.testing.expectEqual(Down4.off, promptFfn(null, @backingInt(Mlp4.prompt), null).down4);
     const off_two = promptFfn(null, @backingInt(Mlp4.off), @backingInt(Down4.two));
-    try std.testing.expectEqual(Mlp4.off, off_two.mlp4);
-    try std.testing.expectEqual(Down4.two, off_two.down4);
+    try std.testing.expect(off_two.mlp4 == .off and off_two.down4 == .two);
 }
 
 pub const w4a4_mod = @import("w4a4.zig");
 pub const Down4 = w4a4_mod.Down4;
 pub const W4a4 = w4a4_mod.W4a4;
-
 /// TF_MG_MLP4: W4A4 prompt MLPs; W4A4 gate|up on all rows, W4A16 down; W4A16; or two-term prompt gate|up (default).
 pub const Mlp4 = enum(u32) { prompt, gate_up, off, two };
-/// Prompt attention mode: --precision keeps W4A16; otherwise unset TF_MG_ATTN4 follows two-term MLP into `qgo`.
+/// Prompt attention mode: --precision keeps W4A16; otherwise unset TF_MG_ATTN4 follows two-term MLP into `two`.
 pub fn promptAttn(precision: ?Precision, mlp4: Mlp4, attn4_env: ?u32) Attn4 {
     if (precision != null) return .off;
     if (attn4_env) |v| return @fromBackingInt(v);
-    return if (mlp4 == .two) .qgo else .off;
+    return if (mlp4 == .two) .two else .off;
 }
 
-test "prompt attention: qgo follows two-term MLP, --precision keeps W4A16" {
-    try std.testing.expectEqual(Attn4.qgo, promptAttn(null, .two, null));
+test "prompt attention: two follows two-term MLP, --precision keeps W4A16" {
+    try std.testing.expectEqual(Attn4.two, promptAttn(null, .two, null));
     try std.testing.expectEqual(Attn4.off, promptAttn(null, .prompt, null));
-    try std.testing.expectEqual(Attn4.off, promptAttn(.full, .two, @backingInt(Attn4.qgo)));
+    try std.testing.expectEqual(Attn4.off, promptAttn(.full, .two, @backingInt(Attn4.two)));
     try std.testing.expectEqual(Attn4.off, promptAttn(.checkpoint, .two, null));
     try std.testing.expectEqual(Attn4.off, promptAttn(null, .two, @backingInt(Attn4.off)));
     try std.testing.expect(Attn4.qgo.splits() and Attn4.qg.splits() and !Attn4.two.splits());
-    try std.testing.expect(Attn4.qgo.takes(false) and !Attn4.qgo.takes(true));
+    try std.testing.expect(Attn4.two.takes(false) and Attn4.two.takes(true) and Attn4.qgo.takes(false) and !Attn4.qgo.takes(true));
 }
 
 /// TF_MG_ATTN4: prompt attention on W4A16, two (qkvg+o), qkvg, o, qg (q|gate W4A4 + k|v W4A16), or qgo (qg + o).

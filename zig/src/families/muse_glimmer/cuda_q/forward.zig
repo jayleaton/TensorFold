@@ -14,6 +14,7 @@ const prompt_rows = mdl.prompt_rows;
 const round_rows = mdl.round_rows;
 const ring = mdl.ring;
 const tap_rows = mdl.tap_rows;
+const attn_q2_g: f32 = 64.0; // static two-term NVFP4 scale for o_proj input (2.8x headroom over max gated attn amax)
 
 const Pass = struct {
     m: *const Model,
@@ -79,7 +80,7 @@ const Pass = struct {
         return p.project(w, x, out, rows);
     }
 
-    fn slidingAttn(p: Pass, idx: usize, gate: ?u64, gate_ld: usize) !void {
+    fn slidingAttn(p: Pass, idx: usize, gate: ?u64, gate_ld: usize, want_q2: bool) !bool {
         const x = p.m.s;
         const m = p.m;
         const w: cuda.window_attention.Window = .{
@@ -93,20 +94,53 @@ const Pass = struct {
         };
         if (p.prompt) {
             const qb = m.w.q_width * 2;
+            const have = (prompt_rows + 127) / 128 * 128 * m.w.inter;
+            if (p.chains.len == 1) {
+                const off = p.chains[0].slot * ring * m.w.kv_width * 2;
+                const kr = m.ringOf(idx, false) + off;
+                const vr = m.ringOf(idx, true) + off;
+                if (m.kv_fmt == .fp8_wht) {
+                    const need = @TypeOf(p.k.kv8).wattnScratchBytes(p.chains[0].p0, p.rows, c.sliding_window, m.w.kv_heads);
+                    if (need <= have) {
+                        if (gate) |g| {
+                            if (want_q2 and p.k.kv8.hasQ2()) {
+                                const rows_128 = (p.rows + 127) / 128 * 128;
+                                try p.k.kv8.wattnGateFp8Q2(p.s, x.q, kr, vr, x.q4_codes, g, gate_ld, x.y, x.y + rows_128 * m.w.q_width, attn_q2_g, p.chains[0].p0, p.rows, m.w.q_heads, m.w.kv_heads, c.sliding_window, ring);
+                                return true;
+                            }
+                            try p.k.kv8.wattnGateFp8(p.s, x.q, kr, vr, x.q4_codes, g, gate_ld, x.y, p.chains[0].p0, p.rows, m.w.q_heads, m.w.kv_heads, c.sliding_window, ring);
+                            return false;
+                        }
+                        try p.k.kv8.wattnFp8(p.s, x.q, kr, vr, x.q4_codes, x.att, p.chains[0].p0, p.rows, m.w.q_heads, m.w.kv_heads, c.sliding_window, ring);
+                        return false;
+                    }
+                }
+                if (gate) |g| {
+                    try p.k.win.promptGqaGate(p.s, x.q, kr, vr, g, gate_ld, x.y, p.chains[0].p0, p.rows, w);
+                    return false;
+                }
+                try p.k.win.prompt(p.s, x.q, kr, vr, x.att, p.chains[0].p0, p.rows, w);
+                return false;
+            }
             var row: usize = 0;
             for (p.chains) |ch| {
                 const off = ch.slot * ring * m.w.kv_width * 2;
-                const kc = m.ringOf(idx, false) + off;
-                const vc = m.ringOf(idx, true) + off;
+                const kr = m.ringOf(idx, false) + off;
+                const vr = m.ringOf(idx, true) + off;
                 const n = ch.tokens.len;
-                if (gate) |g| {
-                    try p.k.win.promptGqaGate(p.s, x.q + row * qb, kc, vc, g + row * gate_ld * 2, gate_ld, x.y + row * qb, ch.p0, n, w);
-                } else try p.k.win.prompt(p.s, x.q + row * qb, kc, vc, x.att + row * qb, ch.p0, n, w);
+                if (m.kv_fmt == .fp8_wht and @TypeOf(p.k.kv8).wattnScratchBytes(ch.p0, n, c.sliding_window, m.w.kv_heads) <= have) {
+                    if (gate) |g| {
+                        try p.k.kv8.wattnGateFp8(p.s, x.q + row * qb, kr, vr, x.q4_codes, g + row * gate_ld * 2, gate_ld, x.y + row * qb, ch.p0, n, m.w.q_heads, m.w.kv_heads, c.sliding_window, ring);
+                    } else try p.k.kv8.wattnFp8(p.s, x.q + row * qb, kr, vr, x.q4_codes, x.att + row * qb, ch.p0, n, m.w.q_heads, m.w.kv_heads, c.sliding_window, ring);
+                } else if (gate) |g| {
+                    try p.k.win.promptGqaGate(p.s, x.q + row * qb, kr, vr, g + row * gate_ld * 2, gate_ld, x.y + row * qb, ch.p0, n, w);
+                } else try p.k.win.prompt(p.s, x.q + row * qb, kr, vr, x.att + row * qb, ch.p0, n, w);
                 row += n;
             }
-            return;
+            return false;
         }
         try p.k.win.decode(p.s, x.q, m.ringOf(idx, false), m.ringOf(idx, true), x.att, x.pos, x.slot, w, 0, p.rows);
+        return false;
     }
 
     fn fullAttn(p: Pass, idx: usize, gate: ?u64, gate_ld: usize) !void {
@@ -153,13 +187,14 @@ const Pass = struct {
         }
     }
 
-    fn fullAttnKv8(p: Pass, idx: usize, src: cuda.qk_rows.Src, gate: ?u64, gate_ld: usize) !void {
+    fn fullAttnKv8(p: Pass, idx: usize, src: cuda.qk_rows.Src, gate: ?u64, gate_ld: usize, want_q2: bool) !bool {
         const x = p.m.s;
         const m = p.m;
         const pb = m.pageBytes();
         const qw = m.w.q_width;
         const pl = m.cacheI8(idx);
         const fp8 = m.kv_fmt == .fp8_wht;
+        var used_q2 = false;
         var row0: usize = 0;
         var at: usize = 0;
         while (at < p.chains.len) : (at += kern.max_segs) {
@@ -197,16 +232,22 @@ const Pass = struct {
             }
             const ya = (if (gate != null) x.y else x.att) + row0 * qw * 2;
             if (p.prompt) {
-                for (group, sg.row0[0..group.len]) |ch, first| {
-                    const r: usize = @intCast(first);
-                    const n = ch.tokens.len;
-                    if (fp8) {
-                        if (gate) |g| {
-                            try p.k.kv8.promptGateFp8(p.s, qa + r * qw * 2, pl.kc, pl.vc, g + (row0 + r) * gate_ld * 2, gate_ld, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pb);
-                        } else try p.k.kv8.promptFp8(p.s, qa + r * qw * 2, pl.kc, pl.vc, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pb);
-                    } else if (gate) |g| {
-                        try p.k.kv8.promptGate(p.s, qa + r * qw * 2, pl.kc, pl.vc, pl.ks, pl.vs, g + (row0 + r) * gate_ld * 2, gate_ld, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pb);
-                    } else try p.k.kv8.prompt(p.s, qa + r * qw * 2, pl.kc, pl.vc, pl.ks, pl.vs, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pb);
+                if (p.chains.len == 1 and fp8 and gate != null and want_q2 and p.k.kv8.hasQ2()) {
+                    const rows_128 = (rows + 127) / 128 * 128;
+                    try p.k.kv8.promptGateFp8Q2(p.s, qa, pl.kc, pl.vc, gate.? + row0 * gate_ld * 2, gate_ld, x.y, x.y + rows_128 * qw, attn_q2_g, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pb);
+                    used_q2 = true;
+                } else {
+                    for (group, sg.row0[0..group.len]) |ch, first| {
+                        const r: usize = @intCast(first);
+                        const n = ch.tokens.len;
+                        if (fp8) {
+                            if (gate) |g| {
+                                try p.k.kv8.promptGateFp8(p.s, qa + r * qw * 2, pl.kc, pl.vc, g + (row0 + r) * gate_ld * 2, gate_ld, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pb);
+                            } else try p.k.kv8.promptFp8(p.s, qa + r * qw * 2, pl.kc, pl.vc, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pb);
+                        } else if (gate) |g| {
+                            try p.k.kv8.promptGate(p.s, qa + r * qw * 2, pl.kc, pl.vc, pl.ks, pl.vs, g + (row0 + r) * gate_ld * 2, gate_ld, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pb);
+                        } else try p.k.kv8.prompt(p.s, qa + r * qw * 2, pl.kc, pl.vc, pl.ks, pl.vs, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pb);
+                    }
                 }
             } else {
                 if (rows > mdl.attn_po_rows) return error.BadWindow;
@@ -218,6 +259,7 @@ const Pass = struct {
             }
             row0 += rows;
         }
+        return used_q2;
     }
 };
 
@@ -391,6 +433,8 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
 
     // One-term W4A4 gate|up, static input_scale (TF_MG_MLP4=prompt or gate_up); the default is two-term (ffn2).
     const mlp4 = k.w4a4 != null and (k.mlp4 == .gate_up or (prompt and k.mlp4 == .prompt));
+    const rope_cs_ready = prompt and chains.len == 1 and k.w4a4 != null and !k.attn4.splits() and k.attn4.takes(true);
+    if (rope_cs_ready) try k.w4a4.?.ropeCs(s, m.inv, x.rope_cs, x.rope_cs + rows * 64 * 4, chains[0].p0, rows);
     var full_at: usize = 0;
     var sliding_at: usize = 0;
     var pre_q2 = false;
@@ -419,104 +463,156 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             }
         }
 
-        // [q|gate] two-term W4A4 + [k|v] W4A16 when TF_MG_ATTN4 splits (qg/qgo), else one [q|gate|k|v] prompt GEMM.
+        // Prompt: fused Pair2 QKVG + QK-norm/RoPE/WHT + KV write when eligible, else split qg/kv or unfused qkvg.
         const use_qg = k.attn4.splits() and k.w4a4 != null and l.qg != null and l.kv != null and l.qg.? == .nvfp4 and kern.W4a4.eligible2(l.qg.?.nvfp4);
         const one = if (prompt and !use_qg) l.qkvg else null;
-        var ld: [4]usize = .{ qw, kvw, kvw, qw };
-        var at: [4]u64 = .{ q_raw, k_raw, v_raw, g_raw };
-        if (use_qg) {
+        const fuse_qkvg = rope_cs_ready and one != null and one.? == .nvfp4 and kern.W4a4.eligible2(one.?.nvfp4) and one.?.nvfp4.n == qkvg_w and c.head_dim == 128 and (l.sliding or m.kv_fmt == .fp8_wht);
+        const want_q2 = prompt and chains.len == 1 and m.kv_fmt == .fp8_wht and k.kv8.hasQ2() and k.attn4.takes(false) and l.o == .nvfp4 and kern.W4a4.eligible2(l.o.nvfp4) and k.w4a4 != null;
+        var attn_q2 = false;
+        var ag: ?u64 = if (prompt) x.wide else null;
+        var gate_ld: usize = qw;
+        var gate_at: u64 = g_raw;
+        if (fuse_qkvg) {
             if (!pre_q2) try k.w4a4.?.quantize2(s, x.x, c.hidden, c.hidden, rows, x.q4_codes, x.q4_scales, x.q4_inv);
-            try k.w4a4.?.rows2Pre(s, l.qg.?.nvfp4, x.q4_codes, x.q4_scales, x.q4_inv, l.qg.?.nvfp4.scale, x.wide, rows);
-            // [k | v] past [q | gate]: a round of several attention groups reads it after the first group wrote x.att
-            const kv = x.wide + rows * 2 * qw * 2;
-            try p.project(if (prompt) l.kv.? else try sliced(l.kv.?, l.k), x.x, kv, rows);
-            ld = .{ 2 * qw, 2 * kvw, 2 * kvw, 2 * qw };
-            at = .{ x.wide, kv, kv + kvw * 2, x.wide + qw * 2 };
-        } else if (one) |f| {
-            try p.attnProject(f, true, x.x, x.wide, rows);
-            ld = @splat(qkvg_w);
-            at = .{ x.wide, x.wide + 2 * qw * 2, x.wide + (2 * qw + kvw) * 2, x.wide + qw * 2 };
-        } else if (!prompt and l.qg != null and l.kv != null) {
-            const kv = x.wide + rows * 2 * qw * 2;
-            try p.project(try sliced(l.qg.?, l.q), x.x, x.wide, rows);
-            try p.project(try sliced(l.kv.?, l.k), x.x, kv, rows);
-            ld = .{ 2 * qw, 2 * kvw, 2 * kvw, 2 * qw };
-            at = .{ x.wide, kv, kv + kvw * 2, x.wide + qw * 2 };
-        } else {
-            try p.projectMany(&.{ l.q, l.gate }, x.x, &.{ q_raw, g_raw }, rows);
-            try p.projectMany(&.{ l.k, l.v }, x.x, &.{ k_raw, v_raw }, rows);
-        }
-
-        // QK-norm (q * 3.87, k * 1.0) + RoPE (sliding) or NoPE (full) + cache write + attention
-        const src: cuda.qk_rows.Src = .{
-            .q = at[0],
-            .q_ld = @intCast(ld[0]),
-            .q_hs = c.head_dim,
-            .k = at[1],
-            .k_ld = @intCast(ld[1]),
-            .k_hs = c.head_dim,
-            .v = at[2],
-            .v_ld = @intCast(ld[2]),
-            .v_hs = c.head_dim,
-        };
-        const ag: ?u64 = if (prompt) at[3] else null;
-        if (!l.sliding and m.kv_fmt != .bf16) {
-            try p.fullAttnKv8(full_at, src, ag, ld[3]);
-            full_at += 1;
-        } else {
-            const qk_shape: cuda.qk_rows.Shape = .{
-                .norms = w.qk_norms,
-                .norms_bf16 = false,
-                .inv = if (l.sliding) m.inv else null,
-                .rot = if (l.sliding) c.head_dim else 0,
-                .eps = cfg.rms_norm_eps,
-                .round = false,
-            };
-            var qk_out: cuda.qk_rows.Out = .{
-                .q = x.q,
-                .k = x.kv,
-                .v = x.kv + kvw * 2,
-                .kv_ld = 2 * kvw,
-            };
+            const fw = one.?.nvfp4;
+            const p0 = chains[0].p0;
             if (l.sliding) {
-                qk_out.kc = m.ringOf(sliding_at, false);
-                qk_out.vc = m.ringOf(sliding_at, true);
-                qk_out.len = ring;
-            }
-            try k.qk.rowsFrom(s, src, .{ .h = w.q_heads, .hk = w.kv_heads, .dim = c.head_dim }, qk_shape, x.pos, x.slot, qk_out, rows);
-            if (l.sliding) {
-                try p.slidingAttn(sliding_at, ag, ld[3]);
+                const off = chains[0].slot * ring * kvw * 2;
+                const use_wattn_q2 = want_q2 and m.kv_fmt == .fp8_wht and
+                    @TypeOf(k.kv8).wattnScratchBytes(p0, rows, c.sliding_window, w.kv_heads) <= (prompt_rows + 127) / 128 * 128 * inter;
+                try k.w4a4.?.qkvg2Sliding(s, fw, x.q4_codes, x.q4_scales, x.q4_inv, w.qk_norms, x.rope_cs, x.rope_cs + rows * 64 * 4, x.q, x.wide, m.ringOf(sliding_at, false) + off, m.ringOf(sliding_at, true) + off, p0, ring, w.q_heads, w.kv_heads, cfg.rms_norm_eps, rows, use_wattn_q2);
+                attn_q2 = try p.slidingAttn(sliding_at, x.wide, qw, use_wattn_q2);
                 sliding_at += 1;
             } else {
-                try p.fullAttn(full_at, ag, ld[3]);
+                const pl = m.cacheI8(full_at);
+                const pt = m.tableOf(chains[0].slot);
+                const pb = m.pageBytes();
+                try k.w4a4.?.qkvg2Full(s, fw, x.q4_codes, x.q4_scales, x.q4_inv, w.qk_norms, x.q, x.wide, pl.kc, pl.vc, pt, pb, p0, w.q_heads, w.kv_heads, cfg.rms_norm_eps, rows, want_q2);
+                if (want_q2) {
+                    const rows_128 = (rows + 127) / 128 * 128;
+                    try k.kv8.promptGateFp8Q2(s, x.q, pl.kc, pl.vc, x.wide, qw, x.y, x.y + rows_128 * qw, attn_q2_g, p0, rows, w.q_heads, w.kv_heads, pt, pb);
+                    attn_q2 = true;
+                } else {
+                    try k.kv8.promptGateFp8(s, x.q, pl.kc, pl.vc, x.wide, qw, x.y, p0, rows, w.q_heads, w.kv_heads, pt, pb);
+                }
                 full_at += 1;
             }
-        }
-
-        // Sigmoid gate + o_proj: per-head two-term W4A4 on layers > 0 (qg all rows, qgo decode); qgo prompt uses Pair2.
-        const use_o_head2 = li > 0 and (k.attn4 == .qg or (!prompt and k.attn4 == .qgo)) and k.w4a4 != null and l.o == .nvfp4 and kern.W4a4.eligibleHead2(l.o.nvfp4);
-        if (use_o_head2) {
-            const o_in = if (ag == null) x.att else x.y;
-            const o_gate: u64 = if (ag == null) at[3] else 0;
-            try k.w4a4.?.oHead2(s, o_in, o_gate, ld[3], l.o.nvfp4, x.q4_codes, x.q4_scales, x.xs, x.o, rows);
         } else {
-            if (ag == null) try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
-            try p.attnProject(l.o, false, x.y, x.o, rows);
+            var ld: [4]usize = .{ qw, kvw, kvw, qw };
+            var at: [4]u64 = .{ q_raw, k_raw, v_raw, g_raw };
+            if (use_qg) {
+                if (!pre_q2) try k.w4a4.?.quantize2(s, x.x, c.hidden, c.hidden, rows, x.q4_codes, x.q4_scales, x.q4_inv);
+                try k.w4a4.?.rows2Pre(s, l.qg.?.nvfp4, x.q4_codes, x.q4_scales, x.q4_inv, l.qg.?.nvfp4.scale, x.wide, rows);
+                const kv = x.wide + rows * 2 * qw * 2;
+                try p.project(if (prompt) l.kv.? else try sliced(l.kv.?, l.k), x.x, kv, rows);
+                ld = .{ 2 * qw, 2 * kvw, 2 * kvw, 2 * qw };
+                at = .{ x.wide, kv, kv + kvw * 2, x.wide + qw * 2 };
+            } else if (one) |f| {
+                if (k.attn4.takes(true) and f == .nvfp4 and kern.W4a4.eligible2(f.nvfp4) and k.w4a4 != null) {
+                    if (!pre_q2) try k.w4a4.?.quantize2(s, x.x, c.hidden, c.hidden, rows, x.q4_codes, x.q4_scales, x.q4_inv);
+                    try k.w4a4.?.rows2Pre(s, f.nvfp4, x.q4_codes, x.q4_scales, x.q4_inv, f.nvfp4.scale, x.wide, rows);
+                } else try p.project(f, x.x, x.wide, rows);
+                ld = @splat(qkvg_w);
+                at = .{ x.wide, x.wide + 2 * qw * 2, x.wide + (2 * qw + kvw) * 2, x.wide + qw * 2 };
+            } else if (!prompt and l.qg != null and l.kv != null) {
+                const kv = x.wide + rows * 2 * qw * 2;
+                try p.project(try sliced(l.qg.?, l.q), x.x, x.wide, rows);
+                try p.project(try sliced(l.kv.?, l.k), x.x, kv, rows);
+                ld = .{ 2 * qw, 2 * kvw, 2 * kvw, 2 * qw };
+                at = .{ x.wide, kv, kv + kvw * 2, x.wide + qw * 2 };
+            } else {
+                try p.projectMany(&.{ l.q, l.gate }, x.x, &.{ q_raw, g_raw }, rows);
+                try p.projectMany(&.{ l.k, l.v }, x.x, &.{ k_raw, v_raw }, rows);
+            }
+            const src: cuda.qk_rows.Src = .{
+                .q = at[0], .q_ld = @intCast(ld[0]), .q_hs = c.head_dim,
+                .k = at[1], .k_ld = @intCast(ld[1]), .k_hs = c.head_dim,
+                .v = at[2], .v_ld = @intCast(ld[2]), .v_hs = c.head_dim,
+            };
+            ag = if (prompt) at[3] else null;
+            gate_ld = ld[3];
+            gate_at = at[3];
+            if (!l.sliding and m.kv_fmt != .bf16) {
+                attn_q2 = try p.fullAttnKv8(full_at, src, ag, gate_ld, false);
+                full_at += 1;
+            } else {
+                const qk_shape: cuda.qk_rows.Shape = .{
+                    .norms = w.qk_norms, .norms_bf16 = false,
+                    .inv = if (l.sliding) m.inv else null, .rot = if (l.sliding) c.head_dim else 0,
+                    .eps = cfg.rms_norm_eps, .round = false,
+                };
+                var qk_out: cuda.qk_rows.Out = .{ .q = x.q, .k = x.kv, .v = x.kv + kvw * 2, .kv_ld = 2 * kvw };
+                if (l.sliding) {
+                    qk_out.kc = m.ringOf(sliding_at, false);
+                    qk_out.vc = m.ringOf(sliding_at, true);
+                    qk_out.len = ring;
+                }
+                try k.qk.rowsFrom(s, src, .{ .h = w.q_heads, .hk = w.kv_heads, .dim = c.head_dim }, qk_shape, x.pos, x.slot, qk_out, rows);
+                if (l.sliding) {
+                    attn_q2 = try p.slidingAttn(sliding_at, ag, gate_ld, false);
+                    sliding_at += 1;
+                } else {
+                    try p.fullAttn(full_at, ag, gate_ld);
+                    full_at += 1;
+                }
+            }
         }
         // TF_MG_MLP4=two: post-attention norm, add and pre-FFN norm hand gate|up its two-term rows in one launch
         const two = if (k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
-        if (two != null) {
-            try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_attn_norm, cfg.post_norm_eps, x.h, l.pre_ffn_norm, x.h, null, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
+        const use_o_head2 = !attn_q2 and li > 0 and (k.attn4 == .qg or (!prompt and k.attn4 == .qgo)) and k.w4a4 != null and l.o == .nvfp4 and kern.W4a4.eligibleHead2(l.o.nvfp4);
+        if (attn_q2 and two != null and rows > 256) {
+            const rows_128 = (rows + 127) / 128 * 128;
+            const ow = l.o.nvfp4;
+            try k.w4a4.?.rows2PreRmsAddRmsQuant2(s, ow, x.y, x.y + rows_128 * qw, 0, ow.scale / attn_q2_g, x.o, l.post_attn_norm, cfg.post_norm_eps, x.h, l.pre_ffn_norm, x.h, rows, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv, x.q4_row_state);
         } else {
-            // (rms(o) -> r, then addRmsH(r, h) -> h, x, in one launch with the same bits)
-            try k.norms.rmsAddRmsH(s, x.o, l.post_attn_norm, cfg.post_norm_eps, x.h, l.pre_ffn_norm, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
+            if (attn_q2) {
+                const rows_128 = (rows + 127) / 128 * 128;
+                const ow = l.o.nvfp4;
+                try k.w4a4.?.rows2Pre(s, ow, x.y, x.y + rows_128 * qw, 0, ow.scale / attn_q2_g, x.o, rows);
+            } else if (use_o_head2) {
+                const o_in = if (ag == null) x.att else x.y;
+                const o_gate: u64 = if (ag == null) gate_at else 0;
+                try k.w4a4.?.oHead2(s, o_in, o_gate, gate_ld, l.o.nvfp4, x.q4_codes, x.q4_scales, x.xs, x.o, rows);
+            } else {
+                if (ag == null) try k.act.outputGate(s, x.att, gate_at, gate_ld, c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
+                try p.attnProject(l.o, false, x.y, x.o, rows);
+            }
+            if (two != null) {
+                try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_attn_norm, cfg.post_norm_eps, x.h, l.pre_ffn_norm, x.h, null, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
+            } else try k.norms.rmsAddRmsH(s, x.o, l.post_attn_norm, cfg.post_norm_eps, x.h, l.pre_ffn_norm, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
         }
 
         // SwiGLU MLP + post-FFN centered RMSNorm (eps=1e-8) (2-way fused on NVFP4 decode; W4A4 as trained on prompts)
+        const next_norm = if (li + 1 < w.layers.len) w.layers[li + 1].input_norm else w.final_norm_scaled;
+        const next_qg = if (li + 1 < w.layers.len and prompt and k.attn4.splits() and k.w4a4 != null) blk: {
+            const nl = w.layers[li + 1];
+            break :blk nl.qg != null and nl.kv != null and nl.qg.? == .nvfp4 and kern.W4a4.eligible2(nl.qg.?.nvfp4);
+        } else false;
+        const next_qkvg = if (li + 1 < w.layers.len and prompt and !next_qg and !k.attn4.splits() and k.attn4.takes(true) and k.w4a4 != null) blk: {
+            const nl = w.layers[li + 1];
+            break :blk nl.qkvg != null and nl.qkvg.? == .nvfp4 and kern.W4a4.eligible2(nl.qkvg.?.nvfp4);
+        } else false;
+        var post_fused = false;
         const w4a4 = if (mlp4) mlpW4a4(l) else null;
         if (two) |gu| {
-            // prompt or >16 verify rows: gate|up + SwiGLU + row_amax (x.xs scratch) -> 1-pass two-term down
-            if ((prompt or rows > 16) and k.down4 == .two and l.mlp_down == .nvfp4 and kern.W4a4.eligible2(l.mlp_down.nvfp4)) {
+            // prompt rows: direct two-term NVFP4 quant into x.y; >16 verify rows: row_amax -> 1-pass two-term down
+            if (prompt and k.down4 == .two and l.mlp_down == .nvfp4 and kern.W4a4.eligible2(l.mlp_down.nvfp4)) {
+                const dw = l.mlp_down.nvfp4;
+                if (dw.act > 0) {
+                    const rows_128 = (rows + 127) / 128 * 128;
+                    const q2_codes = x.y;
+                    const q2_scales = x.y + rows_128 * dw.k;
+                    try k.w4a4.?.gateUp2RowsQ2(s, gu[0], gu[1], q2_codes, q2_scales, 1.0 / dw.act, x.q4_codes, x.q4_scales, x.q4_inv, rows);
+                    if (next_qkvg and rows > 256) {
+                        try k.w4a4.?.rows2PreRmsAddRmsQuant2(s, dw, q2_codes, q2_scales, 0, dw.scale * dw.act, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.h, rows, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv, x.q4_row_state);
+                        post_fused = true;
+                        pre_q2 = true;
+                    } else try k.w4a4.?.rows2Pre(s, dw, q2_codes, q2_scales, 0, dw.scale * dw.act, x.o, rows);
+                } else {
+                    try k.w4a4.?.gateUp2RowsAmax(m.d, s, gu[0], gu[1], x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, rows);
+                    try k.w4a4.?.rows2Amax(s, dw, x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
+                }
+            } else if (rows > 16 and k.down4 == .two and l.mlp_down == .nvfp4 and kern.W4a4.eligible2(l.mlp_down.nvfp4)) {
                 try k.w4a4.?.gateUp2RowsAmax(m.d, s, gu[0], gu[1], x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, rows);
                 try k.w4a4.?.rows2Amax(s, l.mlp_down.nvfp4, x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
             } else {
@@ -534,18 +630,16 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
                 if (!d4) try p.project(l.mlp_down, x.y, x.o, rows);
             }
         } else try p.mlpW4a16(l, mg, mu, rows);
-        // Post-FFN norm, residual add, and next input (or final) norm; fuse next two-term [q | gate] quant when active.
-        const next_norm = if (li + 1 < w.layers.len) w.layers[li + 1].input_norm else w.final_norm_scaled;
-        const next_qg = if (li + 1 < w.layers.len and k.attn4.splits() and k.w4a4 != null) blk: {
-            const nl = w.layers[li + 1];
-            break :blk nl.qg != null and nl.kv != null and nl.qg.? == .nvfp4 and kern.W4a4.eligible2(nl.qg.?.nvfp4);
-        } else false;
-        if (next_qg) {
-            try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.h, x.x, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
-            pre_q2 = true;
-        } else {
-            try k.norms.rmsAddRmsH(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
-            pre_q2 = false;
+        // Post-FFN norm, residual add, and next input (or final) norm; fuse next two-term attention quant when active.
+        if (!post_fused) {
+            if (next_qg or next_qkvg) {
+                const y_out: ?u64 = if (next_qg) x.x else null;
+                try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.h, y_out, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
+                pre_q2 = true;
+            } else {
+                try k.norms.rmsAddRmsH(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
+                pre_q2 = false;
+            }
         }
     }
 

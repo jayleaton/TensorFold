@@ -1,6 +1,7 @@
-//! Muse Glimmer 1.5 W4A4 CUDA launches (muse_glimmer_w4a4.cu): one-term and two-term NVFP4 GEMMs and fused norms.
+//! Muse Glimmer 1.5 W4A4 CUDA launches (muse_glimmer_w4a4.cu): quant, one- and two-term Pair2 GEMMs, fused norms, fused QKVG.
 const std = @import("std");
 const cuda = @import("cuda");
+const c = @import("config.zig");
 
 const Args = cuda.Args;
 const Function = cuda.Function;
@@ -40,6 +41,11 @@ pub const W4a4 = struct {
     gemm_swiglu_decode: Function,
     gemm2_swiglu: Function,
     gemm2_swiglu_amax: Function,
+    gemm2_swiglu_q2: Function,
+    gemm2_rms_add_rms_quant2: Function,
+    rope_cs: Function,
+    gemm2_qkvg_sliding: Function,
+    gemm2_qkvg_full: Function,
     gemm2_swiglu_d16: Function,
     gemm2_swiglu_d64: Function,
     gemm2_swiglu_d64_amax: Function,
@@ -53,6 +59,7 @@ pub const W4a4 = struct {
     gemm2_head128_n192: Function,
     add_rms_quant2: Function,
     rms_add_rms_quant2: Function,
+    sm_count: usize,
 
     /// Activation scales: the package's static input_scale, or the QAT recipe's per-token 2688 / row amax.
     pub const Scales = enum { static, token };
@@ -98,6 +105,10 @@ pub const W4a4 = struct {
     }
 
     pub fn loadImage(d: *const cuda.Driver, image: []const u8) !W4a4 {
+        var dev: cuda.abi.Device = undefined;
+        var sms: c_int = 0;
+        try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
+        try d.check(d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev), "cuDeviceGetAttribute");
         var mod = try cuda.Module.load(d, image);
         errdefer mod.unload();
         const q: W4a4 = .{
@@ -116,6 +127,11 @@ pub const W4a4 = struct {
             .gemm_swiglu_decode = try mod.function("tf_mg4_gemm_swiglu_decode"),
             .gemm2_swiglu = try mod.function("tf_mg4_gemm2_swiglu"),
             .gemm2_swiglu_amax = try mod.function("tf_mg4_gemm2_swiglu_amax"),
+            .gemm2_swiglu_q2 = try mod.function("tf_mg4_gemm2_swiglu_q2"),
+            .gemm2_rms_add_rms_quant2 = try mod.function("tf_mg4_gemm2_rms_add_rms_quant2"),
+            .rope_cs = try mod.function("tf_mg4_rope_cs"),
+            .gemm2_qkvg_sliding = try mod.function("tf_mg4_gemm2_qkvg_sliding"),
+            .gemm2_qkvg_full = try mod.function("tf_mg4_gemm2_qkvg_full"),
             .gemm2_swiglu_d16 = try mod.function("tf_mg4_gemm2_swiglu_d16"),
             .gemm2_swiglu_d64 = try mod.function("tf_mg4_gemm2_swiglu_d64"),
             .gemm2_swiglu_d64_amax = try mod.function("tf_mg4_gemm2_swiglu_d64_amax"),
@@ -129,6 +145,7 @@ pub const W4a4 = struct {
             .gemm2_head128_n192 = try mod.function("tf_mg4_gemm2_head128_n192"),
             .add_rms_quant2 = try mod.function("tf_mg4_add_rms_quant2"),
             .rms_add_rms_quant2 = try mod.function("tf_mg4_rms_add_rms_quant2"),
+            .sm_count = if (sms > 0) @intCast(sms) else 1,
         };
         try q.gemm.allowDynamicShared(smem);
         try q.gemm_narrow.allowDynamicShared(smem_narrow);
@@ -140,6 +157,10 @@ pub const W4a4 = struct {
         try q.gemm_swiglu_decode.allowDynamicShared(smem_decode);
         try q.gemm2_swiglu.allowDynamicShared(smem2);
         try q.gemm2_swiglu_amax.allowDynamicShared(smem2);
+        try q.gemm2_swiglu_q2.allowDynamicShared(smem2);
+        try q.gemm2_rms_add_rms_quant2.allowDynamicShared(smem2);
+        try q.gemm2_qkvg_sliding.allowDynamicShared(smem2);
+        try q.gemm2_qkvg_full.allowDynamicShared(smem2);
         try q.gemm2_swiglu_d16.allowDynamicShared(smem2_d16);
         try q.gemm2_swiglu_d64.allowDynamicShared(smem2_d64);
         try q.gemm2_swiglu_d64_amax.allowDynamicShared(smem2_d64);
@@ -206,13 +227,58 @@ pub const W4a4 = struct {
         try goDep(q.quant_row2, s, .{ rows, 1, 1 }, 256, 0, &a, rows <= 256);
     }
 
+    /// Precompute [rows, 64] cos and sin tables for prompt positions [p0, p0 + rows) once per chunk.
+    pub fn ropeCs(q: *const W4a4, s: Stream, inv: u64, cos_out: u64, sin_out: u64, p0: usize, rows: usize) !void {
+        if (rows == 0) return;
+        var a: Args = .{};
+        for ([_]u64{ inv, cos_out, sin_out }) |v| a.add(v);
+        a.add(int(p0));
+        a.add(int(rows));
+        try go(q.rope_cs, s, .{ (rows * 64 + 255) / 256, 1, 1 }, 256, 0, &a);
+    }
+
+    /// Fused Pair2 [Q|Gate|K|V] + sliding QK-norm + RoPE (+ optional FP8 WHT-128 Q) + compact gate + ring K/V write.
+    pub fn qkvg2Sliding(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, norms: ?u64, rope_cos: u64, rope_sin: u64, q_out: u64, gate_out: u64, kr: u64, vr: u64, p0: usize, ring_len: usize, h: usize, hk: usize, eps: f32, rows: usize, q_fp8: bool) !void {
+        if (rows == 0) return;
+        const rows_t = (rows + bm - 1) / bm;
+        const nq = norms orelse 0;
+        const nk = if (nq != 0) nq + c.head_dim * 4 else 0;
+        var a: Args = .{};
+        for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
+        a.add(w.scale);
+        for ([_]u64{ nq, nk, rope_cos, rope_sin, q_out, gate_out, kr, vr }) |v| a.add(v);
+        for ([_]usize{ p0, ring_len, rows, h, hk, w.k }) |v| a.add(int(v));
+        a.add(eps);
+        a.add(int(@min(rows_t, 12)));
+        a.add(int(@intFromBool(q_fp8)));
+        try goDep(q.gemm2_qkvg_sliding, s, .{ rows_t * (w.n / 128), 1, 1 }, threads2, smem2, &a, false);
+    }
+
+    /// Fused Pair2 [Q|Gate|K|V] + global NoPE QK-norm + WHT-128 (+ optional FP8 Q) + compact gate + paged FP8 K/V.
+    pub fn qkvg2Full(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, norms: ?u64, q_out: u64, gate_out: u64, kc: u64, vc: u64, pt: u64, page_bytes: usize, p0: usize, h: usize, hk: usize, eps: f32, rows: usize, q_fp8: bool) !void {
+        if (rows == 0) return;
+        const rows_t = (rows + bm - 1) / bm;
+        const nq = norms orelse 0;
+        const nk = if (nq != 0) nq + c.head_dim * 4 else 0;
+        var a: Args = .{};
+        for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
+        a.add(w.scale);
+        for ([_]u64{ nq, nk, q_out, gate_out, kc, vc, pt }) |v| a.add(v);
+        a.add(@as(i64, @intCast(page_bytes)));
+        for ([_]usize{ p0, rows, h, hk, w.k }) |v| a.add(int(v));
+        a.add(eps);
+        a.add(int(@min(rows_t, band)));
+        a.add(int(@intFromBool(q_fp8)));
+        try goDep(q.gemm2_qkvg_full, s, .{ rows_t * (w.n / 128), 1, 1 }, threads2, smem2, &a, false);
+    }
+
     /// out [rows, w.n] = x w^T on two-term rows: Pair2 (2 blocks/SM, 128-col tile; band 4 at K > 8192 for L2 fit).
     pub fn rows2(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
         try q.quantize2(s, x, w.k, w.k, rows, codes, sf, inv);
         try q.rows2Pre(s, w, codes, sf, inv, w.scale, out, rows);
     }
 
-    /// Two-term GEMM on quantized rows: 1-row-tile kernels to 128 rows, Pair2 past; the same bits either way.
+    /// Two-term GEMM on quantized rows: 1-row-tile kernels to 192 rows, Pair2 past; the same bits either way.
     pub fn rows2Pre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, rows: usize) !void {
         if (rows <= 16 and w.k % 128 == 0) {
             try productTile(s, q.gemm2_d16, 16, 128, smem2_d16n, 64, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
@@ -240,7 +306,10 @@ pub const W4a4 = struct {
             try productTile(s, q.gemm2_swiglu_d16, 16, 128, smem2_d16, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, true);
         } else if (rows <= 128) {
             try productTile(s, q.gemm2_swiglu_d64, 64, 256, smem2_d64, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, true);
-        } else try productEx(s, q.gemm2_swiglu, threads2, smem2, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, rows <= 256);
+        } else {
+            const grp: usize = if (rows <= 256) band else 16;
+            try productEx(s, q.gemm2_swiglu, threads2, smem2, 64, grp, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, rows <= 256);
+        }
     }
 
     /// One-pass two-term per-token quant using precomputed bit-exact row_amax (uint32_t order-preserving abs max).
@@ -264,6 +333,7 @@ pub const W4a4 = struct {
         try d.check(d.api.cuMemsetD32Async(row_amax, 0, rows, s.handle), "cuMemsetD32Async");
         const bm_t: usize = if (rows <= 128) 64 else bm;
         const rows_t = (rows + bm_t - 1) / bm_t;
+        const grp: usize = if (rows <= 256) band else 16;
         var a: Args = .{};
         for ([_]u64{ codes, sf, inv, gate.codes, gate.scales }) |v| a.add(v);
         a.add(gate.scale);
@@ -271,12 +341,26 @@ pub const W4a4 = struct {
         a.add(up.scales);
         a.add(up.scale);
         a.add(y);
-        for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, band) }) |v| a.add(int(v));
+        for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, grp) }) |v| a.add(int(v));
         a.add(row_amax);
         const f = if (rows <= 128) q.gemm2_swiglu_d64_amax else q.gemm2_swiglu_amax;
         const thr: usize = if (rows <= 128) threads else threads2;
         const sm = if (rows <= 128) smem2_d64 else smem2;
         try goDep(f, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, thr, sm, &a, rows <= 256);
+    }
+
+    /// gateUp2Rows quantized directly into two-term NVFP4 tiles (codes_out, scales_out) under static scale g_out.
+    pub fn gateUp2RowsQ2(q: *const W4a4, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, codes_out: u64, scales_out: u64, g_out: f32, codes: u64, sf: u64, inv: u64, rows: usize) !void {
+        const rows_t = (rows + bm - 1) / bm;
+        var a: Args = .{};
+        for ([_]u64{ codes, sf, inv, gate.codes, gate.scales }) |v| a.add(v);
+        a.add(gate.scale);
+        for ([_]u64{ up.codes, up.scales }) |v| a.add(v);
+        a.add(up.scale);
+        for ([_]u64{ codes_out, scales_out }) |v| a.add(v);
+        a.add(g_out);
+        for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, 16) }) |v| a.add(int(v));
+        try goDep(q.gemm2_swiglu_q2, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, threads2, smem2, &a, false);
     }
 
     /// One-term per-token row quantization (drafter W4A4).
@@ -340,6 +424,50 @@ pub const W4a4 = struct {
         a.add(eps);
         for ([_]u64{ codes, sf, inv }) |v| a.add(v);
         try goDep(q.rms_add_rms_quant2, s, .{ rows, 1, 1 }, 256, 0, &a, true);
+    }
+
+    /// Fused Pair2 BF16 GEMM + Last-K cooperative inline rmsAddRmsQuant2 (bit-exact vs rows2Pre + rmsAddRmsQuant2).
+    pub fn rows2PreRmsAddRmsQuant2(
+        q: *const W4a4,
+        s: Stream,
+        w: cuda.qmmf.Weight,
+        codes: u64,
+        sf: u64,
+        inv: u64,
+        alpha: f32,
+        o: u64,
+        wb: u64,
+        eps_b: f32,
+        r: u64,
+        w_next: u64,
+        h: u64,
+        rows: usize,
+        eps_next: f32,
+        codes_out: u64,
+        scales_out: u64,
+        inv_out: u64,
+        row_state: u64,
+    ) !void {
+        if (w.n % 64 != 0 or w.n > 8192 or rows > 16384) return error.RowShape;
+        if (rows == 0) return;
+        const rows_t = (rows + bm - 1) / bm;
+        const grp: usize = @min(rows_t, 4);
+        const max_k: usize = if (q.sm_count < 12) 1 else @min(@as(usize, 20), (2 * q.sm_count - 16) / grp + 1);
+        const k_early: usize = @min(max_k, if (w.k > 8192) @as(usize, 2) else 6);
+        const k_mid: usize = @min(max_k, if (w.k > 8192) @as(usize, 4) else 8);
+        const k_last: usize = @min(max_k, if (w.k > 8192) @as(usize, 20) else 16);
+        var a: Args = .{};
+        for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
+        a.add(alpha);
+        a.add(o);
+        for ([_]usize{ rows, w.n, w.k, grp }) |v| a.add(int(v));
+        a.add(wb);
+        a.add(eps_b);
+        for ([_]u64{ r, w_next, h }) |v| a.add(v);
+        a.add(eps_next);
+        for ([_]u64{ codes_out, scales_out, inv_out, row_state }) |v| a.add(v);
+        for ([_]usize{ k_early, k_mid, k_last }) |v| a.add(int(v));
+        try goDep(q.gemm2_rms_add_rms_quant2, s, .{ rows_t * ((w.n + 127) / 128), 1, 1 }, threads2, smem2, &a, false);
     }
 
     /// x [rows, k] bf16 to NVFP4 codes and e4m3 scales in the GEMMs' 128-row tiles, and (token) fp32 inv [rows].

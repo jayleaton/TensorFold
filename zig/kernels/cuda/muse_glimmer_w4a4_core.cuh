@@ -39,6 +39,12 @@ __device__ __forceinline__ uint32_t clear_neg_zero(uint32_t w) {
     return w & ~((~nz & 0x11111111u) << 3);
 }
 
+__device__ __forceinline__ float2 cvt_f32x2_e2m1x2(uint32_t byte_u32) {
+    uint32_t h2;
+    asm("{ .reg .b8 s; cvt.u8.u32 s, %1; cvt.rn.f16x2.e2m1x2 %0, s; }\n" : "=r"(h2) : "r"(byte_u32));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+}
+
 // One 16-input block of floats as e2m1 codes under global scale g; f becomes the residual f - decoded when RES.
 template <bool RES>
 __device__ __forceinline__ uint32_t block4f(float (&f)[16], float g, uint2& w) {
@@ -58,10 +64,13 @@ __device__ __forceinline__ uint32_t block4f(float (&f)[16], float g, uint2& w) {
     if constexpr (RES) {
         const float deq = sc.mul != 0.0f ? __fdiv_rn(1.0f, sc.mul) : 0.0f;
 #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const uint32_t q = (c[j / 8] >> (4 * (j % 8))) & 15u;
-            const float v = nvfp4q::e2m1_mag(q) * deq;
-            f[j] -= (q & 8u) ? -v : v;
+        for (int j = 0; j < 4; ++j) {
+            const float2 d0 = cvt_f32x2_e2m1x2((c[0] >> (8 * j)) & 0xffu);
+            const float2 d1 = cvt_f32x2_e2m1x2((c[1] >> (8 * j)) & 0xffu);
+            f[2 * j] = __fsub_rn(f[2 * j], __fmul_rn(d0.x, deq));
+            f[2 * j + 1] = __fsub_rn(f[2 * j + 1], __fmul_rn(d0.y, deq));
+            f[8 + 2 * j] = __fsub_rn(f[8 + 2 * j], __fmul_rn(d1.x, deq));
+            f[8 + 2 * j + 1] = __fsub_rn(f[8 + 2 * j + 1], __fmul_rn(d1.y, deq));
         }
     }
     return sc.sf8;
@@ -114,6 +123,18 @@ __device__ __forceinline__ uint32_t shared_of(const void* p) {
     uint64_t d;
     asm volatile("cvta.to.shared.u64 %0, %1;\n" : "=l"(d) : "l"(p));
     return static_cast<uint32_t>(d);
+}
+
+__device__ __forceinline__ uint32_t fresh_tid() {
+    uint32_t t;
+    asm volatile("mov.u32 %0, %%tid.x;\n" : "=r"(t));
+    return t;
+}
+
+__device__ __forceinline__ uint32_t fresh_ctaid() {
+    uint32_t b;
+    asm volatile("mov.u32 %0, %%ctaid.x;\n" : "=r"(b));
+    return b;
 }
 
 enum Out : int { BF16 = 0, SWIGLU = 1, SWIGLU_Q2 = 2 };
@@ -297,7 +318,10 @@ struct Mainloop {
             if (warp == PROD) {
                 for (int step = 0; step < steps; ++step) {
                     const int s = step % STAGES;
-                    if (step >= STAGES) mbar_wait(empty + s * 8, (step / STAGES - 1) & 1);
+                    if (step >= STAGES) {
+                        mbar_wait(empty + s * 8, (step / STAGES - 1) & 1);
+                        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+                    }
                     issue(s, step);
                 }
                 for (int step = steps > STAGES ? steps - STAGES : 0; step < steps; ++step)
@@ -315,9 +339,8 @@ struct Mainloop {
             for (int j = 0; j < NT; ++j)
 #pragma unroll
                 for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
-        for (int step = 0; step < steps; ++step) {
-            const int s = step % STAGES;
-            mbar_wait(full + s * 8, (step / STAGES) & 1);
+        auto consume = [&](int s, int phase) __attribute__((always_inline)) {
+            mbar_wait(full + s * 8, phase);
             const Stage& p = st[s];
 #pragma unroll
             for (int u = 0; u < KS; ++u) {
@@ -367,15 +390,36 @@ struct Mainloop {
                     }
                 }
             }
-            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
             __syncwarp();
             if (lane == 0) mbar_arrive(empty + s * 8);
-            if constexpr (!G::COPY) {
-                const int next = step + STAGES - 1;
-                if (warp == 0 && next < steps) {
-                    const int ns = next % STAGES;
-                    if (step >= 1) mbar_wait(empty + ns * 8, ((step - 1) / STAGES) & 1);
-                    issue(ns, next);
+        };
+#if TF_QMM_FRAG
+        constexpr bool UNROLL3 = G::COPY && STAGES == 3;
+#else
+        constexpr bool UNROLL3 = false;
+#endif
+        if constexpr (UNROLL3) {
+            int step = 0, phase = 0;
+            for (; step + 3 <= steps; step += 3) {
+                consume(0, phase);
+                consume(1, phase);
+                consume(2, phase);
+                phase ^= 1;
+            }
+            for (int s = 0; step < steps; ++step, ++s) consume(s, phase);
+        } else {
+            for (int step = 0; step < steps; ++step) {
+                consume(step % STAGES, (step / STAGES) & 1);
+                if constexpr (!G::COPY) {
+                    const int next = step + STAGES - 1;
+                    if (warp == 0 && next < steps) {
+                        const int ns = next % STAGES;
+                        if (step >= 1) {
+                            mbar_wait(empty + ns * 8, ((step - 1) / STAGES) & 1);
+                            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+                        }
+                        issue(ns, next);
+                    }
                 }
             }
         }
@@ -383,23 +427,14 @@ struct Mainloop {
     }
 };
 
-// y = bf16(alpha * inv[row] * rows x w^T), or SWIGLU's bf16(silu(gate) * up) as tf_swiglu_rows; K % (64 KS) == 0.
-template <class G, int OUT, bool B1 = false, bool AMAX = false>
-__device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
-                                     const float* __restrict__ inv, const uint32_t* __restrict__ w,
-                                     const uint8_t* __restrict__ ws, float alpha, const uint32_t* __restrict__ w2,
-                                     const uint8_t* __restrict__ ws2, float alpha2, __nv_bfloat16* __restrict__ out,
-                                     int M, int N, int K, int group, uint32_t* __restrict__ row_amax = nullptr) {
-    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, MT = G::MT, NT = G::NT, NB = G::NB;
-    static_assert(OUT != SWIGLU || NT % 2 == 0, "SwiGLU pairs half a warp's fragments with the other half");
-    static_assert(!AMAX || (WM == 1 && OUT == SWIGLU), "AMAX assumes 1xWN SwiGLU tile");
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+// Shared BF16 / SwiGLU / AMAX epilogue for tile accumulators.
+template <class G, int OUT, bool AMAX = false>
+__device__ __forceinline__ void gemm_epilogue(const float (&acc)[G::MT][G::NT][4], const float* __restrict__ inv,
+                                              float alpha, float alpha2, __nv_bfloat16* __restrict__ out, int M, int N,
+                                              int m0, int n0, uint32_t* __restrict__ row_amax) {
+    constexpr int BM = G::BM, WM = G::WM, MT = G::MT, NT = G::NT, NB = G::NB;
+    const int tid = static_cast<int>(fresh_tid()), lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
     const int wm = warp / G::WN, wn = warp % G::WN;
-    constexpr int TN = OUT == SWIGLU ? BN / 2 : BN;
-    const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, BM, TN, group);
-    const int m0 = at.x, n0 = at.y;
-    float acc[MT][NT][4];
-    if (!Mainloop<G, OUT, B1>::run(Operands{codes, xs, w, ws, w2, ws2, M, N, K}, m0, n0, acc)) return;
     if constexpr (!AMAX) tf_common::pdl_launch();
     extern __shared__ __align__(128) unsigned char smem_raw[];
     uint32_t* s_max = nullptr;
@@ -453,7 +488,6 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
         }
     if constexpr (AMAX) {
         asm volatile("bar.sync 1, 256;\n" ::: "memory");
-        const int tid = threadIdx.x;
         if (tid < BM && m0 + tid < M) {
             uint32_t m = s_max[tid];
 #pragma unroll
@@ -466,6 +500,24 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
         }
         tf_common::pdl_launch();
     }
+}
+
+// y = bf16(alpha * inv[row] * rows x w^T), or SWIGLU's bf16(silu(gate) * up) as tf_swiglu_rows; K % (64 KS) == 0.
+template <class G, int OUT, bool B1 = false, bool AMAX = false>
+__device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                     const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                     const uint8_t* __restrict__ ws, float alpha, const uint32_t* __restrict__ w2,
+                                     const uint8_t* __restrict__ ws2, float alpha2, __nv_bfloat16* __restrict__ out,
+                                     int M, int N, int K, int group, uint32_t* __restrict__ row_amax = nullptr) {
+    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, MT = G::MT, NT = G::NT;
+    static_assert(OUT != SWIGLU || NT % 2 == 0, "SwiGLU pairs half a warp's fragments with the other half");
+    static_assert(!AMAX || (WM == 1 && OUT == SWIGLU), "AMAX assumes 1xWN SwiGLU tile");
+    constexpr int TN = OUT == SWIGLU ? BN / 2 : BN;
+    const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, BM, TN, group);
+    float acc[MT][NT][4];
+    if (!Mainloop<G, OUT, B1>::run(Operands{codes, xs, w, ws, w2, ws2, M, N, K}, at.x, at.y, acc)) return;
+    const int2 at2 = qmm_frag::tile_of(static_cast<int>(fresh_ctaid()), M, N, BM, TN, group);
+    gemm_epilogue<G, OUT, AMAX>(acc, inv, alpha, alpha2, out, M, N, at2.x, at2.y, row_amax);
 }
 
 __device__ __forceinline__ void load8w(const float* __restrict__ w, float (&v)[8]) {

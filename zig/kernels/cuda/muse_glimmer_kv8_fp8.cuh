@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "muse_glimmer_kv8_gqa.cuh"
+#include "muse_glimmer_kv8_q2.cuh"
 
 namespace tf_mg_kv8 {
 
@@ -105,21 +106,26 @@ __device__ __forceinline__ void bar_arr_256(int id) { asm volatile("bar.arrive %
 __device__ __forceinline__ void bar_syn_256(int id) { asm volatile("bar.sync %0, 256;\n" ::"r"(id) : "memory"); }
 __device__ __forceinline__ void vland_128() { asm volatile("bar.sync 7, 128;\n" ::: "memory"); }
 
-template <bool GATE>
+template <bool GATE, bool Q2 = false, bool Q_FP8 = false>
 __device__ __forceinline__ void
-gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
+gqa_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
                  __nv_bfloat16* __restrict__ out, int p0, int W_, int H_, int HK_, int G_, float scale,
                  const int* __restrict__ PT, long long PS, const __nv_bfloat16* __restrict__ gate = nullptr,
-                 int gate_ld = 0) {
+                 int gate_ld = 0, uint8_t* __restrict__ codes_out = nullptr, uint8_t* __restrict__ scales_out = nullptr,
+                 float g_out = 0.0f) {
     using namespace tf_prefill_attention;
     constexpr int BK = FP8_BK, ROLE = 128;
+    constexpr bool FUSED_GT = GATE && Q2;
     const int row_b = HK_ * D;
     const int tile_b = BK * row_b;
     extern __shared__ uint4 smem[];
     const uint32_t sbase = fp8_smem_u32(smem);
     const int tid = threadIdx.x & 127, hw = tid >> 5, lane = tid & 31, g = lane >> 2, qd = lane & 3, mt = lane >> 3;
     const int groups = G_ / FP8_HEADS, bid = blockIdx.x + gridDim.x * blockIdx.y;
-    const int hy = bid % gridDim.y, rt = bid / gridDim.y;
+    const int max_tiles = (p0 + max(W_, 1) - 1) / BK + 1;
+    const bool hk_first = (max_tiles >= 128 && max_tiles <= 2400);
+    const int hy = hk_first ? ((bid % groups) + groups * (bid / (gridDim.x * groups))) : (bid % gridDim.y);
+    const int rt = hk_first ? ((bid / groups) % gridDim.x) : (bid / gridDim.y);
     const int hk = hy / groups, head = hk * G_ + (hy % groups) * FP8_HEADS + hw;
     const int row0 = (gridDim.x - 1 - rt) * FP8_ROWS, last = min(row0 + FP8_ROWS, W_) - 1;
     const int tiles = (p0 + last) / BK + 1, whole = min(tiles, (p0 + row0) / BK);
@@ -133,17 +139,31 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
     if (threadIdx.x < ROLE) {
         uint32_t qa[2][4][4];
         {
-            const char* qb = reinterpret_cast<const char*>(q + static_cast<int64_t>(head) * D + 4 * qd);
-            const int64_t ld = static_cast<int64_t>(H_) * D * 2;
             const int rows4[4] = {min(rA0, W_ - 1), min(rA1, W_ - 1), min(rB0, W_ - 1), min(rB1, W_ - 1)};
+            if constexpr (Q_FP8) {
+                const uint8_t* qb = reinterpret_cast<const uint8_t*>(q) + static_cast<int64_t>(head) * D + 4 * qd;
+                const int64_t ld = static_cast<int64_t>(H_) * D;
 #pragma unroll
-            for (int m = 0; m < 2; ++m)
+                for (int m = 0; m < 2; ++m)
 #pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    const uint2 w = *reinterpret_cast<const uint2*>(qb + rows4[2 * m + (i >> 3)] * ld + 32 * (i & 7));
-                    qa[m][(i & 7) >> 1][2 * (i & 1) + (i >> 3)] =
-                        pack_e4m3_4_nan_safe(lo16(w.x), hi16(w.x), lo16(w.y), hi16(w.y));
-                }
+                    for (int i = 0; i < 16; ++i) {
+                        qa[m][(i & 7) >> 1][2 * (i & 1) + (i >> 3)] =
+                            *reinterpret_cast<const uint32_t*>(qb + rows4[2 * m + (i >> 3)] * ld + 16 * (i & 7));
+                    }
+            } else {
+                const char* qb =
+                    reinterpret_cast<const char*>(reinterpret_cast<const __nv_bfloat16*>(q) + static_cast<int64_t>(head) * D + 4 * qd);
+                const int64_t ld = static_cast<int64_t>(H_) * D * 2;
+#pragma unroll
+                for (int m = 0; m < 2; ++m)
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        const uint2 w =
+                            *reinterpret_cast<const uint2*>(qb + rows4[2 * m + (i >> 3)] * ld + 32 * (i & 7));
+                        qa[m][(i & 7) >> 1][2 * (i & 1) + (i >> 3)] =
+                            pack_e4m3_4_nan_safe(lo16(w.x), hi16(w.x), lo16(w.y), hi16(w.y));
+                    }
+            }
         }
         const float sq = __fmul_rn(scale, LOG2E);
         constexpr float LOG2_PS = 8.0f;  // exact 2^8 shift keeps P in [0, 256] <= 448; cancels in O / L
@@ -159,16 +179,19 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
             const uint32_t ks_u32 = sbase + static_cast<uint32_t>(slot * FP8_CODES * 16);
             float sf[2][16][4];
             float tm0 = -INFINITY, tm1 = -INFINITY, tm0b = -INFINITY, tm1b = -INFINITY;
+            uint32_t b_cur[4];
+            fp8_ldmatrix4_u32(b_cur, ks_u32 + k_off_base + static_cast<uint32_t>((mt & 1) ^ k_row_sw) * 16u);
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const uint32_t col_off = static_cast<uint32_t>((2 * k + (mt & 1)) ^ k_row_sw) * 16u;
-                uint32_t b_cur[4];
-                fp8_ldmatrix4_u32(b_cur, ks_u32 + k_off_base + col_off);
+                const uint32_t ncol_off = static_cast<uint32_t>((2 * (k + 1) + (mt & 1)) ^ k_row_sw) * 16u;
 #pragma unroll
                 for (int n = 0; n < 16; n += 2) {
                     uint32_t b_nxt[4];
                     if (n + 2 < 16)
                         fp8_ldmatrix4_u32(b_nxt, ks_u32 + k_off_base + static_cast<uint32_t>((n + 2) * 1024) + col_off);
+                    else if (k + 1 < 4)
+                        fp8_ldmatrix4_u32(b_nxt, ks_u32 + k_off_base + ncol_off);
                     if (k == 0) {
                         mma_e4m3_0(sf[0][n], qa[0][0], b_cur[0], b_cur[1]);
                         mma_e4m3_0(sf[0][n + 1], qa[0][0], b_cur[2], b_cur[3]);
@@ -198,7 +221,7 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
                         mma_e4m3(sf[1][n], qa[1][k], b_cur[0], b_cur[1]);
                         mma_e4m3(sf[1][n + 1], qa[1][k], b_cur[2], b_cur[3]);
                     }
-                    if (n + 2 < 16) {
+                    if (n + 2 < 16 || k + 1 < 4) {
                         b_cur[0] = b_nxt[0];
                         b_cur[1] = b_nxt[1];
                         b_cur[2] = b_nxt[2];
@@ -329,6 +352,16 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
             fs0[24] = ll[3];
         }
         __syncthreads();
+        if constexpr (Q2) {
+            __syncthreads();
+            if constexpr (FUSED_GT) {
+                store_q2_smem_gated<32>(reinterpret_cast<const uint2*>(smem), gate, gate_ld, row0, head - hw, W_, H_,
+                                        g_out, codes_out, scales_out);
+            } else {
+                store_q2_smem<32>(reinterpret_cast<const uint2*>(smem), row0, head - hw, W_, H_, g_out, codes_out,
+                                  scales_out);
+            }
+        }
         return;
     }
 
@@ -436,6 +469,10 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
         const int64_t pv = (((t + 1) & 3) < (t & 3)) ? nxt_pg : cur_pg;
         const int64_t pk = (((t + 2) & 3) < (t & 3)) ? nxt_pg : cur_pg;
         const int min_nan_k = regroup(t >= whole);
+        if (t + 1 < tiles) {
+            copy_codes(vc_base, 2, t + 1, pv);
+            commit();
+        }
         bar_syn_256(3 + slot);
         const float* fs = reinterpret_cast<const float*>(smem + FP8_F0 + slot * FP8_FSLOT) + hw * 32 + g;
         const float fa[4] = {fs[0], fs[8], fs[16], fs[24]};
@@ -453,6 +490,12 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
             }
         }
         if (t + 2 < tiles) bar_arr_256(5 + slot);
+        const uint4* vt = smem + FP8_T0 + lane;
+        uint4 b_cur = vt[0];
+        if (t + 2 < tiles) {
+            copy_codes(kc_base, slot, t + 2, pk);
+            commit();
+        }
         if (__any_sync(0xffffffffu, fa[0] != 1.0f || fa[1] != 1.0f)) {
 #pragma unroll
             for (int i = 0; i < 64; ++i)
@@ -463,30 +506,23 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
             for (int i = 0; i < 64; ++i)
                 o[1][i / 8][(i / 4) % 2][i % 4] = __fmul_rn(o[1][i / 8][(i / 4) % 2][i % 4], (i & 3) < 2 ? fa[2] : fa[3]);
         }
-        if (t + 2 < tiles) {
-            copy_codes(kc_base, slot, t + 2, pk);
-            commit();
-        }
-        if (t + 1 < tiles) {
-            copy_codes(vc_base, 2, t + 1, pv);
-            commit();
-        }
-        const uint4* vt = smem + FP8_T0 + lane;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            uint4 b_cur = vt[j * 32];
 #pragma unroll
             for (int c = 0; c < 8; ++c) {
                 uint4 b_nxt;
-                if (c + 1 < 8) b_nxt = vt[(4 * (c + 1) + j) * 32];
+                if (c + 1 < 8)
+                    b_nxt = vt[(4 * (c + 1) + j) * 32];
+                else if (j + 1 < 4)
+                    b_nxt = vt[(j + 1) * 32];
                 mma_e4m3(o[0][c][0], pa[0][j], b_cur.x, b_cur.y);
                 mma_e4m3(o[0][c][1], pa[0][j], b_cur.z, b_cur.w);
                 mma_e4m3(o[1][c][0], pa[1][j], b_cur.x, b_cur.y);
                 mma_e4m3(o[1][c][1], pa[1][j], b_cur.z, b_cur.w);
-                if (c + 1 < 8) b_cur = b_nxt;
+                if (c + 1 < 8 || j + 1 < 4) b_cur = b_nxt;
             }
-            if (j == 1 && t + 2 < tiles) {
-                cp_wait<1>();
+            if (j == 2 && t + 2 < tiles) {
+                cp_wait<0>();
                 bar_arr_256(1 + slot);
             }
         }
@@ -498,7 +534,7 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
             if (nk <= posB0) o[1][0][0][0] = qnan;
             if (nk <= posB1) o[1][0][0][2] = qnan;
         }
-        if (t + 1 < tiles) cp_wait<0>();
+        if (t + 1 < tiles && t + 2 >= tiles) cp_wait<0>();
         if ((t & 3) == 3) {
             cur_pg = nxt_pg;
             nxt_pg = page_of(t + 5);
@@ -509,6 +545,7 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
     const float* fs0 = reinterpret_cast<const float*>(smem + FP8_F0) + hw * 32 + g;
     const float ls[4] = {fs0[0], fs0[8], fs0[16], fs0[24]};
     const int rows4[4] = {rA0, rA1, rB0, rB1};
+    uint2* smem_y = reinterpret_cast<uint2*>(smem);
 #pragma unroll
     for (int m = 0; m < 2; ++m) {
         wht128_out(o[m], qd);
@@ -519,19 +556,32 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
                 const int row_o = rows4[2 * m + r], d = head * D + 16 * c + 4 * qd;
-                const float f = r ? d1 : d0;
                 if (row_o >= W_) continue;
+                const float f = r ? d1 : d0;
                 const float y0 = __fmul_rn(o[m][c][0][2 * r], f), y1 = __fmul_rn(o[m][c][1][2 * r], f);
                 const float y2 = __fmul_rn(o[m][c][0][2 * r + 1], f), y3 = __fmul_rn(o[m][c][1][2 * r + 1], f);
                 uint2 v;
-                if constexpr (GATE) {
+                if constexpr (GATE && !FUSED_GT) {
                     const __nv_bfloat16* gp = gate + static_cast<int64_t>(row_o) * gate_ld + d;
                     v = make_uint2(gqa_gate_pack(y0, y1, gp), gqa_gate_pack(y2, y3, gp + 2));
                 } else {
                     v = make_uint2(pack(y0, y1), pack(y2, y3));
                 }
-                *reinterpret_cast<uint2*>(out + static_cast<int64_t>(row_o) * H_ * D + d) = v;
+                if constexpr (Q2) {
+                    const int r_loc = 16 * m + 8 * r + g;
+                    smem_y[r_loc * Q2_SMEM_STRIDE_U2 + hw * 32 + 4 * c + qd] = v;
+                } else {
+                    *reinterpret_cast<uint2*>(out + static_cast<int64_t>(row_o) * H_ * D + d) = v;
+                }
             }
+    }
+    if constexpr (Q2) {
+        __syncthreads();
+        if constexpr (FUSED_GT) {
+            store_q2_smem_gated<32>(smem_y, gate, gate_ld, row0, head - hw, W_, H_, g_out, codes_out, scales_out);
+        } else {
+            store_q2_smem<32>(smem_y, row0, head - hw, W_, H_, g_out, codes_out, scales_out);
+        }
     }
 }
 

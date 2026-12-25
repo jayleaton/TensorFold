@@ -295,6 +295,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "muse_glimmer", .flags = glue }, // Muse Glimmer 1.5: W4A16 NVFP4 embedding lookup
     .{ .name = "muse_glimmer_kv8", .flags = &.{ "-O3", "--fmad=false" }, .min_sm = 80 }, // Muse Glimmer 1.5: global NoPE i8_wht KV cache
     .{ .name = "muse_glimmer_draft", .flags = &.{"-O3"}, .min_sm = 80 }, // Muse Glimmer 1.5: DFlash-2 block attention and top-16 partials
+    .{ .name = "muse_glimmer_kv8_q2", .flags = &.{ "-O3", "--fmad=false" }, .arch_specific = true, .min_sm = 120 }, // Muse Glimmer 1.5: FP8 WHT prompt attention + direct two-term NVFP4 epilogue (sm_12xa)
     .{ .name = "muse_glimmer_w4a4", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 120 }, // Muse Glimmer 1.5: W4A4 NVFP4 prompt MLP (sm_12xa FP4 mma)
     .{ .name = "muse_glimmer_w4a4_frag", .src = "muse_glimmer_w4a4", .flags = &.{ "-O3", "-DTF_QMM_FRAG=1" }, .arch_specific = true, .min_sm = 120 }, // the same on fragment-order weights
     .{ .name = "drama3_staged_gemv", .flags = glue, .min_sm = 80 },
