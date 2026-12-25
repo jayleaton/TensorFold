@@ -1,33 +1,9 @@
-// Symmetric BM=96 two-term NVFP4 GEMM tiles (Geo96) for Muse Glimmer 1.5 verify (M in 129..192, 2 blocks/SM).
+// Symmetric BM=96 KS=2 two-term NVFP4 GEMM tiles (Geo96Ks2) for Muse Glimmer 1.5 verify (M in 129..192, 1 block/SM).
 #pragma once
 
 #include "muse_glimmer_w4a4_fsk.cuh"
 
 namespace tf_mg4 {
-
-template <int NB>
-struct StageMem96 {
-    uint4 a[2][96][2];
-    uint32_t sa[2][96];
-    uint2 b[NB][1][256];
-    uint32_t sb[NB][1][64];
-};
-
-template <int BN_, int WM_, int WN_, int STAGES_, bool DB_A_, bool EVICT_B_>
-struct Geo96 {
-    static constexpr int BM = 96, BN = BN_, WM = WM_, WN = WN_, STAGES = STAGES_, KS = 1, PAIR = 2;
-    static constexpr bool COPY = true, DB_A = DB_A_, EVICT_B = EVICT_B_;
-    static constexpr int WARPS = WM * WN, THREADS = (WARPS + 1) * 32;
-    static constexpr int MT = BM / WM / 16, NT = BN / WN / 8, NB = BN / 64;
-    using Stage = StageMem96<NB>;
-    static constexpr int BYTES = sizeof(Stage), BAR = STAGES * BYTES;
-    static constexpr int SMEM = BAR + 2 * STAGES * 8;
-    template <int OUT>
-    __device__ static constexpr int frag(int wn, int j) {
-        return OUT != BF16 ? (j < NT / 2 ? wn * (NT / 2) + j : (NB / 2) * 8 + wn * (NT / 2) + j - NT / 2) : wn * NT + j;
-    }
-    static_assert(BYTES == PAIR * BM * 36 + NB * 2304, "StageMem96 matches bulk transfer bytes");
-};
 
 template <int NB>
 struct StageMem96Ks2 {
@@ -37,86 +13,39 @@ struct StageMem96Ks2 {
     uint32_t sb[NB][2][64];
 };
 
-struct Head96_128_Ks2 {
-    static constexpr int BM = 96, BN = 128, WM = 2, WN = 4, STAGES = 4, KS = 2, PAIR = 2;
-    static constexpr int WARPS = WM * WN, THREADS = (WARPS + 1) * 32, MT = 3, NT = 4, NB = 2;
+template <int STAGES_, bool EVICT_B_>
+struct Geo96Ks2 {
+    static constexpr int BM = 96, BN = 128, WM = 2, WN = 4, STAGES = STAGES_, KS = 2, PAIR = 2;
+    static constexpr bool COPY = true, DB_A = true, EVICT_B = EVICT_B_;
+    static constexpr int WARPS = WM * WN, THREADS = (WARPS + 1) * 32;
+    static constexpr int MT = BM / WM / 16, NT = BN / WN / 8, NB = BN / 64;
     using Stage = StageMem96Ks2<NB>;
-    static constexpr int BYTES = sizeof(Stage), BAR = STAGES * BYTES, SMEM = BAR + 2 * STAGES * 8;
+    static constexpr int BYTES = sizeof(Stage), BAR = STAGES * BYTES;
+    static constexpr int SMEM = BAR + 2 * STAGES * 8;
+    template <int OUT>
+    __device__ static constexpr int frag(int wn, int j) {
+        return OUT != BF16 ? (j < NT / 2 ? wn * (NT / 2) + j : (NB / 2) * 8 + wn * (NT / 2) + j - NT / 2) : wn * NT + j;
+    }
     static_assert(BYTES == KS * (PAIR * BM * 36 + NB * 2304), "StageMem96Ks2 matches bulk transfer bytes");
 };
 
-#if TF_QMM_FRAG
-using Geo96Swi = Geo96<128, 2, 4, 4, false, false>;
-#else
-using Geo96Swi = Geo96<128, 1, 8, 4, false, false>;
-#endif
-using Geo96Lm = Geo96<128, 2, 4, 4, true, false>;
-static_assert(Geo96Swi::SMEM == 46144 && Geo96Swi::THREADS == 288);
-static_assert(Geo96Lm::SMEM == 46144 && Geo96Lm::THREADS == 288);
+using Geo96Swi = Geo96Ks2<4, true>;
+using Geo96Lm = Geo96Ks2<4, true>;
+using Head96_128_Ks2 = Geo96Ks2<4, false>;
+static_assert(Geo96Swi::SMEM == 92224 && Geo96Swi::THREADS == 288);
+static_assert(Geo96Lm::SMEM == 92224 && Geo96Lm::THREADS == 288);
 static_assert(Head96_128_Ks2::SMEM == 92224 && Head96_128_Ks2::THREADS == 288);
 
-// Shared TMA producer for BM=96 spanning 128-row A tiles (4 or 8 A pieces + 2*NB B pieces) over [step_beg, step_end).
-template <class G, int OUT>
-__device__ __forceinline__ void producer96(const Operands& o, int m0, int n0, int step_beg, int nsteps, uint32_t base,
-                                           uint32_t full, uint32_t empty) {
-    constexpr int BM = G::BM, STAGES = G::STAGES, NB = G::NB, BYTES = G::BYTES;
-    using Stage = typename G::Stage;
-    const int lane = threadIdx.x & 31, KG = o.K / 64, NBt = (o.N + 63) / 64;
-    const int max_rt = (o.M - 1) >> 7;
-    const int rt0 = min(m0 >> 7, max_rt), rm0 = m0 & 127;
-    const int n0_rows = min(BM, 128 - rm0), n1_rows = BM - n0_rows;
-    const int rt1 = min((m0 >> 7) + 1, max_rt);
-    const int b_off = n1_rows > 0 ? 8 : 4, total_pieces = b_off + 2 * NB;
-    const uint8_t* src = nullptr;
-    uint32_t dst = 0, stride = 0, xfer = 0;
-    uint64_t pol = 0;
-    if (lane < total_pieces) {
-        if (lane < b_off) {
-            const bool p1 = lane >= 4;
-            const int l = p1 ? lane - 4 : lane;
-            const bool is_sa = l >= 2;
-            const int h = l & 1, row_b = is_sa ? 4 : 32, plane_b = is_sa ? 512 : 4096;
-            stride = plane_b * 2;
-            xfer = (p1 ? n1_rows : n0_rows) * row_b;
-            src = (is_sa ? o.xs : o.codes) + static_cast<size_t>(p1 ? rt1 : rt0) * KG * stride +
-                  static_cast<size_t>(h) * plane_b + (p1 ? 0 : static_cast<size_t>(rm0) * row_b);
-            dst = (is_sa ? offsetof(Stage, sa) : offsetof(Stage, a)) + h * (BM * row_b) + (p1 ? n0_rows * row_b : 0);
-            pol = tf_common::l2_evict_last_policy();
-        } else {
-            const int bi = lane - b_off, bt = bi % NB, sc = bi / NB;
-            const bool second = OUT != BF16 && bt >= NB / 2;
-            const int tile = min(n0 / 64 + (OUT != BF16 ? bt % (NB / 2) : bt), NBt - 1);
-            stride = sc ? 256 : 2048;
-            xfer = stride;
-            src = (sc ? (second ? o.ws2 : o.ws) : reinterpret_cast<const uint8_t*>(second ? o.w2 : o.w)) +
-                  static_cast<size_t>(tile) * KG * stride;
-            dst = sc ? offsetof(Stage, sb) + bt * 256 : offsetof(Stage, b) + bt * 2048;
-            pol = G::EVICT_B ? tf_common::l2_evict_first_policy() : l2_evict_normal();
-        }
-    }
-    for (int step = 0; step < nsteps; ++step) {
-        const int s = step % STAGES;
-        if (step >= STAGES) mbar_wait(empty + s * 8, (step / STAGES - 1) & 1);
-        const uint32_t bar = full + s * 8;
-        if (lane == 0) mbar_expect(bar, BYTES);
-        __syncwarp();
-        if (lane < total_pieces)
-            bulk(base + s * BYTES + dst, src + static_cast<size_t>(step_beg + step) * stride, xfer, bar, pol);
-    }
-    for (int step = nsteps > STAGES ? nsteps - STAGES : 0; step < nsteps; ++step)
-        mbar_wait(full + (step % STAGES) * 8, (step / STAGES) & 1);
-}
-
-// Two-term BM=96 mainloop over K-steps [0, K/64); spans 128-row A tiles via 4 or 8 TMA pieces; false on COPY warp.
+// Two-term BM=96 KS=2 mainloop over K-steps [0, K/128); spans 128-row A tiles via 8 or 16 TMA pieces; false on COPY.
 template <class G, int OUT, bool B1 = false>
-__device__ __forceinline__ bool mainloop96(const Operands& o, int m0, int n0, float (&acc)[G::MT][G::NT][4]) {
-    constexpr int BM = G::BM, STAGES = G::STAGES, PAIR = G::PAIR;
+__device__ __forceinline__ bool mainloop96_ks2(const Operands& o, int m0, int n0, float (&acc)[G::MT][G::NT][4]) {
+    constexpr int BM = G::BM, STAGES = G::STAGES, PAIR = G::PAIR, NB = G::NB, BYTES = G::BYTES;
     constexpr int MT = G::MT, NT = G::NT, WM = G::WM, WN = G::WN;
     using Stage = typename G::Stage;
     extern __shared__ __align__(128) unsigned char smem_raw[];
     Stage* st = reinterpret_cast<Stage*>(smem_raw);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
-    const int wm = warp / WN, wn = warp % WN, KG = o.K / 64;
+    const int wm = warp / WN, wn = warp % WN, KG = o.K / 64, nsteps = KG / 2, NBt = (o.N + 63) / 64;
 #if !TF_QMM_FRAG
     const uint32_t sel = 0x6420u + (t >> 1) * 0x1111u;
     const int sh = 4 * (t & 1);
@@ -135,7 +64,51 @@ __device__ __forceinline__ bool mainloop96(const Operands& o, int m0, int n0, fl
     tf_common::pdl_wait();
 
     if (warp == G::WARPS) {
-        producer96<G, OUT>(o, m0, n0, 0, KG, base, full, empty);
+        const int max_rt = (o.M - 1) >> 7;
+        const int rt0 = min(m0 >> 7, max_rt), rm0 = m0 & 127;
+        const int n0_rows = min(BM, 128 - rm0), n1_rows = BM - n0_rows;
+        const int rt1 = min((m0 >> 7) + 1, max_rt);
+        const int b_off = n1_rows > 0 ? 16 : 8, total_pieces = b_off + 2 * NB;
+        const uint8_t* src = nullptr;
+        uint32_t dst = 0, stride = 0, xfer = 0;
+        uint64_t pol = 0;
+        if (lane < total_pieces) {
+            if (lane < b_off) {
+                const bool p1 = lane >= 8;
+                const int l = p1 ? lane - 8 : lane;
+                const bool is_sa = l >= 4;
+                const int idx = is_sa ? l - 4 : l, kk = idx >> 1, h = idx & 1;
+                const int row_b = is_sa ? 4 : 32, plane_b = is_sa ? 512 : 4096;
+                stride = plane_b * 4;
+                xfer = (p1 ? n1_rows : n0_rows) * row_b;
+                src = (is_sa ? o.xs : o.codes) + static_cast<size_t>(p1 ? rt1 : rt0) * KG * (plane_b * 2) +
+                      static_cast<size_t>(kk * 2 + h) * plane_b + (p1 ? 0 : static_cast<size_t>(rm0) * row_b);
+                dst = (is_sa ? offsetof(Stage, sa) : offsetof(Stage, a)) + idx * (BM * row_b) +
+                      (p1 ? n0_rows * row_b : 0);
+                pol = tf_common::l2_evict_last_policy();
+            } else {
+                const int bi = lane - b_off, bt = bi % NB, sc = bi / NB;
+                const bool second = OUT != BF16 && bt >= NB / 2;
+                const int tile = min(n0 / 64 + (OUT != BF16 ? bt % (NB / 2) : bt), NBt - 1);
+                stride = sc ? 512 : 4096;
+                xfer = stride;
+                src = (sc ? (second ? o.ws2 : o.ws) : reinterpret_cast<const uint8_t*>(second ? o.w2 : o.w)) +
+                      static_cast<size_t>(tile) * KG * (sc ? 256 : 2048);
+                dst = sc ? offsetof(Stage, sb) + bt * 512 : offsetof(Stage, b) + bt * 4096;
+                pol = G::EVICT_B ? tf_common::l2_evict_first_policy() : l2_evict_normal();
+            }
+        }
+        for (int step = 0; step < nsteps; ++step) {
+            const int s = step % STAGES;
+            if (step >= STAGES) mbar_wait(empty + s * 8, (step / STAGES - 1) & 1);
+            const uint32_t bar = full + s * 8;
+            if (lane == 0) mbar_expect(bar, BYTES);
+            __syncwarp();
+            if (lane < total_pieces)
+                bulk(base + s * BYTES + dst, src + static_cast<size_t>(step) * stride, xfer, bar, pol);
+        }
+        for (int step = nsteps > STAGES ? nsteps - STAGES : 0; step < nsteps; ++step)
+            mbar_wait(full + (step % STAGES) * 8, (step / STAGES) & 1);
         return false;
     }
 
@@ -146,52 +119,40 @@ __device__ __forceinline__ bool mainloop96(const Operands& o, int m0, int n0, fl
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
 
-    for (int step = 0; step < KG; ++step) {
+    for (int step = 0; step < nsteps; ++step) {
         const int s = step % STAGES;
         mbar_wait(full + s * 8, (step / STAGES) & 1);
         const Stage& p = st[s];
-        uint2 b[NT];
-        uint32_t sb[NT];
 #pragma unroll
-        for (int j = 0; j < NT; ++j) {
-            const int nt = G::template frag<OUT>(wn, j);
+        for (int u = 0; u < 2; ++u) {
+            uint2 b[NT];
+            uint32_t sb[NT];
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                const int nt = G::template frag<OUT>(wn, j);
 #if TF_QMM_FRAG
-            b[j] = p.b[nt >> 3][0][(nt & 7) * 32 + g * 4 + t];
+                b[j] = p.b[nt >> 3][u][(nt & 7) * 32 + g * 4 + t];
 #else
-            b[j] = B1 ? frag_b1(&p.b[nt >> 3][0][(nt & 7) * 32], g, t)
-                      : frag_b2(&p.b[nt >> 3][0][(nt & 7) * 32], g, sel, sh);
+                b[j] = B1 ? frag_b1(&p.b[nt >> 3][u][(nt & 7) * 32], g, t)
+                          : frag_b2(&p.b[nt >> 3][u][(nt & 7) * 32], g, sel, sh);
 #endif
-            sb[j] = p.sb[nt >> 3][0][(nt & 7) * 8 + g];
-        }
-        if constexpr (G::DB_A) {
+                sb[j] = p.sb[nt >> 3][u][(nt & 7) * 8 + g];
+            }
             uint32_t a[2][4], sa[2];
             const int r0_0 = wm * (BM / WM), r_0 = r0_0 + lrow;
-            qmm_frag::ldmatrix4(a[0], &p.a[0][r_0][mma4::chunk<mma4::A4>(r_0, lchunk)]);
-            sa[0] = p.sa[0][r0_0 + g + (t & 1) * 8];
+            qmm_frag::ldmatrix4(a[0], &p.a[u][0][r_0][mma4::chunk<mma4::A4>(r_0, lchunk)]);
+            sa[0] = p.sa[u][0][r0_0 + g + (t & 1) * 8];
 #pragma unroll
             for (int idx = 0; idx < MT * PAIR; ++idx) {
                 const int i = idx / PAIR, cur = idx & 1;
                 if (idx + 1 < MT * PAIR) {
                     const int ni = (idx + 1) / PAIR, nh = (idx + 1) % PAIR, nxt = cur ^ 1;
                     const int nr0 = wm * (BM / WM) + ni * 16, nr = nr0 + lrow;
-                    qmm_frag::ldmatrix4(a[nxt], &p.a[nh][nr][mma4::chunk<mma4::A4>(nr, lchunk)]);
-                    sa[nxt] = p.sa[nh][nr0 + g + (t & 1) * 8];
+                    qmm_frag::ldmatrix4(a[nxt], &p.a[u][nh][nr][mma4::chunk<mma4::A4>(nr, lchunk)]);
+                    sa[nxt] = p.sa[u][nh][nr0 + g + (t & 1) * 8];
                 }
 #pragma unroll
                 for (int j = 0; j < NT; ++j) mma4::mma_fp4(acc[i][j], a[cur], b[j].x, b[j].y, sa[cur], sb[j]);
-            }
-        } else {
-#pragma unroll
-            for (int i = 0; i < MT; ++i) {
-                const int r0 = wm * (BM / WM) + i * 16, r = r0 + lrow;
-#pragma unroll
-                for (int h = 0; h < PAIR; ++h) {
-                    uint32_t a[4];
-                    qmm_frag::ldmatrix4(a, &p.a[h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
-                    const uint32_t sa = p.sa[h][r0 + g + (t & 1) * 8];
-#pragma unroll
-                    for (int j = 0; j < NT; ++j) mma4::mma_fp4(acc[i][j], a, b[j].x, b[j].y, sa, sb[j]);
-                }
             }
         }
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -201,7 +162,7 @@ __device__ __forceinline__ bool mainloop96(const Operands& o, int m0, int n0, fl
     return true;
 }
 
-// Fused gate|up + SwiGLU + two-term NVFP4 quant on Geo96Swi (BM=96, 2 blocks/SM); bit-exact across M.
+// Fused gate|up + SwiGLU + two-term NVFP4 quant on Geo96Swi (BM=96, KS=2, 1 block/SM); bit-exact across M.
 template <bool B1 = false>
 __device__ __forceinline__ void gemm2_swiglu_d96_q2(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
                                                     const float* __restrict__ inv, const uint32_t* __restrict__ w,
@@ -217,7 +178,7 @@ __device__ __forceinline__ void gemm2_swiglu_d96_q2(const uint8_t* __restrict__ 
     const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, BM, 64, group);
     const int m0 = at.x, n0 = at.y;
     float acc[MT][NT][4];
-    if (!mainloop96<G, SWIGLU, B1>(Operands{codes, xs, w, ws, w2, ws2, M, N, K}, m0, n0, acc)) return;
+    if (!mainloop96_ks2<G, SWIGLU, B1>(Operands{codes, xs, w, ws, w2, ws2, M, N, K}, m0, n0, acc)) return;
     extern __shared__ __align__(128) unsigned char smem_raw[];
     asm volatile("bar.sync 1, 256;\n" ::: "memory");
     __nv_bfloat16* s_y = reinterpret_cast<__nv_bfloat16*>(smem_raw);
@@ -268,7 +229,7 @@ __device__ __forceinline__ void gemm2_swiglu_d96_q2(const uint8_t* __restrict__ 
     tf_common::pdl_launch();
 }
 
-// Fused Geo96Lm lm_head + softcap(cap) + per-tile argmax (2 blocks/SM, bit-exact to gemm2_argmax_sc).
+// Fused Geo96Lm lm_head + softcap(cap) + per-tile argmax (KS=2, 1 block/SM, bit-exact to gemm2_argmax_sc).
 template <bool B1 = false>
 __device__ __forceinline__ void gemm2_argmax_sc_d96(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
                                                     const float* __restrict__ inv, const uint32_t* __restrict__ w,
@@ -281,13 +242,13 @@ __device__ __forceinline__ void gemm2_argmax_sc_d96(const uint8_t* __restrict__ 
         const int rows_t0 = (M + G::BM - 1) / G::BM;
         const int m0_init = (blockIdx.x % rows_t0) * G::BM;
         const int n0_init = (blockIdx.x / rows_t0) * G::BN;
-        if (!mainloop96<G, BF16, B1>(Operands{codes, xs, w, ws, nullptr, nullptr, M, N, K}, m0_init, n0_init, acc))
+        if (!mainloop96_ks2<G, BF16, B1>(Operands{codes, xs, w, ws, nullptr, nullptr, M, N, K}, m0_init, n0_init, acc))
             return;
     }
     argmax_sc_epilogue<G>(acc, inv, alpha, cap, tp, M, N);
 }
 
-// Batch-invariant 2-zone FSK per-head (128-col) two-term NVFP4 GEMM on Head96_128_Ks2 (KS=2, 1 stage = 1 full head).
+// Batch-invariant 2-zone FSK per-head (128-col) two-term NVFP4 GEMM on Head96_128_Ks2 (1 stage = 1 full head).
 template <bool B1 = false>
 __device__ __forceinline__ void gemm2_head128_96_fsk(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
                                                      const float* __restrict__ inv_head, const uint32_t* __restrict__ w,
@@ -299,7 +260,7 @@ __device__ __forceinline__ void gemm2_head128_96_fsk(const uint8_t* __restrict__
     constexpr int WM = G::WM, WN = G::WN, WARPS = G::WARPS, BYTES = G::BYTES;
     using Stage = typename G::Stage;
     const int rows_t = (M + BM - 1) / BM;
-    const int grp = blockIdx.x / rows_t, rt_blk = blockIdx.x % rows_t, m0 = rt_blk * BM;
+    const int grp = blockIdx.x / rows_t, m0 = (blockIdx.x % rows_t) * BM;
     const int KG = K / 64, NBt = (N + 63) / 64, n_heads = K / 128;
     const int c0 = z_col / BN, c1 = (N - z_col + BN - 1) / BN;
     const bool is_split = grp >= c0;
@@ -363,7 +324,8 @@ __device__ __forceinline__ void gemm2_head128_96_fsk(const uint8_t* __restrict__
                 const int tile = min(n0 / 64 + bt, NBt - 1);
                 stride = sc ? 512 : 4096;
                 xfer = stride;
-                src = (sc ? ws : reinterpret_cast<const uint8_t*>(w)) + static_cast<size_t>(tile) * KG * (sc ? 256 : 2048);
+                src = (sc ? ws : reinterpret_cast<const uint8_t*>(w)) +
+                      static_cast<size_t>(tile) * KG * (sc ? 256 : 2048);
                 dst = sc ? offsetof(Stage, sb) + bt * 512 : offsetof(Stage, b) + bt * 4096;
                 pol = l2_evict_normal();
             }

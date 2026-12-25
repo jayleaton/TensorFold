@@ -107,7 +107,7 @@ pub const W4a4 = struct {
     /// Decode and verify tiles for 1 to 256 rows: the same bits as Pair2 and Narrow2.
     pub const smem2_d16: u32 = shared2BM(16, 4, 2, 2);
     pub const smem2_d64: u32 = shared2BM(64, 5, 1, 2);
-    pub const smem2_d96: u32 = shared2BM(96, 4, 1, 2);
+    pub const smem2_d96: u32 = shared2BM(96, 4, 2, 2);
     pub const smem2_d192_n192: u32 = shared2BM(192, 4, 1, 3);
     pub const smem2_d256: u32 = shared2BM(256, 4, 1, 2);
     pub const smem2_d16n: u32 = shared2BM(16, 4, 2, 1);
@@ -229,10 +229,7 @@ pub const W4a4 = struct {
         if (rows == 0) return;
         const pdl = rows <= 256;
         var qa: Args = .{};
-        qa.add(att);
-        qa.add(gate);
-        qa.add(int(gate_ld));
-        qa.add(int(w.k));
+        qa.add(att); qa.add(gate); qa.add(int(gate_ld)); qa.add(int(w.k));
         for ([_]u64{ codes, sf, inv_head }) |v| qa.add(v);
         const head_blocks = (w.k / 128 + 7) / 8;
         try goDep(q.gate_quant2_head128, s, .{ rows, head_blocks, 1 }, 256, 0, &qa, pdl);
@@ -259,16 +256,11 @@ pub const W4a4 = struct {
                 const o_ptr = out + r0 * w.n * 2;
                 var ga: Args = .{};
                 for ([_]u64{ c_ptr, s_ptr, ih_ptr, w.codes, w.scales }) |v| ga.add(v);
-                ga.add(w.scale);
-                ga.add(o_ptr);
-                ga.add(partials);
+                ga.add(w.scale); ga.add(o_ptr); ga.add(partials);
                 for ([_]usize{ n, w.n, w.k, z_col, splits }) |v| ga.add(int(v));
                 try goDep(f, s, .{ rows_t * (c0 + c1 * splits), 1, 1 }, thr, sm, &ga, true);
                 var fa: Args = .{};
-                fa.add(partials);
-                fa.add(@as(u64, 0));
-                fa.add(w.scale);
-                fa.add(o_ptr);
+                fa.add(partials); fa.add(@as(u64, 0)); fa.add(w.scale); fa.add(o_ptr);
                 for ([_]usize{ n, w.n, z_col, splits }) |v| fa.add(int(v));
                 try goDep(q.fixup_fsk, s, .{ (n * (split_w / 2) + 255) / 256, 1, 1 }, 256, 0, &fa, true);
             }
@@ -357,7 +349,7 @@ pub const W4a4 = struct {
     /// Fused lm_head + softcap + argmax on pre-quantized two-term rows into Pick[rows].
     pub fn rows2ArgmaxSoftcapPre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, cap: f32, scratch_tp: u64, picks: u64, rows: usize) !void {
         if (rows == 0) return;
-        const use_d96 = rows > 128 and rows <= 192;
+        const use_d96 = rows > 128 and rows <= 192 and w.k % 128 == 0;
         const bm_t: usize = if (use_d96) 96 else bm;
         const rows_t = (rows + bm_t - 1) / bm_t;
         const n_tiles = (w.n + 127) / 128;
@@ -443,7 +435,7 @@ pub const W4a4 = struct {
     pub fn gateUp2RowsQ2(q: *const W4a4, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, g_out: f32, codes_out: u64, sf_out: u64, rows: usize) !void {
         const use_d16 = rows <= 16 and gate.k % 128 == 0;
         const use_d64 = !use_d16 and rows <= 128;
-        const use_d96 = rows > 128 and rows <= 192;
+        const use_d96 = rows > 128 and rows <= 192 and gate.k % 128 == 0;
         const bm_t: usize = if (use_d16) 16 else if (use_d64) 64 else if (use_d96) 96 else bm;
         const rows_t = (rows + bm_t - 1) / bm_t;
         var a: Args = .{};

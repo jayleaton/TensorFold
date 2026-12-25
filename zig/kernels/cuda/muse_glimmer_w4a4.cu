@@ -357,7 +357,7 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
 TF_MG4_SWI_Q2(tf_mg4_gemm2_swiglu_q2, Pair2, 2)
 TF_MG4_SWI_Q2(tf_mg4_gemm2_swiglu_d64_q2, Dec2Swi64, 2)
 TF_MG4_SWI_Q2(tf_mg4_gemm2_swiglu_d16_q2, Dec2Swi16, 1)
-extern "C" __global__ void __launch_bounds__(tf_mg4::Geo96Swi::THREADS, 2)
+extern "C" __global__ void __launch_bounds__(tf_mg4::Geo96Swi::THREADS, 1)
     tf_mg4_gemm2_swiglu_d96_q2(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
                                const float* __restrict__ inv, const uint32_t* __restrict__ w,
                                const uint8_t* __restrict__ ws, float alpha, const uint32_t* __restrict__ w2,
@@ -442,7 +442,7 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
                            tf_mg4::TilePick* __restrict__ tp, int M, int N, int K, int group) {
     tf_mg4::gemm2_argmax_sc(codes, xs, inv, w, ws, alpha, cap, tp, M, N, K, group);
 }
-extern "C" __global__ void __launch_bounds__(tf_mg4::Geo96Lm::THREADS, 2)
+extern "C" __global__ void __launch_bounds__(tf_mg4::Geo96Lm::THREADS, 1)
     tf_mg4_gemm2_argmax_sc_d96(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
                                const float* __restrict__ inv, const uint32_t* __restrict__ w,
                                const uint8_t* __restrict__ ws, float alpha, float cap,

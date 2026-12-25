@@ -13,7 +13,7 @@ pub const Kind = enum { d16, d64, d96, pair2 };
 
 fn bmOf(k: Kind) usize { return switch (k) { .d16 => 16, .d64 => 64, .d96 => 96, .pair2 => 128 }; }
 fn thrOf(k: Kind) u32 { return switch (k) { .d16 => 128, .d64 => 256, .d96, .pair2 => 288 }; }
-fn smemOf(k: Kind) u32 { return switch (k) { .d16, .d96 => 46144, .d64 => 46160, .pair2 => 41520 }; }
+fn smemOf(k: Kind) u32 { return switch (k) { .d16 => 46144, .d64 => 46160, .d96 => 92224, .pair2 => 41520 }; }
 fn symOf(k: Kind) [:0]const u8 {
     return switch (k) {
         .d16 => "tf_mg4_gemm2_swiglu_d16_q2",

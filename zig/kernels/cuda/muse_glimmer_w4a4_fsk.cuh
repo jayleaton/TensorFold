@@ -97,7 +97,8 @@ __device__ __forceinline__ bool mainloop_range(const Operands& o, int m0, int n0
             xfer = KS * stride;
             src = (sc ? ws : reinterpret_cast<const uint8_t*>(w)) + static_cast<size_t>(tile) * KG * stride;
             dst = sc ? offsetof(Stage, sb) + bt * KS * 256 : offsetof(Stage, b) + bt * KS * 2048;
-            pol = G::EVICT_B ? tf_common::l2_evict_first_policy() : l2_evict_normal();
+            const bool asym = CAN_HALF && ((o.M & 127) > 0 && (o.M & 127) <= 64);
+            pol = (G::EVICT_B || asym) ? tf_common::l2_evict_first_policy() : l2_evict_normal();
         } else if constexpr (CAN_HALF && PAIR == 2) {
             const bool is_sa = (lane == PIECES + 1);
             stride = is_sa ? 1024 : 8192;
