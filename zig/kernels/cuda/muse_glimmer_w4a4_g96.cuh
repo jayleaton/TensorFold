@@ -231,21 +231,24 @@ __device__ __forceinline__ void gemm2_swiglu_d96_q2(const uint8_t* __restrict__ 
             }
         }
     asm volatile("bar.sync 1, 256;\n" ::: "memory");
+    const int kg2 = N / 32;
     for (int b = threadIdx.x; b < BM * 4; b += C_THR) {
-        const int r_loc = b >> 2, q = b & 3;
-        const int row = m0 + r_loc, blk = (n0 >> 4) + q;
-        if (row < M && blk * 16 < N) {
-            const uint4* src = reinterpret_cast<const uint4*>(s_y + r_loc * LD + q * 16);
+        const int r_loc = b >> 2, c = b & 3;
+        const int row = m0 + r_loc, blk = (n0 >> 4) + c;
+        const bool act = row < M && blk * 16 < N;
+        uint2 hi = make_uint2(0, 0), lo = make_uint2(0, 0);
+        uint32_t sf_hi = 0, sf_lo = 0;
+        if (act) {
+            const uint4* src = reinterpret_cast<const uint4*>(s_y + r_loc * LD + c * 16);
             float f[16];
             unpack8(src[0], *reinterpret_cast<float(*)[8]>(f));
             unpack8(src[1], *reinterpret_cast<float(*)[8]>(f + 8));
-            uint2 hi, lo;
-            const uint32_t sf_hi = block4f<true>(f, g_out, hi);
-            const uint32_t sf_lo = block4f<false>(f, g_out, lo);
-            const int at2 = (blk >> 2) * 8 + (blk & 3);
-            put(codes_out, scales_out, row, at2, 2 * N, hi, sf_hi);
-            put(codes_out, scales_out, row, at2 + 4, 2 * N, lo, sf_lo);
+            sf_hi = block4f<true>(f, g_out, hi);
+            sf_lo = block4f<false>(f, g_out, lo);
         }
+        const int g2 = (blk >> 2) * 2;
+        put_coal(codes_out, scales_out, row, g2, c, kg2, hi, sf_hi, act);
+        put_coal(codes_out, scales_out, row, g2 + 1, c, kg2, lo, sf_lo, act);
     }
     tf_common::pdl_launch();
 }
@@ -419,6 +422,40 @@ __device__ __forceinline__ void gemm2_head128_96_fsk(const uint8_t* __restrict__
         }
     }
     tf_common::pdl_launch();
+}
+
+using Dec2Out192N192 = Geo<192, 192, 2, 8, 4, 1, 2, false, true, true>;
+static_assert(Dec2Out192N192::SMEM == 83008 && Dec2Out192N192::THREADS == 512);
+
+// Single-wave 192x192 two-term BF16 GEMM (M <= 192, 512 threads, 0 spills); bit-exact to Narrow2 and Pair2.
+template <bool B1 = false>
+__device__ __forceinline__ void gemm2_d192_n192(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                                const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                                const uint8_t* __restrict__ ws, float alpha,
+                                                __nv_bfloat16* __restrict__ out, int M, int N, int K) {
+    using G = Dec2Out192N192;
+    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, WN = G::WN, MT = G::MT, NT = G::NT;
+    const int n0 = blockIdx.x * BN;
+    float acc[MT][NT][4];
+    if (!mainloop_range<G, B1>(Operands{codes, xs, w, ws, nullptr, nullptr, M, N, K}, 0, n0, 0, K / 64, acc)) return;
+    tf_common::pdl_launch();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const int wm = warp / WN, wn = warp % WN;
+#pragma unroll
+    for (int i = 0; i < MT; ++i)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int row = wm * (BM / WM) + i * 16 + g + h * 8;
+            if (row >= M) continue;
+            const float iv = inv ? inv[row] : 1.0f;
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                const int col = n0 + G::template frag<BF16>(wn, j) * 8 + t * 2;
+                if (col >= N) continue;
+                *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(row) * N + col) =
+                    __floats2bfloat162_rn(acc[i][j][2 * h] * alpha * iv, acc[i][j][2 * h + 1] * alpha * iv);
+            }
+        }
 }
 
 }  // namespace tf_mg4

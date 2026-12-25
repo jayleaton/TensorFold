@@ -212,6 +212,13 @@ TF_MG4_DEC2(tf_mg4_gemm2_d64, Dec2Out64, BF16)
 extern "C" __global__ void __launch_bounds__(tf_mg4::Dec2Out64W::THREADS, 2) tf_mg4_gemm2_d64w(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Dec2Out64W, tf_mg4::BF16>(TF_MG4_PASS);
 }
+extern "C" __global__ void __launch_bounds__(tf_mg4::Dec2Out192N192::THREADS, 1) tf_mg4_gemm2_d192_n192(TF_MG4_ARGS) {
+    (void)w2;
+    (void)ws2;
+    (void)alpha2;
+    (void)group;
+    tf_mg4::gemm2_d192_n192(codes, xs, inv, w, ws, alpha, out, M, N, K);
+}
 
 // Fused sigmoid output gate (when gate != null) + per-head (128-col) two-term NVFP4 quant; 1 warp = 1 head.
 extern "C" __global__ void __launch_bounds__(256)

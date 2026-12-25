@@ -137,7 +137,7 @@ pub const Gemm = struct {
     /// Random codes, scales 2^-3 to 2^2 and alphas, inv on odd row counts; non-finite as `rule`, stress as `stress`.
     pub fn prepare(self: *Gemm, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
         const step: usize = if (paired(self.kind) and !meta.isDecode(self.kind)) 128 else 64;
-        if (shape.rows == 0 or shape.n == 0 or shape.n % step != 0 or shape.k == 0 or shape.k % 128 != 0) return false;
+        if (shape.rows == 0 or (self.kind == .d192_n192 and shape.rows > 192) or shape.n == 0 or shape.n % step != 0 or shape.k == 0 or shape.k % 128 != 0) return false;
         self.free();
         self.rig.reset();
         self.shape = shape;

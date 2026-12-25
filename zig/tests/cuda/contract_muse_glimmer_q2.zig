@@ -9,15 +9,16 @@ const quant = @import("contract_muse_glimmer_quant.zig");
 const c = core.contract.spec;
 const g = core.contract.gates;
 
-pub const Kind = enum { d16, d64, pair2 };
+pub const Kind = enum { d16, d64, d96, pair2 };
 
-fn bmOf(k: Kind) usize { return switch (k) { .d16 => 16, .d64 => 64, .pair2 => 128 }; }
-fn thrOf(k: Kind) u32 { return switch (k) { .d16 => 128, .d64 => 256, .pair2 => 288 }; }
-fn smemOf(k: Kind) u32 { return switch (k) { .d16 => 46144, .d64 => 46160, .pair2 => 41520 }; }
+fn bmOf(k: Kind) usize { return switch (k) { .d16 => 16, .d64 => 64, .d96 => 96, .pair2 => 128 }; }
+fn thrOf(k: Kind) u32 { return switch (k) { .d16 => 128, .d64 => 256, .d96, .pair2 => 288 }; }
+fn smemOf(k: Kind) u32 { return switch (k) { .d16, .d96 => 46144, .d64 => 46160, .pair2 => 41520 }; }
 fn symOf(k: Kind) [:0]const u8 {
     return switch (k) {
         .d16 => "tf_mg4_gemm2_swiglu_d16_q2",
         .d64 => "tf_mg4_gemm2_swiglu_d64_q2",
+        .d96 => "tf_mg4_gemm2_swiglu_d96_q2",
         .pair2 => "tf_mg4_gemm2_swiglu_q2",
     };
 }
@@ -27,6 +28,7 @@ fn noSums(_: c.Shape) usize { return 0; }
 const rule = "bit-equal codes and scales to tf_mg4_gemm2_swiglu + tf_mg4_quant_row2_amax(g = g_out); NaN propagates to 0x7f";
 const d16_served = [_]c.Shape{ .{ .rows = 1, .n = 256, .k = 256 }, .{ .rows = 16, .n = 512, .k = 256 } };
 const d64_served = [_]c.Shape{ .{ .rows = 17, .n = 256, .k = 256 }, .{ .rows = 64, .n = 512, .k = 256 }, .{ .rows = 128, .n = 512, .k = 256 } };
+const d96_served = [_]c.Shape{ .{ .rows = 129, .n = 256, .k = 256 }, .{ .rows = 160, .n = 512, .k = 256 }, .{ .rows = 192, .n = 512, .k = 256 } };
 const p2_served = [_]c.Shape{ .{ .rows = 129, .n = 256, .k = 256 }, .{ .rows = 192, .n = 512, .k = 256 }, .{ .rows = 256, .n = 512, .k = 256 } };
 
 pub const SwigluQ2Case = struct {
@@ -58,9 +60,10 @@ pub const SwigluQ2Case = struct {
     const vt = g.hooks(SwigluQ2Case);
 
     pub fn kernel(self: *SwigluQ2Case) g.Kernel {
-        const names = [3][2][]const u8{
+        const names = [4][2][]const u8{
             .{ "cuda muse_glimmer tf_mg4_gemm2_swiglu_d16_q2 (fused SwiGLU + q2 16x64)", "control: muse_glimmer tf_mg4_gemm2_swiglu_d16_q2 wrong g_out" },
             .{ "cuda muse_glimmer tf_mg4_gemm2_swiglu_d64_q2 (fused SwiGLU + q2 64x64)", "control: muse_glimmer tf_mg4_gemm2_swiglu_d64_q2 wrong g_out" },
+            .{ "cuda muse_glimmer tf_mg4_gemm2_swiglu_d96_q2 (fused SwiGLU + q2 96x64)", "control: muse_glimmer tf_mg4_gemm2_swiglu_d96_q2 wrong g_out" },
             .{ "cuda muse_glimmer tf_mg4_gemm2_swiglu_q2 (fused SwiGLU + q2 Pair2)", "control: muse_glimmer tf_mg4_gemm2_swiglu_q2 wrong g_out" },
         };
         return .{
@@ -71,7 +74,7 @@ pub const SwigluQ2Case = struct {
                 .out = .raw,
                 .nan = .{ .stated = rule },
                 .tiles = .{ .{ .size = bmOf(self.kind) }, .{ .size = 64, .step = 64, .min = 64 }, .{ .size = 128, .step = 128, .min = 128 } },
-                .served = switch (self.kind) { .d16 => &d16_served, .d64 => &d64_served, .pair2 => &p2_served },
+                .served = switch (self.kind) { .d16 => &d16_served, .d64 => &d64_served, .d96 => &d96_served, .pair2 => &p2_served },
             },
             .ctx = self,
             .vt = &vt,
@@ -257,7 +260,7 @@ pub const SwigluQ2Case = struct {
 pub const Set = struct {
     mod: ?cuda.Module = null,
     pack: ?cuda.modelopt.Packer = null,
-    cases: [6]SwigluQ2Case = undefined,
+    cases: [8]SwigluQ2Case = undefined,
     used: bool = false,
 
     pub fn add(self: *Set, gpu: tc.Gpu, s: cuda.Stream, kernels: *std.ArrayList(g.Kernel)) !void {

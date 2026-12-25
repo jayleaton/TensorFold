@@ -57,6 +57,7 @@ pub const W4a4 = struct {
     gemm2_d16: Function,
     gemm2_d64: Function,
     gemm2_d64w: Function,
+    gemm2_d192_n192: Function,
     gate_quant2_head128: Function,
     gemm2_head128_s3: Function,
     gemm2_head128_s4: Function,
@@ -67,7 +68,6 @@ pub const W4a4 = struct {
     gemm2_head128_192_fsk: Function,
     gemm2_d16_fsk: Function,
     gemm2_d64_fsk: Function,
-    gemm2_d192_fsk: Function,
     gemm2_fsk: Function,
     fixup_fsk: Function,
     gemm2_argmax_sc: Function,
@@ -81,7 +81,6 @@ pub const W4a4 = struct {
     pub const bm = 128;
     pub const threads = 256;
     pub const threads2 = 288;
-    const threads192 = 416;
     /// Row tiles a band of the raster, so a wave of tiles shares its weight and row loads in L2.
     pub const band = 8;
     /// Down takes 192-column tiles up to this many row tiles, where they fill the waves better than 256.
@@ -109,7 +108,7 @@ pub const W4a4 = struct {
     pub const smem2_d16: u32 = shared2BM(16, 4, 2, 2);
     pub const smem2_d64: u32 = shared2BM(64, 5, 1, 2);
     pub const smem2_d96: u32 = shared2BM(96, 4, 1, 2);
-    pub const smem2_d192: u32 = shared2BM(192, 5, 1, 2);
+    pub const smem2_d192_n192: u32 = shared2BM(192, 4, 1, 3);
     pub const smem2_d256: u32 = shared2BM(256, 4, 1, 2);
     pub const smem2_d16n: u32 = shared2BM(16, 4, 2, 1);
     pub const smem2_d64n: u32 = shared2BM(64, 4, 1, 1);
@@ -166,6 +165,7 @@ pub const W4a4 = struct {
             .gemm2_d16 = try mod.function("tf_mg4_gemm2_d16"),
             .gemm2_d64 = try mod.function("tf_mg4_gemm2_d64"),
             .gemm2_d64w = try mod.function("tf_mg4_gemm2_d64w"),
+            .gemm2_d192_n192 = try mod.function("tf_mg4_gemm2_d192_n192"),
             .gate_quant2_head128 = try mod.function("tf_mg4_gate_quant2_head128"),
             .gemm2_head128_s3 = try mod.function("tf_mg4_gemm2_head128_s3"),
             .gemm2_head128_s4 = try mod.function("tf_mg4_gemm2_head128_s4"),
@@ -176,7 +176,6 @@ pub const W4a4 = struct {
             .gemm2_head128_192_fsk = try mod.function("tf_mg4_gemm2_head128_192_fsk"),
             .gemm2_d16_fsk = try mod.function("tf_mg4_gemm2_d16_fsk"),
             .gemm2_d64_fsk = try mod.function("tf_mg4_gemm2_d64_fsk"),
-            .gemm2_d192_fsk = try mod.function("tf_mg4_gemm2_d192_fsk"),
             .gemm2_fsk = try mod.function("tf_mg4_gemm2_fsk"),
             .fixup_fsk = try mod.function("tf_mg4_fixup_fsk"),
             .gemm2_argmax_sc = try mod.function("tf_mg4_gemm2_argmax_sc"),
@@ -197,11 +196,11 @@ pub const W4a4 = struct {
             .{ q.gemm2_swiglu_d64_q2, smem2_d64 }, .{ q.gemm2_swiglu_d96_q2, smem2_d96 },
             .{ q.gemm2_swiglu_d256, smem2_d256 },
             .{ q.gemm2_d16, smem2_d16n }, .{ q.gemm2_d64, smem2_d64n }, .{ q.gemm2_d64w, smem2_d64 },
-            .{ q.gemm2_head128_s3, smem2_h64s3 }, .{ q.gemm2_head128_s4, smem2_h64s4 },
+            .{ q.gemm2_d192_n192, smem2_d192_n192 }, .{ q.gemm2_head128_s3, smem2_h64s3 }, .{ q.gemm2_head128_s4, smem2_h64s4 },
             .{ q.gemm2_head128_n192, smem2_h128n192 }, .{ q.gemm2_head128_64_fsk, smem2_h64_64 },
             .{ q.gemm2_head128_128_fsk, smem2_h128_64 }, .{ q.gemm2_head128_96_fsk, smem2_h96_64 },
             .{ q.gemm2_head128_192_fsk, smem2_h192_64 }, .{ q.gemm2_d16_fsk, smem2_d16n },
-            .{ q.gemm2_d64_fsk, smem2_d64n }, .{ q.gemm2_d192_fsk, smem2_d192 }, .{ q.gemm2_fsk, smem2 },
+            .{ q.gemm2_d64_fsk, smem2_d64n }, .{ q.gemm2_fsk, smem2 },
             .{ q.gemm2_argmax_sc, smem2 }, .{ q.gemm2_argmax_sc_d96, smem2_d96 },
         }) |entry| try entry[0].allowDynamicShared(entry[1]);
         return q;
@@ -301,18 +300,16 @@ pub const W4a4 = struct {
     pub const FskPlan = struct { z_col: usize, splits: usize };
     pub fn fskPlan(w: cuda.qmmf.Weight) ?FskPlan {
         if (w.n == 6656 and w.k == 19968) return .{ .z_col = 6144, .splits = 6 };
-        if (w.n == 8704 and w.k == 6656) return .{ .z_col = 6144, .splits = 2 };
         return null;
     }
 
     fn rows2PreFskChunk(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, partials: u64, rows: usize, pl: FskPlan) !void {
         const pdl = true;
-        const use_d192 = rows > 128 and rows <= 192 and w.n == 8704 and w.k == 6656;
-        const bm_t: usize = if (rows <= 16) 16 else if (rows <= 64) 64 else if (use_d192) 192 else bm;
+        const bm_t: usize = if (rows <= 16) 16 else if (rows <= 64) 64 else bm;
         const bn_t: usize = if (rows <= 64) 64 else 128;
-        const thr: usize = if (rows <= 64) 128 else if (use_d192) threads192 else threads2;
-        const sm: u32 = if (rows <= 16) smem2_d16n else if (rows <= 64) smem2_d64n else if (use_d192) smem2_d192 else smem2;
-        const f = if (rows <= 16) q.gemm2_d16_fsk else if (rows <= 64) q.gemm2_d64_fsk else if (use_d192) q.gemm2_d192_fsk else q.gemm2_fsk;
+        const thr: usize = if (rows <= 64) 128 else threads2;
+        const sm: u32 = if (rows <= 16) smem2_d16n else if (rows <= 64) smem2_d64n else smem2;
+        const f = if (rows <= 16) q.gemm2_d16_fsk else if (rows <= 64) q.gemm2_d64_fsk else q.gemm2_fsk;
         const rows_t = (rows + bm_t - 1) / bm_t;
         const c0 = pl.z_col / bn_t;
         const c1 = (w.n - pl.z_col + bn_t - 1) / bn_t;
@@ -400,6 +397,8 @@ pub const W4a4 = struct {
             try productTile(s, q.gemm2_d64, 64, 128, smem2_d64n, 64, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
         } else if (rows <= 128 and w.n <= 9216) {
             try productTile(s, q.gemm2_narrow, bm, threads, smem2_narrow, 192, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
+        } else if (rows <= 192 and w.n <= 9216) {
+            try productTile(s, q.gemm2_d192_n192, 192, 512, smem2_d192_n192, 192, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
         } else if (rows <= 192 and w.n <= 16384) {
             try productTile(s, q.gemm2_d64w, 64, threads, smem2_d64, 128, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
         } else {

@@ -167,11 +167,10 @@ __device__ __forceinline__ bool mainloop_range(const Operands& o, int m0, int n0
                 sb[j] = p.sb[nt >> 3][u][(nt & 7) * 8 + g];
             }
             if constexpr (BM == 192) {
-                const int wr0 = wm * (BM / WM);
-                const bool in_hi = wr0 >= 128;
-                const int r_base = in_hi ? (wr0 - 128) : wr0;
                 auto load_a = [&](uint32_t (&da)[4], uint32_t& dsa, int i, int h) {
-                    const int r0 = r_base + i * 16, r = r0 + lrow;
+                    const int r_glob = wm * (BM / WM) + i * 16;
+                    const bool in_hi = r_glob >= 128;
+                    const int r0 = in_hi ? (r_glob - 128) : r_glob, r = r0 + lrow;
                     if (in_hi) {
                         qmm_frag::ldmatrix4(da, &p.a1[h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
                         dsa = p.sa1[h][r0 + g + (t & 1) * 8];
