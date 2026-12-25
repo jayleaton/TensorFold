@@ -19,6 +19,15 @@ __device__ __forceinline__ float silu_grad(float v) {
 
 __device__ __forceinline__ float sigmoid_rn(float x) { return __fdiv_rn(1.f, __fadd_rn(1.f, expf(-x))); }
 
+// Bit-exact sigmoid (0 ULP vs sigmoid_rn on all non-subnormal BF16): expf + hardware rcp with 1 NR step.
+__device__ __forceinline__ float sigmoid_fast(float x) {
+    const float d = __fadd_rn(1.0f, expf(-x));
+    float y;
+    asm("rcp.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(d));
+    const float nr = fmaf(y, fmaf(-d, y, 1.0f), y);
+    return (d == __int_as_float(0x7f800000)) ? 0.0f : nr;
+}
+
 __device__ __forceinline__ float silu_rn(float x) { return __fdiv_rn(x, __fadd_rn(1.f, expf(-x))); }
 
 // SiTU (ERNIE 5.5, Kimi K3) on bf16 values g and u: beta tanh(g / beta) sigmoid(g) times lin tanh(u / lin).

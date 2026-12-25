@@ -178,7 +178,7 @@ pub const W4a4 = struct {
         for ([_]u64{ nq, nk, rope_cos, rope_sin, q_out, gate_out, kr, vr }) |v| a.add(v);
         for ([_]usize{ p0, ring_len, rows, h, hk, w.k }) |v| a.add(int(v));
         a.add(eps);
-        a.add(int(@min(rows_t, 12)));
+        a.add(int(@min(rows_t, band)));
         a.add(int(@intFromBool(q_fp8)));
         try goDep(q.gemm2_qkvg_sliding, s, .{ rows_t * (w.n / 128), 1, 1 }, threads2, smem2, &a, false);
     }
@@ -280,7 +280,7 @@ pub const W4a4 = struct {
         a.add(up.scale);
         for ([_]u64{ codes_out, scales_out }) |v| a.add(v);
         a.add(g_out);
-        for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, 16) }) |v| a.add(int(v));
+        for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, band) }) |v| a.add(int(v));
         try goDep(q.gemm2_swiglu_q2, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, threads2, smem2, &a, false);
     }
 

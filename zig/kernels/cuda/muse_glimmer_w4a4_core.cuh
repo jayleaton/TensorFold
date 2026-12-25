@@ -460,7 +460,7 @@ __device__ __forceinline__ void gemm_epilogue(const float (&acc)[G::MT][G::NT][4
                             const float gt = __bfloat162float(__float2bfloat16_rn(acc[i][j][2 * h + e] * alpha * iv));
                             const float u =
                                 __bfloat162float(__float2bfloat16_rn(acc[i][j + NT / 2][2 * h + e] * alpha2 * iv));
-                            v[e] = __fmul_rn(__fmul_rn(gt, tf_common::sigmoid_rn(gt)), u);
+                            v[e] = __fmul_rn(__fmul_rn(gt, tf_common::sigmoid_fast(gt)), u);
                         } else {
                             v[e] = acc[i][j][2 * h + e] * alpha * iv;
                         }

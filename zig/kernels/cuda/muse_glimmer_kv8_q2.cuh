@@ -124,14 +124,14 @@ __device__ __forceinline__ void q2_unpack16_gated(const uint4* ysrc, const uint4
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const float2 yp0 = __bfloat1622float2(yh0[i]), gp0 = __bfloat1622float2(gh0[i]);
-        const __nv_bfloat162 o0 = __floats2bfloat162_rn(__fmul_rn(yp0.x, tf_common::sigmoid_rn(gp0.x)),
-                                                        __fmul_rn(yp0.y, tf_common::sigmoid_rn(gp0.y)));
+        const __nv_bfloat162 o0 = __floats2bfloat162_rn(__fmul_rn(yp0.x, tf_common::sigmoid_fast(gp0.x)),
+                                                        __fmul_rn(yp0.y, tf_common::sigmoid_fast(gp0.y)));
         const float2 p0 = __bfloat1622float2(o0);
         f[2 * i] = p0.x;
         f[2 * i + 1] = p0.y;
         const float2 yp1 = __bfloat1622float2(yh1[i]), gp1 = __bfloat1622float2(gh1[i]);
-        const __nv_bfloat162 o1 = __floats2bfloat162_rn(__fmul_rn(yp1.x, tf_common::sigmoid_rn(gp1.x)),
-                                                        __fmul_rn(yp1.y, tf_common::sigmoid_rn(gp1.y)));
+        const __nv_bfloat162 o1 = __floats2bfloat162_rn(__fmul_rn(yp1.x, tf_common::sigmoid_fast(gp1.x)),
+                                                        __fmul_rn(yp1.y, tf_common::sigmoid_fast(gp1.y)));
         const float2 p1 = __bfloat1622float2(o1);
         f[8 + 2 * i] = p1.x;
         f[8 + 2 * i + 1] = p1.y;

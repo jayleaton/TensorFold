@@ -298,7 +298,7 @@ __device__ __forceinline__ void gemm_swiglu_q2(const uint8_t* __restrict__ codes
                 for (int e = 0; e < 2; ++e) {
                     const float gt = __bfloat162float(__float2bfloat16_rn(acc[i][0][2 * h + e] * alpha * iv));
                     const float u = __bfloat162float(__float2bfloat16_rn(acc[i][1][2 * h + e] * alpha2 * iv));
-                    v[e] = __fmul_rn(__fmul_rn(gt, tf_common::sigmoid_rn(gt)), u);
+                    v[e] = __fmul_rn(__fmul_rn(gt, tf_common::sigmoid_fast(gt)), u);
                 }
                 const __nv_bfloat162 b2 = __floats2bfloat162_rn(v[0], v[1]);
                 out2 = *reinterpret_cast<const uint32_t*>(&b2);

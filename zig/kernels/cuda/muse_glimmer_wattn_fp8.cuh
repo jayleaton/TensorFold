@@ -443,8 +443,8 @@ wattn_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kv_bu
                 auto gate2 = [](float a, float b, uint32_t raw_g) {
                     const float2 of = __bfloat1622float2(__floats2bfloat162_rn(a, b));
                     const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_g));
-                    return pack(__fmul_rn(of.x, tf_common::sigmoid_rn(gf.x)),
-                                __fmul_rn(of.y, tf_common::sigmoid_rn(gf.y)));
+                    return pack(__fmul_rn(of.x, tf_common::sigmoid_fast(gf.x)),
+                                __fmul_rn(of.y, tf_common::sigmoid_fast(gf.y)));
                 };
                 v = make_uint2(gate2(y0, y1, gr.x), gate2(y2, y3, gr.y));
             } else {
