@@ -223,7 +223,7 @@ pub const W4a4 = struct {
         return q.oHead2Sk(s, att, gate, gate_ld, w, codes, sf, inv_head, out, 0, rows);
     }
 
-    /// Per-head 128-col two-term W4A4 o_proj with Fixed-Zone Split-K (z_col=6144, splits=8) when `partials != 0`.
+    /// Per-head 128-col two-term W4A4 o_proj with Fixed-Zone Split-K (z_col=6144, splits=4) when `partials != 0`.
     pub fn oHead2Sk(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: usize, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv_head: u64, out: u64, partials: u64, rows: usize) !void {
         if (rows == 0) return;
         const pdl = rows <= 256;
@@ -247,7 +247,7 @@ pub const W4a4 = struct {
             while (r0 < rows) : (r0 += 256) {
                 const n = @min(256, rows - r0);
                 const bm_t: usize = if (n <= 64) 64 else if (n <= 128) 128 else if (n <= 192) 96 else 128;
-                const thr: usize = if (n <= 64) 128 else if (n <= 128) threads else if (n <= 192) 224 else threads;
+                const thr: usize = if (n <= 64) 128 else if (n <= 128) threads2 else if (n <= 192) 224 else threads2;
                 const sm: u32 = if (n <= 64) smem2_h64_64 else if (n <= 128) smem2_h128_64 else if (n <= 192) smem2_h96_64 else smem2_h128_64;
                 const f = if (n <= 64) q.gemm2_head128_64_fsk else if (n <= 128) q.gemm2_head128_128_fsk else if (n <= 192) q.gemm2_head128_96_fsk else q.gemm2_head128_128_fsk;
                 const rows_t = (n + bm_t - 1) / bm_t;

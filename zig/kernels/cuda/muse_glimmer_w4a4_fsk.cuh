@@ -360,13 +360,20 @@ __device__ __forceinline__ float softcap_raw_thresh(float best_sc, float cap) {
     return cap * atanhf(th_lo) - 0.5f;
 }
 
-// Fused Pair2 GEMM + softcap(cap) + per-tile argmax (1 tanhf/row, raw bf16x2 staged in SMEM for 0 spills).
+#if TF_QMM_FRAG
+using Pair2Lm = Geo<128, 128, 2, 4, 3, 1, 2, true, false, false>;
+#else
+using Pair2Lm = Geo<128, 128, 1, 8, 3, 1, 2, true, false, false>;
+#endif
+static_assert(Pair2Lm::SMEM == Pair2::SMEM && Pair2Lm::THREADS == Pair2::THREADS);
+
+// Fused Pair2Lm GEMM + softcap(cap) + per-tile argmax (1 tanhf/row, raw bf16x2 staged in SMEM for 0 spills).
 template <bool B1 = false>
 __device__ __forceinline__ void gemm2_argmax_sc(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
                                                 const float* __restrict__ inv, const uint32_t* __restrict__ w,
                                                 const uint8_t* __restrict__ ws, float alpha, float cap,
                                                 TilePick* __restrict__ tp, int M, int N, int K, int group) {
-    using G = Pair2;
+    using G = Pair2Lm;
     constexpr int BM = G::BM, BN = G::BN, WM = G::WM, WN = G::WN, MT = G::MT, NT = G::NT;
     (void)group;
     float acc[MT][NT][4];

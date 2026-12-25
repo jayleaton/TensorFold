@@ -58,6 +58,7 @@ pub const Drafter = struct {
     norm_bf16: u64, // bf16 [hidden] (for candidate_selector)
     norm_head_f32: u64, // f32 [hidden] = norm * output_multiplier (for lm_head)
     sel_proj: wts.Proj, // bf16 [256, 6656]
+    sel_proj_raw: u64 = 0, // row-major bf16 [256, 6656] for bf16_mm_sk
     layers: [num_layers]DLayer,
     w_bufs: std.ArrayList(DeviceBuffer) = .empty,
     w_bytes: usize = 0,
@@ -260,6 +261,10 @@ pub const Drafter = struct {
             self.norm_head_f32 = try self.uploadW(std.mem.sliceAsBytes(f));
         }
         self.sel_proj = try wts.loadProj(gpa, d, s, tk, &ck, &stage, "candidate_selector.hidden_projection", cfg.sel_rank, cfg.hidden, &self.w_bufs, &self.w_bytes);
+        if (self.sel_proj == .bf16 and cfg.sel_rank % 64 == 0 and cfg.hidden % 64 == 0) {
+            const sp_t = try ck.expect("candidate_selector.hidden_projection.weight", .bf16, &.{ cfg.sel_rank, cfg.hidden });
+            self.sel_proj_raw = try self.uploadW(sp_t.bytes);
+        }
 
         const pc = try ck.expect("candidate_selector.predecessor_codebook", .bf16, &.{ cfg.vocab, cfg.sel_rank });
         const sc = try ck.expect("candidate_selector.successor_codebook", .bf16, &.{ cfg.vocab, cfg.sel_rank });
@@ -392,6 +397,7 @@ pub const Drafter = struct {
                 max_part = @max(max_part, partOf(tk, rows, self.fc));
             }
         }
+        max_part = @max(max_part, 3 * max_n1 * cfg.sel_rank * 4);
         self.part = try self.allocS(max_part);
         try self.pieces.ensureTotalCapacity(gpa, max_pieces);
         try s.synchronize();

@@ -577,7 +577,9 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
         b.add(self.top_ids);
         try cuda.launch.launch(self.dk.topk_merge, .{ .grid = .{ .x = @intCast(n1) }, .block = .{ .x = 256 } }, self.s, &b);
     }
-    try project(self, self.sel_proj, self.tk_sel, self.hid, n1, false);
+    if (self.sel_proj_raw != 0 and n1 >= 64 and cfg.sel_rank % 64 == 0 and cfg.hidden % 64 == 0) {
+        try self.dk.launchBf16MmSk(self.s, self.tk_sel, self.sel_proj_raw, self.part, self.hid, n1, cfg.sel_rank, cfg.hidden, 3);
+    } else try project(self, self.sel_proj, self.tk_sel, self.hid, n1, false);
     if (self.tree_nodes > 0) {
         var ea: cuda.Args = .{};
         for ([_]u64{ self.ids, self.top_ids, self.hid, self.pred_cb_d, self.succ_cb_d, self.sel_edges }) |v| ea.add(v);

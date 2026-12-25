@@ -81,7 +81,7 @@ pub fn rows1SkPre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf
             a.add(o_ptr);
             a.add(partials);
             for ([_]usize{ n, w.n, w.k, z_col, splits }) |v| a.add(int(v));
-            const use_ks2 = n > 128 and w.k == 19968;
+            const use_ks2 = n > 128 and (w.k == 19968 or w.k == 4096);
             const f = if (use_ks2) q.gemm_p1_ks2_fsk else q.gemm_p1_fsk;
             const sm: u32 = if (use_ks2) W4a4.smem_p1_ks2 else W4a4.smem_p1;
             try w4a4.goDep(f, s, .{ rows_t * (c0 + c1 * splits), 1, 1 }, W4a4.threads2, sm, &a, true);

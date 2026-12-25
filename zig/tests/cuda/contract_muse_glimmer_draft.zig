@@ -538,12 +538,15 @@ const SelEdges = struct {
     }
 };
 
+const bf16_mm = @import("contract_muse_glimmer_draft_bf16.zig");
+
 /// The registrations; the family set holds them in place, since the gates keep pointers.
 pub const Set = struct {
     mods: [2]?cuda.Module = .{ null, null },
     attn: [attn_entries.len]ref.Gated(Attn) = undefined,
     tops: [2]ref.Checked(Top) = undefined,
     sels: [2]ref.Gated(SelEdges) = undefined,
+    bf16s: [2]ref.Gated(bf16_mm.Bf16MmSk) = undefined,
     used: bool = false,
 
     pub fn add(self: *Set, gpu: check.Gpu, s: cuda.Stream, ctl_mod: cuda.Module, kernels: *std.ArrayList(g.Kernel)) !void {
@@ -563,14 +566,22 @@ pub const Set = struct {
             const f = if (ctl) try ctl_mod.function("tf_ctl_mg_draft_sel_edges_sender") else try self.mods[0].?.function("tf_mg_draft_sel_edges");
             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .k = .{ .control_ = ctl, .f = f } };
         }
+        const mm = try self.mods[0].?.function("tf_mg_draft_bf16_mm_sk");
+        try mm.allowDynamicShared(bf16_mm.bf16_mm_shared);
+        const fix = try self.mods[0].?.function("tf_mg_draft_bf16_sk_fixup");
+        for (&self.bf16s, [_]bool{ false, true }) |*x, ctl| {
+            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .k = .{ .control_ = ctl, .mm = mm, .fix = fix } };
+        }
         self.used = true;
         for (&self.attn) |*x| try kernels.append(gpu.gpa, x.kernel());
         for (&self.tops) |*x| try kernels.append(gpu.gpa, x.kernel());
         for (&self.sels) |*x| try kernels.append(gpu.gpa, x.kernel());
+        for (&self.bf16s) |*x| try kernels.append(gpu.gpa, x.kernel());
     }
 
     pub fn deinit(self: *Set) void {
         if (self.used) {
+            for (&self.bf16s) |*x| x.deinit();
             for (&self.sels) |*x| x.deinit();
             for (&self.tops) |*x| x.deinit();
             for (&self.attn) |*x| x.deinit();

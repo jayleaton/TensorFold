@@ -1,5 +1,6 @@
 // Muse Glimmer 1.5's DFlash-2 drafter: its block attention and top-16 partials (muse_glimmer_draft.cuh).
 #include "muse_glimmer_draft.cuh"
+#include "muse_glimmer_draft_bf16.cuh"
 
 extern "C" __global__ void __launch_bounds__(tf_mg_draft::THREADS)
     tf_mg_draft_attn_part(const __nv_bfloat16* __restrict__ Q, const tf_mg_draft::Segment* __restrict__ segs,
@@ -60,4 +61,17 @@ extern "C" __global__ void __launch_bounds__(tf_mg_draft::THREADS)
                           const __nv_bfloat16* __restrict__ succ_cb, float* __restrict__ edges, int depth, int block,
                           int vocab) {
     tf_mg_draft::sel_edges(ids, top_ids, hid, pred_cb, succ_cb, edges, depth, block, vocab);
+}
+
+extern "C" __global__ void __launch_bounds__(tf_mg_draft::BF16_THREADS, 2)
+    tf_mg_draft_bf16_mm_sk(const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ W,
+                           float* __restrict__ partials, __nv_bfloat16* __restrict__ out, int M, int N, int K,
+                           int splits) {
+    tf_mg_draft::bf16_mm_sk(X, W, partials, out, M, N, K, splits);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+    tf_mg_draft_bf16_sk_fixup(const float* __restrict__ partials, __nv_bfloat16* __restrict__ out, int M, int N,
+                              int splits) {
+    tf_mg_draft::bf16_sk_fixup(partials, out, M, N, splits);
 }

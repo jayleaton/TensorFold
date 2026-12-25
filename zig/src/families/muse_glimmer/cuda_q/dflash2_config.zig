@@ -19,6 +19,7 @@ pub const num_layers: usize = 5;
 pub const num_taps: usize = 5;
 pub const attn_chunk: usize = 128;
 pub const attn_shared: u32 = attn_chunk * head_dim * 2 + 4 * block * (head_dim * 2 + 8); // K then V, 4 heads' Q then weights
+pub const bf16_mm_shared: u32 = 3 * (64 * 64 + 64 * 64) * 2; // 49152 B: 3 stages of 64x64 A and B bf16 tiles
 pub const max_batch: usize = 16; // streams drafted in one GPU batch (16 * 16 = 256 rows)
 pub const absorb_rows: usize = 512;
 pub const max_pieces: usize = 64;
@@ -171,6 +172,8 @@ pub const DKernels = struct {
     topk_part: Function, // tf_fn_df2_topk16 in two launches: 16 vocab chunks a row, then their merge
     topk_merge: Function,
     sel_edges: Function, // GPU selector edge table [S, depth, 16, 16] f32
+    bf16_mm_sk: Function, // 3-stage cp.async BF16 mma Split-K GEMM (sel_proj)
+    bf16_sk_fixup: Function,
 
     pub fn load(d: *const cuda.Driver) !DKernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -186,6 +189,8 @@ pub const DKernels = struct {
         try attn_part.allowDynamicShared(attn_shared);
         const attn_1pass = try mod_m.function("tf_mg_draft_attn_1pass");
         try attn_1pass.allowDynamicShared(attn_shared);
+        const bf16_mm_sk = try mod_m.function("tf_mg_draft_bf16_mm_sk");
+        try bf16_mm_sk.allowDynamicShared(bf16_mm_shared);
         return .{
             .mod_d = mod_d,
             .mod_a = mod_a,
@@ -201,6 +206,8 @@ pub const DKernels = struct {
             .topk_part = try mod_m.function("tf_mg_draft_topk_part"),
             .topk_merge = try mod_t.function("tf_fn_df2_topk16_merge"),
             .sel_edges = try mod_m.function("tf_mg_draft_sel_edges"),
+            .bf16_mm_sk = bf16_mm_sk,
+            .bf16_sk_fixup = try mod_m.function("tf_mg_draft_bf16_sk_fixup"),
         };
     }
 
@@ -209,6 +216,25 @@ pub const DKernels = struct {
         k.mod_t.unload();
         k.mod_a.unload();
         k.mod_d.unload();
+    }
+
+    /// Launch BF16 MMA Split-K GEMM + deterministic ascending-split fixup (selector hidden projection).
+    pub fn launchBf16MmSk(k: *const DKernels, s: cuda.Stream, x: u64, w: u64, part: u64, out: u64, m: usize, n: usize, k_dim: usize, splits: usize) !void {
+        var sa: cuda.Args = .{};
+        for ([_]u64{ x, w, part, out }) |v| sa.add(v);
+        for ([_]usize{ m, n, k_dim, splits }) |v| sa.add(int(v));
+        try cuda.launch.launch(k.bf16_mm_sk, .{
+            .grid = .{ .x = ceil(m, 64), .y = ceil(n, 64), .z = @intCast(splits) },
+            .block = .{ .x = 128 },
+            .shared = bf16_mm_shared,
+        }, s, &sa);
+        var fa: cuda.Args = .{};
+        for ([_]u64{ part, out }) |v| fa.add(v);
+        for ([_]usize{ m, n, splits }) |v| fa.add(int(v));
+        try cuda.launch.launch(k.bf16_sk_fixup, .{
+            .grid = .{ .x = ceil((m * n) / 2, 256) },
+            .block = .{ .x = 256 },
+        }, s, &fa);
     }
 };
 

@@ -24,7 +24,7 @@ pub fn headBm(kind: HeadFskKind) usize {
 pub fn headThreads(kind: HeadFskKind) u32 {
     return switch (kind) {
         .h64 => 128,
-        .h128 => 256,
+        .h128 => 288,
         .h192 => 416,
     };
 }
