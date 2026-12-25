@@ -63,6 +63,7 @@ pub const Scratch = struct {
     q4_codes: u64, // u8 [prompt_rows to 128, intermediate] NVFP4 rows (two-term down: hi + lo), in 128-row tiles
     q4_scales: u64, // fp8_e4m3 [prompt_rows to 128, intermediate / 8]
     q4_inv: u64, // fp32 [prompt_rows] per-token 1 / global scale
+    q4_row_state: u64, // u32 [256] self-resetting row-tile arrival/reset counters for fused gemm2+norm
     rope_cs: u64, // fp32 [2, prompt_rows, head_dim / 2] precomputed prompt RoPE cos and sin tables
 };
 
@@ -347,11 +348,14 @@ pub const Model = struct {
             .q4_codes = try m.alloc((r + 127) / 128 * 128 * inter),
             .q4_scales = try m.alloc((r + 127) / 128 * 128 * inter / 8),
             .q4_inv = try m.alloc(r * 4),
+            .q4_row_state = try m.alloc(256 * 4),
             .rope_cs = try m.alloc(r * c.head_dim * 4),
         };
         if (m.planned != null) return;
         const inv = inverseFrequencies(m.w.config.rope_theta);
         try (DeviceBuffer{ .d = m.d, .ptr = m.inv, .len = inv.len * 4, .borrowed = true }).upload(0, std.mem.sliceAsBytes(&inv));
+        const zero_state = std.mem.zeroes([256 * 4]u8);
+        try (DeviceBuffer{ .d = m.d, .ptr = m.s.q4_row_state, .len = zero_state.len, .borrowed = true }).upload(0, &zero_state);
     }
 
     pub fn clearGraphs(m: *Model) void {

@@ -33,6 +33,7 @@ pub const W4a4 = struct {
     gemm2_swiglu: Function,
     gemm2_swiglu_amax: Function,
     gemm2_swiglu_q2: Function,
+    gemm2_rms_add_rms_quant2: Function,
     rope_cs: Function,
     gemm2_qkvg_sliding: Function,
     gemm2_qkvg_full: Function,
@@ -43,6 +44,7 @@ pub const W4a4 = struct {
     gemm2_d64: Function,
     add_rms_quant2: Function,
     rms_add_rms_quant2: Function,
+    sm_count: usize,
 
     /// Activation scales: the package's static input_scale, or the QAT recipe's per-token 2688 / row amax.
     pub const Scales = enum { static, token };
@@ -80,6 +82,10 @@ pub const W4a4 = struct {
     pub fn load(d: *const cuda.Driver) !W4a4 { return loadImage(d, cuda.kernels.muse_glimmer_w4a4); }
 
     pub fn loadImage(d: *const cuda.Driver, image: []const u8) !W4a4 {
+        var dev: cuda.abi.Device = undefined;
+        var sms: c_int = 0;
+        try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
+        try d.check(d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev), "cuDeviceGetAttribute");
         var mod = try cuda.Module.load(d, image);
         errdefer mod.unload();
         const q: W4a4 = .{
@@ -97,6 +103,7 @@ pub const W4a4 = struct {
             .gemm2_swiglu = try mod.function("tf_mg4_gemm2_swiglu"),
             .gemm2_swiglu_amax = try mod.function("tf_mg4_gemm2_swiglu_amax"),
             .gemm2_swiglu_q2 = try mod.function("tf_mg4_gemm2_swiglu_q2"),
+            .gemm2_rms_add_rms_quant2 = try mod.function("tf_mg4_gemm2_rms_add_rms_quant2"),
             .rope_cs = try mod.function("tf_mg4_rope_cs"),
             .gemm2_qkvg_sliding = try mod.function("tf_mg4_gemm2_qkvg_sliding"),
             .gemm2_qkvg_full = try mod.function("tf_mg4_gemm2_qkvg_full"),
@@ -107,6 +114,7 @@ pub const W4a4 = struct {
             .gemm2_d64 = try mod.function("tf_mg4_gemm2_d64"),
             .add_rms_quant2 = try mod.function("tf_mg4_add_rms_quant2"),
             .rms_add_rms_quant2 = try mod.function("tf_mg4_rms_add_rms_quant2"),
+            .sm_count = if (sms > 0) @intCast(sms) else 1,
         };
         try q.gemm.allowDynamicShared(smem);
         try q.gemm_narrow.allowDynamicShared(smem_narrow);
@@ -117,6 +125,7 @@ pub const W4a4 = struct {
         try q.gemm2_swiglu.allowDynamicShared(smem2);
         try q.gemm2_swiglu_amax.allowDynamicShared(smem2);
         try q.gemm2_swiglu_q2.allowDynamicShared(smem2);
+        try q.gemm2_rms_add_rms_quant2.allowDynamicShared(smem2);
         try q.gemm2_qkvg_sliding.allowDynamicShared(smem2);
         try q.gemm2_qkvg_full.allowDynamicShared(smem2);
         try q.gemm2_swiglu_d16.allowDynamicShared(smem2_d16);
@@ -300,6 +309,34 @@ pub const W4a4 = struct {
         a.add(eps);
         for ([_]u64{ codes, sf, inv }) |v| a.add(v);
         try goDep(q.rms_add_rms_quant2, s, .{ rows, 1, 1 }, 256, 0, &a, true);
+    }
+
+    /// Fused Pair2 BF16 GEMM + Last-K cooperative inline rmsAddRmsQuant2 (bit-exact vs rows2Pre + rmsAddRmsQuant2).
+    pub fn rows2PreRmsAddRmsQuant2(
+        q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, o: u64,
+        wb: u64, eps_b: f32, r: u64, w_next: u64, h: u64, rows: usize, eps_next: f32,
+        codes_out: u64, scales_out: u64, inv_out: u64, row_state: u64,
+    ) !void {
+        if (w.n % 64 != 0 or w.n > 8192 or rows > 16384) return error.RowShape;
+        if (rows == 0) return;
+        const rows_t = (rows + bm - 1) / bm;
+        const grp: usize = @min(rows_t, 4);
+        const max_k: usize = if (q.sm_count < 12) 1 else @min(@as(usize, 20), (2 * q.sm_count - 16) / grp + 1);
+        const k_early: usize = @min(max_k, if (w.k > 8192) @as(usize, 2) else 6);
+        const k_mid: usize = @min(max_k, if (w.k > 8192) @as(usize, 4) else 8);
+        const k_last: usize = @min(max_k, if (w.k > 8192) @as(usize, 20) else 16);
+        var a: Args = .{};
+        for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
+        a.add(alpha);
+        a.add(o);
+        for ([_]usize{ rows, w.n, w.k, grp }) |v| a.add(int(v));
+        a.add(wb);
+        a.add(eps_b);
+        for ([_]u64{ r, w_next, h }) |v| a.add(v);
+        a.add(eps_next);
+        for ([_]u64{ codes_out, scales_out, inv_out, row_state }) |v| a.add(v);
+        for ([_]usize{ k_early, k_mid, k_last }) |v| a.add(int(v));
+        try goDep(q.gemm2_rms_add_rms_quant2, s, .{ rows_t * ((w.n + 127) / 128), 1, 1 }, threads2, smem2, &a, false);
     }
 
     fn quantize(q: *const W4a4, s: Stream, scales: Scales, x: u64, rows: usize, k: usize, act: f32, codes: u64, sf: u64, inv: u64) !void { return q.quantizeDep(s, scales, x, rows, k, act, codes, sf, inv, false); }

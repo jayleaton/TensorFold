@@ -7,6 +7,7 @@ const rig_ = @import("contract_rig.zig");
 const w4a4_k = @import("contract_muse_glimmer_gemm.zig");
 const prefill_k = @import("contract_muse_glimmer_prefill.zig");
 const swiglu_q2_k = @import("contract_muse_glimmer_swiglu_q2.zig");
+const fused_norm_k = @import("contract_muse_glimmer_fused_norm.zig");
 const qkvg_k = @import("contract_muse_glimmer_qkvg.zig");
 const kv8_k = @import("contract_muse_glimmer_kv8.zig");
 
@@ -162,6 +163,7 @@ pub const Set = struct {
     w4a4: w4a4_k.Set = .{},
     prefill: prefill_k.Set = .{},
     swiglu_q2: swiglu_q2_k.Set = .{},
+    fused_norm: fused_norm_k.Set = .{},
     qkvg: qkvg_k.Set = .{},
     kv8: kv8_k.Set = .{},
 
@@ -184,6 +186,7 @@ pub const Set = struct {
         try self.w4a4.add(gpu, s, kernels);
         try self.prefill.add(gpu, s, kernels);
         try self.swiglu_q2.add(gpu, s, kernels);
+        try self.fused_norm.add(gpu, s, kernels);
         try self.qkvg.add(gpu, s, kernels);
         try self.kv8.add(gpu, s, kernels);
     }
@@ -191,6 +194,7 @@ pub const Set = struct {
     pub fn deinit(self: *Set) void {
         self.kv8.deinit();
         self.qkvg.deinit();
+        self.fused_norm.deinit();
         self.swiglu_q2.deinit();
         self.prefill.deinit();
         self.w4a4.deinit();

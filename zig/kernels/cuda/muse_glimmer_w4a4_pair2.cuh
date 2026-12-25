@@ -6,9 +6,11 @@
 namespace tf_mg4 {
 
 // Serpentine M-band raster: alternates N sweep direction on odd bands so adjacent bands reuse L2 weights.
+template <bool REV = false>
 __device__ __forceinline__ int2 tile_of_snake(int b, int M, int N, int BM, int BN, int group) {
     const int rows_t = (M + BM - 1) / BM, cols_t = (N + BN - 1) / BN, band = group * cols_t;
-    const int band_id = b / band, first = band_id * group, in_band = b % band;
+    const int b_eff = REV ? (rows_t * cols_t - 1 - b) : b;
+    const int band_id = b_eff / band, first = band_id * group, in_band = b_eff % band;
     const int height = min(group, rows_t - first);
     int col_t = in_band / height;
     if (band_id & 1) col_t = cols_t - 1 - col_t;
@@ -35,7 +37,7 @@ __device__ __forceinline__ void lds_m4(uint32_t (&r)[4], uint32_t saddr) {
 
 #if TF_QMM_FRAG
 // Register-clean Pair2 frag mainloop: H-outer MMA schedule, inter-stage prefetch, early mbar_arrive, unrolled producer.
-template <class G, int OUT>
+template <class G, int OUT, bool REV = false>
 __device__ __forceinline__ bool run_pair2_snake(const Operands& o, int group, float (&acc)[G::MT][G::NT][4]) {
     constexpr int BM = G::BM, BN = G::BN, STAGES = G::STAGES, PAIR = G::PAIR;
     constexpr int MT = G::MT, NT = G::NT, NB = G::NB, BYTES = G::BYTES;
@@ -58,7 +60,7 @@ __device__ __forceinline__ bool run_pair2_snake(const Operands& o, int group, fl
     tf_common::pdl_wait();
     constexpr int PROD = G::WARPS, A_PIECES = 2, PIECES = A_PIECES + 2 * NB;
     if (warp == PROD) {
-        const int2 at = tile_of_snake(blockIdx.x, o.M, o.N, BM, TN, group);
+        const int2 at = tile_of_snake<REV>(blockIdx.x, o.M, o.N, BM, TN, group);
         const int rt = at.x >> 7, n0 = at.y, NBt = (o.N + 63) / 64;
         const uint8_t* src = nullptr;
         uint32_t dst = 0, stride = 0, xfer = 0;

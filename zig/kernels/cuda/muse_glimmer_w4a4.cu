@@ -1,6 +1,6 @@
 // Muse Glimmer 1.5 prompt MLP as trained: NVFP4 rows x NVFP4 qmm.pack/frag weights (W4A4) on the block-scaled FP4 mma.
 
-#include "muse_glimmer_w4a4_pair2.cuh"
+#include "muse_glimmer_w4a4_fused_norm.cuh"
 #include "muse_glimmer_w4a4_qkvg.cuh"
 
 // Static scale rows (the serving package\x27s input_scale, g = 1 / input_scale), laid out by put() for the GEMMs.
@@ -109,19 +109,6 @@ extern "C" __global__ void __launch_bounds__(256)
 }
 
 namespace tf_mg4 {
-__device__ __forceinline__ uint4 ld_cs_u4(const uint4* ptr) {
-    uint4 r;
-    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-                 : "l"(ptr));
-    return r;
-}
-
-__device__ __forceinline__ void st_cs_u4(uint4* ptr, uint4 v) {
-    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};\n" ::"l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
-                 : "memory");
-}
-
 // RMS: x is first normed as tf_rms_rows_bf16 (wb, eps_b); reverse row order + .cs on x/r/h keeps codes/scales L2-hot.
 template <bool RMS>
 __device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__ x, const float* __restrict__ wb,
@@ -307,6 +294,20 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
 
 extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2) tf_mg4_gemm2_swiglu_q2(TF_MG4_Q2_ARGS) {
     tf_mg4::gemm_swiglu_q2<tf_mg4::Pair2, false>(TF_MG4_Q2_PASS);
+}
+
+extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
+    tf_mg4_gemm2_rms_add_rms_quant2(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                    const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                    const uint8_t* __restrict__ ws, float alpha, __nv_bfloat16* __restrict__ o, int M,
+                                    int N, int K, int group, const float* __restrict__ wb, float eps_b,
+                                    const __nv_bfloat16* __restrict__ r, const float* __restrict__ w_next,
+                                    __nv_bfloat16* __restrict__ h, float eps_next, uint8_t* __restrict__ codes_out,
+                                    uint8_t* __restrict__ scales_out, float* __restrict__ inv_out,
+                                    unsigned int* __restrict__ row_state, int K_early, int K_mid, int K_last) {
+    tf_mg4::gemm_rms_add_rms_quant2<tf_mg4::Pair2>(codes, xs, inv, w, ws, alpha, o, M, N, K, group, wb, eps_b, r,
+                                                   w_next, h, eps_next, codes_out, scales_out, inv_out, row_state,
+                                                   K_early, K_mid, K_last);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
