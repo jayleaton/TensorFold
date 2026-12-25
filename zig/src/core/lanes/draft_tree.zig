@@ -4,6 +4,7 @@ const platform = @import("sys");
 const Sampling = @import("sampling.zig").Sampling;
 const gpu_rule = @import("gpu_rule.zig");
 const shape = @import("shape.zig");
+const simd = @import("draft_tree_simd.zig");
 
 /// Children a node, the selector's weight, the softmax scale, and the nodes a tree takes by default.
 pub const branch = 4;
@@ -187,14 +188,13 @@ fn choiceShare(c: Candidates, r: usize, pred: u32, rank: usize, share: ?*f64) !u
         var ph: [512]f32 = undefined;
         const pred_row = c.predecessor[@as(usize, pred) * c.rank ..][0..c.rank];
         if (c.apart) |a| {
-            for (pred_row, a.projected[r * c.rank ..][0..c.rank], ph[0..c.rank]) |p, h, *o| o.* = bf32(p) * h;
-        } else for (pred_row, std.mem.bytesAsSlice(u16, c.projected[r * c.rank * 2 ..][0 .. c.rank * 2]), ph[0..c.rank]) |p, h, *o| o.* = bf32(p) * bf32(h);
+            simd.mulPredHp(pred_row, a.projected[r * c.rank ..][0..c.rank], ph[0..c.rank]);
+        } else simd.mulPredHp(pred_row, std.mem.bytesAsSlice(u16, c.projected[r * c.rank * 2 ..][0 .. c.rank * 2]), ph[0..c.rank]);
         for (0..c.topk) |j| {
             if (j + ahead < c.topk) prefetchRow(c.successor.ptr + @as(usize, ids_r[j + ahead]) * c.rank, c.rank);
             const unary: f64 = logitAt(c, r, j);
             if (std.math.isNan(unary) or unary == std.math.inf(f64)) return error.ProposalNonfinite;
-            var edge: f32 = 0;
-            for (ph[0..c.rank], c.successor[@as(usize, ids_r[j]) * c.rank ..][0..c.rank]) |p, s16| edge += p * bf32(s16);
+            const edge = simd.dotF32Bf16(ph[0..c.rank], c.successor[@as(usize, ids_r[j]) * c.rank ..][0..c.rank]);
             if (!std.math.isFinite(edge)) return error.ProposalNonfinite;
             scores[j] = @floatCast(drawn(c, r, ids_r[j], @as(f32, @floatCast(unary)) + edge));
             if (std.math.isNan(scores[j]) or scores[j] == std.math.inf(f32)) return error.ProposalNonfinite;

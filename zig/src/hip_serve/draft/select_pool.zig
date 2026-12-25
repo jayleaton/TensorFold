@@ -28,15 +28,16 @@ pub const Job = struct {
     pub fn runRange(j: Job, lo: usize, hi: usize) !void {
         if (lo >= hi) return;
         const per = j.per;
-        const k_lo = lo * per * j.topk;
-        const k_hi = hi * per * j.topk;
-        const r_lo = lo * per * j.rank;
-        const r_hi = hi * per * j.rank;
-        util.widen(j.act, j.top_vals_raw[k_lo..k_hi], j.logits[k_lo..k_hi]);
-        util.widen(j.act, j.hp_raw[r_lo..r_hi], j.projected[r_lo..r_hi]);
         for (lo..hi) |i| {
             const it = j.items[i];
             const ctx = j.contexts[i];
+            const rows_need: usize = if (j.tree_nodes > 0) (if (it.depth == 0) 0 else per) else @min(it.depth, per);
+            if (rows_need > 0) {
+                const k_off = i * per * j.topk;
+                const r_off = i * per * j.rank;
+                util.widen(j.act, j.top_vals_raw[k_off..][0 .. rows_need * j.topk], j.logits[k_off..][0 .. rows_need * j.topk]);
+                util.widen(j.act, j.hp_raw[r_off..][0 .. rows_need * j.rank], j.projected[r_off..][0 .. rows_need * j.rank]);
+            }
             const cand: select.Candidates = .{
                 .apart = .{
                     .ids = @alignCast(j.top_ids[i * per * j.topk ..][0 .. per * j.topk]),
@@ -69,7 +70,6 @@ pub const Pool = struct {
 
     mutex: std.Io.Mutex = .init,
     start_cond: std.Io.Condition = .init,
-    done_cond: std.Io.Condition = .init,
     epoch: u64 = 0,
     closing: bool = false,
     remaining: std.atomic.Value(u32) = .init(0),
@@ -116,11 +116,7 @@ pub const Pool = struct {
         const n = job.items.len;
         p.errs[0] = if (job.runRange(0, n / total)) null else |err| err;
 
-        if (p.remaining.load(.acquire) != 0) {
-            p.mutex.lockUncancelable(io);
-            while (p.remaining.load(.acquire) != 0) p.done_cond.waitUncancelable(io, &p.mutex);
-            p.mutex.unlock(io);
-        }
+        while (p.remaining.load(.acquire) != 0) std.atomic.spinLoopHint();
         for (p.errs[0..total]) |e| if (e) |err| return err;
     }
 
@@ -160,11 +156,7 @@ pub const Pool = struct {
             const lo = (w * n) / total;
             const hi = ((w + 1) * n) / total;
             p.errs[w] = if (p.job.runRange(lo, hi)) null else |err| err;
-            if (p.remaining.fetchSub(1, .acq_rel) == 1) {
-                p.mutex.lockUncancelable(io);
-                p.done_cond.signal(io);
-                p.mutex.unlock(io);
-            }
+            _ = p.remaining.fetchSub(1, .release);
         }
     }
 };
