@@ -528,7 +528,7 @@ pub const Set = struct {
     pack: ?cuda.modelopt.Packer = null,
     round_k: ?tr.Kernels = null,
     fsk: [8]FskCase = undefined,
-    head_fsk: [6]head_fsk.HeadFskCase = undefined,
+    head_fsk: [8]head_fsk.HeadFskCase = undefined,
     argmax: [2]ArgmaxScCase = undefined,
     used: bool = false,
 

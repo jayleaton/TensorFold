@@ -34,7 +34,7 @@ pub fn rows1Pre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: 
     const b: usize = if (w.k > 8192) 4 else W4a4.band;
     if (w.k % 128 == 0 and (w.k > 8192 or w.n > 8192)) {
         try W4a4.productEx(s, q.gemm_narrow, W4a4.threads, W4a4.smem_narrow, 192, b, codes, sf, inv, w, alpha, null, 0, out, rows, rows <= 256);
-    } else if (rows > 128 and w.k % 128 == 0 and w.n >= 4096) {
+    } else if (w.k % 128 == 0 and w.n >= 1664) {
         try W4a4.productEx(s, q.gemm_p1_ks2, W4a4.threads2, W4a4.smem_p1_ks2, 128, b, codes, sf, inv, w, alpha, null, 0, out, rows, rows <= 256);
     } else {
         try W4a4.productEx(s, q.gemm_p1, W4a4.threads2, W4a4.smem_p1, 128, b, codes, sf, inv, w, alpha, null, 0, out, rows, rows <= 256);
@@ -53,12 +53,8 @@ pub fn rows1SkPre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf
         null
     else if (w.n == 6656 and w.k == 19968)
         .{ 6144, 6 }
-    else if (w.n == 6656 and w.k == 4096 and rows > 128)
+    else if (w.n == 6656 and w.k == 4096)
         .{ 6144, 4 }
-    else if (w.n == 1664 and w.k == 6656 and rows <= 128)
-        .{ 0, 3 }
-    else if (w.n == 2048 and w.k == 6656 and rows <= 128)
-        .{ 0, 3 }
     else
         null;
     if (fsk) |cfg| {

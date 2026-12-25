@@ -327,7 +327,7 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Head2_128_192::THREADS, 1)
 TF_MG4_HEAD_FSK(tf_mg4_gemm2_head128_64_fsk, Head2_64_64, 3)
 TF_MG4_HEAD_FSK(tf_mg4_gemm2_head128_128_fsk, Head2_128_64, 2)
 TF_MG4_HEAD_FSK(tf_mg4_gemm2_head128_192_fsk, Head2_192_64, 1)
-extern "C" __global__ void __launch_bounds__(tf_mg4::Head96_64::THREADS, 2)
+extern "C" __global__ void __launch_bounds__(tf_mg4::Head96_128_Ks2::THREADS, 1)
     tf_mg4_gemm2_head128_96_fsk(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
                                 const float* __restrict__ inv_head, const uint32_t* __restrict__ w,
                                 const uint8_t* __restrict__ ws, float alpha, __nv_bfloat16* __restrict__ out,

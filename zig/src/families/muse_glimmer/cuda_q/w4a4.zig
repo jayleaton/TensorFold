@@ -117,7 +117,7 @@ pub const W4a4 = struct {
     pub const smem2_h128n192: u32 = shared2BM(128, 3, 1, 3);
     pub const smem2_h64_64: u32 = shared2BM(64, 4, 1, 1);
     pub const smem2_h128_64: u32 = shared2BM(128, 4, 1, 1);
-    pub const smem2_h96_64: u32 = shared2BM(96, 5, 1, 1);
+    pub const smem2_h96_128: u32 = shared2BM(96, 4, 2, 2);
     pub const smem2_h192_64: u32 = shared2BM(192, 5, 1, 1);
     /// Decode gate|up: 128-column tiles (64 SwiGLU features), three stages.
     pub const smem_decode: u32 = shared(3, 2);
@@ -198,7 +198,7 @@ pub const W4a4 = struct {
             .{ q.gemm2_d16, smem2_d16n }, .{ q.gemm2_d64, smem2_d64n }, .{ q.gemm2_d64w, smem2_d64 },
             .{ q.gemm2_d192_n192, smem2_d192_n192 }, .{ q.gemm2_head128_s3, smem2_h64s3 }, .{ q.gemm2_head128_s4, smem2_h64s4 },
             .{ q.gemm2_head128_n192, smem2_h128n192 }, .{ q.gemm2_head128_64_fsk, smem2_h64_64 },
-            .{ q.gemm2_head128_128_fsk, smem2_h128_64 }, .{ q.gemm2_head128_96_fsk, smem2_h96_64 },
+            .{ q.gemm2_head128_128_fsk, smem2_h128_64 }, .{ q.gemm2_head128_96_fsk, smem2_h96_128 },
             .{ q.gemm2_head128_192_fsk, smem2_h192_64 }, .{ q.gemm2_d16_fsk, smem2_d16n },
             .{ q.gemm2_d64_fsk, smem2_d64n }, .{ q.gemm2_fsk, smem2 },
             .{ q.gemm2_argmax_sc, smem2 }, .{ q.gemm2_argmax_sc_d96, smem2_d96 },
@@ -224,7 +224,7 @@ pub const W4a4 = struct {
         return q.oHead2Sk(s, att, gate, gate_ld, w, codes, sf, inv_head, out, 0, rows);
     }
 
-    /// Per-head 128-col two-term W4A4 o_proj with Fixed-Zone Split-K (z_col=6144, splits=4) when `partials != 0`.
+    /// Per-head 128-col two-term W4A4 o_proj with Fixed-Zone Split-K (z_col=6144, splits=8) when `partials != 0`.
     pub fn oHead2Sk(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: usize, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv_head: u64, out: u64, partials: u64, rows: usize) !void {
         if (rows == 0) return;
         const pdl = rows <= 256;
@@ -239,19 +239,20 @@ pub const W4a4 = struct {
         if (partials != 0 and w.n == 6656 and w.k == 4096) {
             const z_col: usize = 6144;
             const splits: usize = 8;
-            const bn_t: usize = 64;
-            const c0 = z_col / bn_t;
-            const c1 = (w.n - z_col + bn_t - 1) / bn_t;
             const split_w = w.n - z_col;
             const n_heads = w.k / 128;
             var r0: usize = 0;
             while (r0 < rows) : (r0 += 256) {
                 const n = @min(256, rows - r0);
-                const bm_t: usize = if (n <= 64) 64 else if (n <= 128) 128 else if (n <= 192) 96 else 128;
-                const thr: usize = if (n <= 64) 128 else if (n <= 128) threads2 else if (n <= 192) 224 else threads2;
-                const sm: u32 = if (n <= 64) smem2_h64_64 else if (n <= 128) smem2_h128_64 else if (n <= 192) smem2_h96_64 else smem2_h128_64;
-                const f = if (n <= 64) q.gemm2_head128_64_fsk else if (n <= 128) q.gemm2_head128_128_fsk else if (n <= 192) q.gemm2_head128_96_fsk else q.gemm2_head128_128_fsk;
+                const use_96 = n > 128 and n <= 192;
+                const bm_t: usize = if (n <= 64) 64 else if (use_96) 96 else 128;
+                const bn_t: usize = if (use_96) 128 else 64;
+                const thr: usize = if (n <= 64) 128 else threads2;
+                const sm: u32 = if (n <= 64) smem2_h64_64 else if (use_96) smem2_h96_128 else smem2_h128_64;
+                const f = if (n <= 64) q.gemm2_head128_64_fsk else if (use_96) q.gemm2_head128_96_fsk else q.gemm2_head128_128_fsk;
                 const rows_t = (n + bm_t - 1) / bm_t;
+                const c0 = z_col / bn_t;
+                const c1 = (w.n - z_col + bn_t - 1) / bn_t;
                 const c_ptr = codes + r0 * w.k;
                 const s_ptr = sf + r0 * (w.k / 8);
                 const ih_ptr = inv_head + r0 * n_heads * 4;

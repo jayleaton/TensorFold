@@ -29,16 +29,31 @@ struct Geo96 {
     static_assert(BYTES == PAIR * BM * 36 + NB * 2304, "StageMem96 matches bulk transfer bytes");
 };
 
+template <int NB>
+struct StageMem96Ks2 {
+    uint4 a[2][2][96][2];
+    uint32_t sa[2][2][96];
+    uint2 b[NB][2][256];
+    uint32_t sb[NB][2][64];
+};
+
+struct Head96_128_Ks2 {
+    static constexpr int BM = 96, BN = 128, WM = 2, WN = 4, STAGES = 4, KS = 2, PAIR = 2;
+    static constexpr int WARPS = WM * WN, THREADS = (WARPS + 1) * 32, MT = 3, NT = 4, NB = 2;
+    using Stage = StageMem96Ks2<NB>;
+    static constexpr int BYTES = sizeof(Stage), BAR = STAGES * BYTES, SMEM = BAR + 2 * STAGES * 8;
+    static_assert(BYTES == KS * (PAIR * BM * 36 + NB * 2304), "StageMem96Ks2 matches bulk transfer bytes");
+};
+
 #if TF_QMM_FRAG
 using Geo96Swi = Geo96<128, 2, 4, 4, false, false>;
 #else
 using Geo96Swi = Geo96<128, 1, 8, 4, false, false>;
 #endif
 using Geo96Lm = Geo96<128, 2, 4, 4, true, false>;
-using Head96_64 = Geo96<64, 3, 2, 5, false, false>;
 static_assert(Geo96Swi::SMEM == 46144 && Geo96Swi::THREADS == 288);
 static_assert(Geo96Lm::SMEM == 46144 && Geo96Lm::THREADS == 288);
-static_assert(Head96_64::SMEM == 46160 && Head96_64::THREADS == 224);
+static_assert(Head96_128_Ks2::SMEM == 92224 && Head96_128_Ks2::THREADS == 288);
 
 // Shared TMA producer for BM=96 spanning 128-row A tiles (4 or 8 A pieces + 2*NB B pieces) over [step_beg, step_end).
 template <class G, int OUT>
@@ -272,33 +287,33 @@ __device__ __forceinline__ void gemm2_argmax_sc_d96(const uint8_t* __restrict__ 
     argmax_sc_epilogue<G>(acc, inv, alpha, cap, tp, M, N);
 }
 
-// Batch-invariant 2-zone FSK per-head (128-col) two-term NVFP4 GEMM on Head96_64 (2 blocks/SM, 224 threads).
+// Batch-invariant 2-zone FSK per-head (128-col) two-term NVFP4 GEMM on Head96_128_Ks2 (KS=2, 1 stage = 1 full head).
 template <bool B1 = false>
 __device__ __forceinline__ void gemm2_head128_96_fsk(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
                                                      const float* __restrict__ inv_head, const uint32_t* __restrict__ w,
                                                      const uint8_t* __restrict__ ws, float alpha,
                                                      __nv_bfloat16* __restrict__ out, float* __restrict__ partials,
                                                      int M, int N, int K, int z_col, int splits) {
-    using G = Head96_64;
-    constexpr int BM = G::BM, BN = G::BN, STAGES = G::STAGES, PAIR = G::PAIR;
-    constexpr int MT = G::MT, NT = G::NT, WM = G::WM, WN = G::WN;
+    using G = Head96_128_Ks2;
+    constexpr int BM = G::BM, BN = G::BN, STAGES = G::STAGES, MT = G::MT, NT = G::NT, NB = G::NB;
+    constexpr int WM = G::WM, WN = G::WN, WARPS = G::WARPS, BYTES = G::BYTES;
     using Stage = typename G::Stage;
     const int rows_t = (M + BM - 1) / BM;
     const int grp = blockIdx.x / rows_t, rt_blk = blockIdx.x % rows_t, m0 = rt_blk * BM;
-    const int KG = K / 64, n_heads = K / 128;
+    const int KG = K / 64, NBt = (N + 63) / 64, n_heads = K / 128;
     const int c0 = z_col / BN, c1 = (N - z_col + BN - 1) / BN;
     const bool is_split = grp >= c0;
-    int n0, split_id = 0, step_beg = 0, step_end = KG;
+    int n0, split_id = 0, h_beg = 0, h_end = n_heads;
     if (!is_split) {
         n0 = grp * BN;
     } else {
         const int u = grp - c0;
         split_id = u / c1;
         n0 = z_col + (u % c1) * BN;
-        step_beg = ((n_heads * split_id) / splits) * 2;
-        step_end = ((n_heads * (split_id + 1)) / splits) * 2;
+        h_beg = (n_heads * split_id) / splits;
+        h_end = (n_heads * (split_id + 1)) / splits;
     }
-    const int nsteps = step_end - step_beg;
+    const int nheads_run = h_end - h_beg;
     extern __shared__ __align__(128) unsigned char smem_raw[];
     Stage* st = reinterpret_cast<Stage*>(smem_raw);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
@@ -313,16 +328,57 @@ __device__ __forceinline__ void gemm2_head128_96_fsk(const uint8_t* __restrict__
 #pragma unroll
         for (int s = 0; s < STAGES; ++s) {
             mbar_init(full + s * 8, 1);
-            mbar_init(empty + s * 8, G::WARPS);
+            mbar_init(empty + s * 8, WARPS);
         }
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     }
     __syncthreads();
     tf_common::pdl_wait();
 
-    if (warp == G::WARPS) {
-        producer96<G, BF16>(Operands{codes, xs, w, ws, nullptr, nullptr, M, N, K}, m0, n0, step_beg, nsteps, base, full,
-                            empty);
+    if (warp == WARPS) {
+        const int max_rt = (M - 1) >> 7;
+        const int rt0 = min(m0 >> 7, max_rt), rm0 = m0 & 127;
+        const int n0_rows = min(BM, 128 - rm0), n1_rows = BM - n0_rows;
+        const int rt1 = min((m0 >> 7) + 1, max_rt);
+        const int b_off = n1_rows > 0 ? 16 : 8, total_pieces = b_off + 2 * NB;
+        const uint8_t* src = nullptr;
+        uint32_t dst = 0, stride = 0, xfer = 0;
+        uint64_t pol = 0;
+        if (lane < total_pieces) {
+            if (lane < b_off) {
+                const bool p1 = lane >= 8;
+                const int l = p1 ? lane - 8 : lane;
+                const bool is_sa = l >= 4;
+                const int idx = is_sa ? l - 4 : l, kk = idx >> 1, h = idx & 1;
+                const int row_b = is_sa ? 4 : 32, plane_b = is_sa ? 512 : 4096;
+                stride = plane_b * 4;
+                xfer = (p1 ? n1_rows : n0_rows) * row_b;
+                src = (is_sa ? xs : codes) + static_cast<size_t>(p1 ? rt1 : rt0) * KG * (plane_b * 2) +
+                      static_cast<size_t>(kk * 2 + h) * plane_b + (p1 ? 0 : static_cast<size_t>(rm0) * row_b);
+                dst = (is_sa ? offsetof(Stage, sa) : offsetof(Stage, a)) + idx * (BM * row_b) +
+                      (p1 ? n0_rows * row_b : 0);
+                pol = tf_common::l2_evict_last_policy();
+            } else {
+                const int bi = lane - b_off, bt = bi % NB, sc = bi / NB;
+                const int tile = min(n0 / 64 + bt, NBt - 1);
+                stride = sc ? 512 : 4096;
+                xfer = stride;
+                src = (sc ? ws : reinterpret_cast<const uint8_t*>(w)) + static_cast<size_t>(tile) * KG * (sc ? 256 : 2048);
+                dst = sc ? offsetof(Stage, sb) + bt * 512 : offsetof(Stage, b) + bt * 4096;
+                pol = l2_evict_normal();
+            }
+        }
+        for (int hi = 0; hi < nheads_run; ++hi) {
+            const int s = hi % STAGES;
+            if (hi >= STAGES) mbar_wait(empty + s * 8, (hi / STAGES - 1) & 1);
+            const uint32_t bar = full + s * 8;
+            if (lane == 0) mbar_expect(bar, BYTES);
+            __syncwarp();
+            if (lane < total_pieces)
+                bulk(base + s * BYTES + dst, src + static_cast<size_t>(h_beg + hi) * stride, xfer, bar, pol);
+        }
+        for (int hi = nheads_run > STAGES ? nheads_run - STAGES : 0; hi < nheads_run; ++hi)
+            mbar_wait(full + (hi % STAGES) * 8, (hi / STAGES) & 1);
         return;
     }
 
@@ -332,56 +388,60 @@ __device__ __forceinline__ void gemm2_head128_96_fsk(const uint8_t* __restrict__
 #pragma unroll
         for (int j = 0; j < NT; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
 
-    float sub[MT][NT][4];
-    for (int step = 0; step < nsteps; ++step) {
-        if ((step & 1) == 0) {
-#pragma unroll
-            for (int i = 0; i < MT; ++i)
-#pragma unroll
-                for (int j = 0; j < NT; ++j) sub[i][j][0] = sub[i][j][1] = sub[i][j][2] = sub[i][j][3] = 0.0f;
-        }
-        const int s = step % STAGES;
-        mbar_wait(full + s * 8, (step / STAGES) & 1);
+    for (int hi = 0; hi < nheads_run; ++hi) {
+        const int s = hi % STAGES;
+        mbar_wait(full + s * 8, (hi / STAGES) & 1);
         const Stage& p = st[s];
-        uint2 b[NT];
-        uint32_t sb[NT];
+        const int kh = h_beg + hi;
+        uint2 b0[NT], b1[NT];
+        uint32_t sb0[NT], sb1[NT];
 #pragma unroll
         for (int j = 0; j < NT; ++j) {
-            const int nt_idx = G::template frag<BF16>(wn, j);
+            const int nt_idx = wn * NT + j;
 #if TF_QMM_FRAG
-            b[j] = p.b[nt_idx >> 3][0][(nt_idx & 7) * 32 + g * 4 + t];
+            b0[j] = p.b[nt_idx >> 3][0][(nt_idx & 7) * 32 + g * 4 + t];
+            b1[j] = p.b[nt_idx >> 3][1][(nt_idx & 7) * 32 + g * 4 + t];
 #else
-            b[j] = B1 ? frag_b1(&p.b[nt_idx >> 3][0][(nt_idx & 7) * 32], g, t)
-                      : frag_b2(&p.b[nt_idx >> 3][0][(nt_idx & 7) * 32], g, sel, sh);
+            b0[j] = B1 ? frag_b1(&p.b[nt_idx >> 3][0][(nt_idx & 7) * 32], g, t)
+                       : frag_b2(&p.b[nt_idx >> 3][0][(nt_idx & 7) * 32], g, sel, sh);
+            b1[j] = B1 ? frag_b1(&p.b[nt_idx >> 3][1][(nt_idx & 7) * 32], g, t)
+                       : frag_b2(&p.b[nt_idx >> 3][1][(nt_idx & 7) * 32], g, sel, sh);
 #endif
-            sb[j] = p.sb[nt_idx >> 3][0][(nt_idx & 7) * 8 + g];
+            sb0[j] = p.sb[nt_idx >> 3][0][(nt_idx & 7) * 8 + g];
+            sb1[j] = p.sb[nt_idx >> 3][1][(nt_idx & 7) * 8 + g];
         }
 #pragma unroll
         for (int i = 0; i < MT; ++i) {
+            float sub[NT][4];
+#pragma unroll
+            for (int j = 0; j < NT; ++j) sub[j][0] = sub[j][1] = sub[j][2] = sub[j][3] = 0.0f;
             const int r0 = wm * (BM / WM) + i * 16, r = r0 + lrow;
+            const int ch = mma4::chunk<mma4::A4>(r, lchunk), sidx = r0 + g + (t & 1) * 8;
 #pragma unroll
-            for (int h = 0; h < PAIR; ++h) {
+            for (int h = 0; h < 2; ++h) {
                 uint32_t a[4];
-                qmm_frag::ldmatrix4(a, &p.a[h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
-                const uint32_t sa = p.sa[h][r0 + g + (t & 1) * 8];
+                qmm_frag::ldmatrix4(a, &p.a[0][h][r][ch]);
+                const uint32_t sa = p.sa[0][h][sidx];
 #pragma unroll
-                for (int j = 0; j < NT; ++j) mma4::mma_fp4(sub[i][j], a, b[j].x, b[j].y, sa, sb[j]);
+                for (int j = 0; j < NT; ++j) mma4::mma_fp4(sub[j], a, b0[j].x, b0[j].y, sa, sb0[j]);
             }
-        }
-        if ((step & 1) == 1) {
-            const int kh = (step_beg + step) >> 1;
 #pragma unroll
-            for (int i = 0; i < MT; ++i) {
-                const int r0 = m0 + wm * (BM / WM) + i * 16 + g, r1 = r0 + 8;
-                const float sc0 = (r0 < M) ? inv_head[static_cast<size_t>(r0) * n_heads + kh] : 0.0f;
-                const float sc1 = (r1 < M) ? inv_head[static_cast<size_t>(r1) * n_heads + kh] : 0.0f;
+            for (int h = 0; h < 2; ++h) {
+                uint32_t a[4];
+                qmm_frag::ldmatrix4(a, &p.a[1][h][r][ch]);
+                const uint32_t sa = p.sa[1][h][sidx];
 #pragma unroll
-                for (int j = 0; j < NT; ++j) {
-                    acc[i][j][0] = __fmaf_rn(sub[i][j][0], sc0, acc[i][j][0]);
-                    acc[i][j][1] = __fmaf_rn(sub[i][j][1], sc0, acc[i][j][1]);
-                    acc[i][j][2] = __fmaf_rn(sub[i][j][2], sc1, acc[i][j][2]);
-                    acc[i][j][3] = __fmaf_rn(sub[i][j][3], sc1, acc[i][j][3]);
-                }
+                for (int j = 0; j < NT; ++j) mma4::mma_fp4(sub[j], a, b1[j].x, b1[j].y, sa, sb1[j]);
+            }
+            const int gr0 = m0 + r0 + g, gr1 = gr0 + 8;
+            const float sc0 = (gr0 < M) ? inv_head[static_cast<size_t>(gr0) * n_heads + kh] : 0.0f;
+            const float sc1 = (gr1 < M) ? inv_head[static_cast<size_t>(gr1) * n_heads + kh] : 0.0f;
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                acc[i][j][0] = __fmaf_rn(sub[j][0], sc0, acc[i][j][0]);
+                acc[i][j][1] = __fmaf_rn(sub[j][1], sc0, acc[i][j][1]);
+                acc[i][j][2] = __fmaf_rn(sub[j][2], sc1, acc[i][j][2]);
+                acc[i][j][3] = __fmaf_rn(sub[j][3], sc1, acc[i][j][3]);
             }
         }
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -394,7 +454,7 @@ __device__ __forceinline__ void gemm2_head128_96_fsk(const uint8_t* __restrict__
             const int r0 = m0 + wm * (BM / WM) + i * 16 + g, r1 = r0 + 8;
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
-                const int c = n0 + G::template frag<BF16>(wn, j) * 8 + t * 2;
+                const int c = n0 + (wn * NT + j) * 8 + t * 2;
                 if (r0 < M && c < N)
                     *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(r0) * N + c) =
                         __floats2bfloat162_rn(acc[i][j][0] * alpha, acc[i][j][1] * alpha);
@@ -411,7 +471,7 @@ __device__ __forceinline__ void gemm2_head128_96_fsk(const uint8_t* __restrict__
             const int r0 = m0 + wm * (BM / WM) + i * 16 + g, r1 = r0 + 8;
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
-                const int c = n0 + G::template frag<BF16>(wn, j) * 8 + t * 2;
+                const int c = n0 + (wn * NT + j) * 8 + t * 2;
                 if (r0 < M && c < N)
                     *reinterpret_cast<float2*>(dst_base + static_cast<size_t>(r0) * split_w + (c - z_col)) =
                         make_float2(acc[i][j][0], acc[i][j][1]);
