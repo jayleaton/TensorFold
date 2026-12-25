@@ -8,7 +8,7 @@ const Function = cuda.Function;
 const Stream = cuda.Stream;
 
 pub const page: usize = 512;
-pub const max_segs: usize = 8;
+pub const max_segs: usize = 16;
 pub const gqa_max_segs: usize = 16;
 pub const pattn_rows: usize = 16;
 pub const pattn_heads: usize = 4;
@@ -174,6 +174,6 @@ test "kv8 format default, shared bytes, and AttnSegsI8 ABI size" {
     try std.testing.expectEqual(KvFmt.bf16, selectKvFmt(0));
     try std.testing.expectEqual(KvFmt.i8_wht, selectKvFmt(1));
     try std.testing.expectEqual(@as(u32, 16896), pattn_smem);
-    try std.testing.expectEqual(@as(usize, 432), @sizeOf(AttnSegsI8));
+    try std.testing.expectEqual(@as(usize, 848), @sizeOf(AttnSegsI8));
     try std.testing.expectEqual(@as(usize, 384), @sizeOf(GqaSegsI8));
 }

@@ -93,7 +93,12 @@ tf_mg_attn_gqa_128_i8_wht_segs(const tf_mg_kv8::GqaSegsI8 sg, const __nv_bfloat1
 }
 
 // Exact logical-tile tree verify GQA attention over paged i8_wht KV caches (1..16 tree rows/stream).
-extern "C" __global__ void __launch_bounds__(128, 2)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#define KV8_TREE_MIN_BLKS 3
+#else
+#define KV8_TREE_MIN_BLKS 2
+#endif
+extern "C" __global__ void __launch_bounds__(128, KV8_TREE_MIN_BLKS)
 tf_mg_attn_gqa_128_i8_wht_tree_segs(const tf_mg_kv8::GqaSegsI8 sg, const __nv_bfloat16* __restrict__ q,
                                     const int8_t* __restrict__ kc, const int8_t* __restrict__ vc,
                                     const float* __restrict__ ks, const float* __restrict__ vs,

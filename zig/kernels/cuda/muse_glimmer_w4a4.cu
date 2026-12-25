@@ -47,10 +47,13 @@ extern "C" __global__ void __launch_bounds__(256)
     for (int w = 1; w < 8; ++w) amax = tf_mg4::max_nan(amax, red[w]);
     const float g = 2688.0f / fmaxf(amax, 1e-12f);
     if (threadIdx.x == 0) inv[row] = 1.0f / g;
-    for (int blk = threadIdx.x; blk < nb; blk += 256) {
-        uint2 w;
-        const uint32_t sf = tf_mg4::block4(src + 2 * blk, g, w);
-        tf_mg4::put(codes, scales, row, blk, K, w, sf);
+    const int nb_up = (nb + 31) & ~31, kg = K / 64;
+    for (int blk = threadIdx.x; blk < nb_up; blk += 256) {
+        const bool act = blk < nb;
+        uint2 w = make_uint2(0, 0);
+        uint32_t sf = 0;
+        if (act) sf = tf_mg4::block4(src + 2 * blk, g, w);
+        tf_mg4::put_coal(codes, scales, row, blk >> 2, blk & 3, kg, w, sf, act);
     }
 }
 
@@ -61,15 +64,17 @@ extern "C" __global__ void __launch_bounds__(256)
                           uint8_t* __restrict__ scales, float* __restrict__ inv) {
     tf_common::pdl_wait();
     tf_common::pdl_launch();
-    const int row = blockIdx.x, nb = K / 16;
+    const int row = blockIdx.x, nb = K / 16, nb_up = (nb + 31) & ~31, kg = K / 64;
     const uint4* src = reinterpret_cast<const uint4*>(x + static_cast<size_t>(row) * ldx);
     const float amax = __uint_as_float(row_amax[row]);
     const float g = 2688.0f / fmaxf(amax, 1e-12f);
     if (threadIdx.x == 0) inv[row] = 1.0f / g;
-    for (int blk = threadIdx.x; blk < nb; blk += 256) {
-        uint2 w;
-        const uint32_t sf = tf_mg4::block4(src + 2 * blk, g, w);
-        tf_mg4::put(codes, scales, row, blk, K, w, sf);
+    for (int blk = threadIdx.x; blk < nb_up; blk += 256) {
+        const bool act = blk < nb;
+        uint2 w = make_uint2(0, 0);
+        uint32_t sf = 0;
+        if (act) sf = tf_mg4::block4(src + 2 * blk, g, w);
+        tf_mg4::put_coal(codes, scales, row, blk >> 2, blk & 3, kg, w, sf, act);
     }
 }
 

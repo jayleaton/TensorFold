@@ -15,7 +15,7 @@ pub const cuda = [_]R{
         },
     },
     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_quant", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_quant", .threads = 128, .min_sm = 120 }, .usage = .{ .{ .regs = 34, .static = 0, .bound = 128 }, .{ .regs = 34, .static = 0, .bound = 128 }, .{ .regs = 34, .static = 0, .bound = 128 }, .{ .regs = 34, .static = 0, .bound = 128 }, .{ .regs = 34, .static = 0, .bound = 128 } } },
-    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_quant_row", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_quant_row", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 38, .static = 128, .bound = 256 }, .{ .regs = 38, .static = 128, .bound = 256 }, .{ .regs = 38, .static = 128, .bound = 256 }, .{ .regs = 38, .static = 128, .bound = 256 }, .{ .regs = 38, .static = 128, .bound = 256 } } },
+    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_quant_row", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_quant_row", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 40, .static = 128, .bound = 256 }, .{ .regs = 40, .static = 128, .bound = 256 }, .{ .regs = 40, .static = 128, .bound = 256 }, .{ .regs = 40, .static = 128, .bound = 256 }, .{ .regs = 40, .static = 128, .bound = 256 } } },
     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_quant_row_amax", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_quant_row_amax", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 39, .static = 0, .bound = 256 }, .{ .regs = 39, .static = 0, .bound = 256 }, .{ .regs = 39, .static = 0, .bound = 256 }, .{ .regs = 39, .static = 0, .bound = 256 }, .{ .regs = 39, .static = 0, .bound = 256 } } },
     .{ .launch = .{ .name = "muse_glimmer_w4a4_frag tf_mg4_quant_row_amax", .image = "muse_glimmer_w4a4_frag", .symbol = "tf_mg4_quant_row_amax", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 39, .static = 0, .bound = 256 }, .{ .regs = 39, .static = 0, .bound = 256 }, .{ .regs = 39, .static = 0, .bound = 256 }, .{ .regs = 39, .static = 0, .bound = 256 }, .{ .regs = 39, .static = 0, .bound = 256 } } },
     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm", .threads = 256, .dynamic = 82992, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 224, .static = 0, .bound = 256 }, .{ .regs = 224, .static = 0, .bound = 256 }, .{ .regs = 224, .static = 0, .bound = 256 }, .{ .regs = 224, .static = 0, .bound = 256 }, .{ .regs = 224, .static = 0, .bound = 256 } } },
@@ -266,13 +266,13 @@ pub const cuda = [_]R{
         },
     },
     .{
-        .launch = .{ .name = "muse_glimmer tf_qk_rows_w_tree", .image = "qk_rows", .symbol = "tf_qk_rows_w_tree", .threads = 128 },
+        .launch = .{ .name = "muse_glimmer tf_qk_rows_w_tree", .image = "qk_rows", .symbol = "tf_qk_rows_w_tree", .threads = 288 },
         .usage = .{
-            .{ .regs = 32, .static = 0, .bound = 128 },
-            .{ .regs = 39, .static = 0, .bound = 128 },
-            .{ .regs = 39, .static = 0, .bound = 128 },
-            .{ .regs = 38, .static = 0, .bound = 128 },
-            .{ .regs = 38, .static = 0, .bound = 128 },
+            .{ .regs = 56, .static = 512, .bound = 288 },
+            .{ .regs = 56, .static = 512, .bound = 288 },
+            .{ .regs = 56, .static = 512, .bound = 288 },
+            .{ .regs = 56, .static = 512, .bound = 288 },
+            .{ .regs = 56, .static = 512, .bound = 288 },
         },
     },
     .{
@@ -368,11 +368,11 @@ pub const cuda = [_]R{
     .{
         .launch = .{ .name = "muse_glimmer_kv8 tf_mg_attn_gqa_128_i8_wht_tree_segs", .image = "muse_glimmer_kv8", .symbol = "tf_mg_attn_gqa_128_i8_wht_tree_segs", .threads = 128, .dynamic = 16896 },
         .usage = .{
-            .{ .regs = 255, .static = 0, .bound = 128 },
-            .{ .regs = 255, .static = 0, .bound = 128 },
-            .{ .regs = 255, .static = 0, .bound = 128 },
-            .{ .regs = 254, .static = 0, .bound = 128 },
-            .{ .regs = 246, .static = 0, .bound = 128 },
+            .{ .regs = 185, .static = 8992, .bound = 128 },
+            .{ .regs = 175, .static = 8992, .bound = 128 },
+            .{ .regs = 175, .static = 8992, .bound = 128 },
+            .{ .regs = 184, .static = 8992, .bound = 128 },
+            .{ .regs = 168, .static = 8992, .bound = 128 },
         },
     },
     .{

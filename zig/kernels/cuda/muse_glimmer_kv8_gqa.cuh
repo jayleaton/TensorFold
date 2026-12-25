@@ -22,7 +22,7 @@ constexpr int D = 128;
 constexpr int PAGE = 512;
 constexpr int TILE = 64;
 constexpr int GMAX = 16;
-constexpr int MAXSEG = 8;
+constexpr int MAXSEG = 16;
 constexpr float WHT_SCALE = 0.08838834764831844f;
 
 struct AttnSegsI8 {

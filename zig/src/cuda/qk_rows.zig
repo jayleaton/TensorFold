@@ -156,9 +156,8 @@ pub const QkRows = struct {
         a.add(@as(i32, @intCast(h)));
         a.add(@as(i32, @intCast(hk)));
         a.add(eps);
-        const heads = h + (if (src.v != 0) 2 * hk else hk);
-        const grid: launch_.Dim3 = .{ .x = @intCast(n), .y = @intCast((heads + 3) / 4), .z = 1 };
-        try launch_.launch(g.warp_tree_fn, .{ .grid = grid, .block = .{ .x = 128 }, .pdl = g.pdl }, s, &a);
+        const grid: launch_.Dim3 = .{ .x = @intCast(n), .y = 1, .z = 1 };
+        try launch_.launch(g.warp_tree_fn, .{ .grid = grid, .block = .{ .x = 288 }, .pdl = g.pdl }, s, &a);
     }
 
     /// tf_qk_rows_l2 (or `f`, a control with its arguments) on the shape's RoPE, q scale and caches.

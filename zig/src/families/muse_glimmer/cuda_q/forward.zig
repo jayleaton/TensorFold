@@ -190,8 +190,8 @@ const Pass = struct {
         };
         var row0: usize = 0;
         var at: usize = 0;
-        while (at < p.chains.len) : (at += kern.max_segs) {
-            const group = p.chains[at..@min(p.chains.len, at + kern.max_segs)];
+        while (at < p.chains.len) : (at += kern.kv8_mod.max_segs) {
+            const group = p.chains[at..@min(p.chains.len, at + kern.kv8_mod.max_segs)];
             var sg = std.mem.zeroes(kern.AttnSegsI8);
             var rows: usize = 0;
             for (group, 0..) |ch, j| {

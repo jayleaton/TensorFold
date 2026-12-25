@@ -2,6 +2,7 @@
 #pragma once
 
 #include "muse_glimmer_w4a4_core.cuh"
+#include "muse_glimmer_w4a4_quant.cuh"
 #include "common/reduce.cuh"
 
 namespace tf_mg4 {
@@ -42,11 +43,13 @@ __device__ __forceinline__ void quant1_from_smem(const uint4* s_row, float amax,
     for (int w = 1; w < 8; ++w) amax = max_nan(amax, red[w]);
     const float g = 2688.0f / fmaxf(amax, 1e-12f);
     if (threadIdx.x == 0) inv[row] = 1.0f / g;
-    const int nb = width / 16;
-    for (int blk = threadIdx.x; blk < nb; blk += 256) {
-        uint2 wq;
-        const uint32_t sf = block4(s_row + 2 * blk, g, wq);
-        put(codes, scales, row, blk, width, wq, sf);
+    const int nb = width / 16, nb_up = (nb + 31) & ~31, kg = width / 64;
+    for (int blk = threadIdx.x; blk < nb_up; blk += 256) {
+        const bool act = blk < nb;
+        uint2 wq = make_uint2(0, 0);
+        uint32_t sf = 0;
+        if (act) sf = block4(s_row + 2 * blk, g, wq);
+        put_coal(codes, scales, row, blk >> 2, blk & 3, kg, wq, sf, act);
     }
 }
 
