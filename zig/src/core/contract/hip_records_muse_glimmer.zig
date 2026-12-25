@@ -23,7 +23,7 @@ pub const records = [_]Record{
         .{ .vgprs = 0, .served = false },
         .{ .vgprs = 0, .served = false },
         .{ .vgprs = 0, .served = false },
-        .{ .vgprs = 42, .sgprs = 26, .lds = 26656, .private = 0, .bound = 256, .wave = 32 },
+        .{ .vgprs = 51, .sgprs = 26, .lds = 13344, .private = 0, .bound = 256, .wave = 32 },
     } },
     .{ .launch = .{ .name = "Muse Glimmer tf_mg_post_add_rms_quant_fp8", .symbol = "tf_mg_post_add_rms_quant_fp8", .image = "muse_glimmer", .threads = 256 }, .usage = .{
         .{ .vgprs = 0, .served = false },

@@ -146,35 +146,44 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms(const 
     for (int i = threadIdx.x; i < n; i += kThreads) x[base + i] = B(float(h[base + i]) * inv2 * nw[i]);
 }
 
-// Fused tf_mg_post_add_rms + tf_mg_pre_quant_i8_128 for kHidden (6656): coalesced u32x4 staging through LDS with the exact
-// sum order of post_add_held<26>, producing bit-identical h, optional bf16 x, xq (m, 6656) int8, and xsc_t (52, m) fp32.
+__device__ __forceinline__ uint32_t pack_i8_4_mg(float f0, float f1, float f2, float f3, float inv) {
+    constexpr float kRnd = 12582912.f;
+    const float c0 = fminf(127.f, fmaxf(-127.f, f0 * inv));
+    const float c1 = fminf(127.f, fmaxf(-127.f, f1 * inv));
+    const float c2 = fminf(127.f, fmaxf(-127.f, f2 * inv));
+    const float c3 = fminf(127.f, fmaxf(-127.f, f3 * inv));
+    const uint32_t q0 = __float_as_uint(c0 + kRnd);
+    const uint32_t q1 = __float_as_uint(c1 + kRnd);
+    const uint32_t q2 = __float_as_uint(c2 + kRnd);
+    const uint32_t q3 = __float_as_uint(c3 + kRnd);
+    const uint32_t lo = __builtin_amdgcn_perm(q1, q0, 0x00000400u);
+    const uint32_t hi = __builtin_amdgcn_perm(q3, q2, 0x00000400u);
+    return __builtin_amdgcn_perm(hi, lo, 0x05040100u);
+}
+
+// Fused tf_mg_post_add_rms + tf_mg_pre_quant_i8_128 for kHidden (6656): keeps o in registers and stages only h
+// through 13.3 KiB LDS (8 WG/CU, one fewer barrier), bit-identical to post_add_held<26> then quant_i8_128.
 extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms_quant_i8_128(
     const B* __restrict__ o, B* __restrict__ h, const float* __restrict__ pw, float peps, const float* __restrict__ nw,
     float neps, B* __restrict__ x, int8_t* __restrict__ xq, float* __restrict__ xsc_t, int m) {
 #if TF_DEVICE_WMMA_GFX12
     constexpr int P = kHidden / kThreads;
     constexpr int V8 = kHidden / 8;
-    __shared__ uint16_t so[kHidden];
     __shared__ uint16_t sh[kHidden];
     __shared__ float red[kThreads / 32];
     const int r = blockIdx.x;
     const long long base = static_cast<long long>(r) * kHidden;
     const int tid = threadIdx.x, lane = tid & 31;
 
-    const u32x4_mg* ov4 = reinterpret_cast<const u32x4_mg*>(o + base);
-    const u32x4_mg* hv4 = reinterpret_cast<const u32x4_mg*>(h + base);
-    u32x4_mg* so4 = reinterpret_cast<u32x4_mg*>(so);
-    u32x4_mg* sh4 = reinterpret_cast<u32x4_mg*>(sh);
-    for (int i = tid; i < V8; i += kThreads) {
-        so4[i] = ov4[i];
-        sh4[i] = hv4[i];
-    }
-    __syncthreads();
-
+    const uint16_t* ob = reinterpret_cast<const uint16_t*>(o + base);
+    uint16_t* hb_g = reinterpret_cast<uint16_t*>(h + base);
+    uint16_t ov[P];
     float sq = 0.f;
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-        const float v = bf(so[tid + j * kThreads]);
+        const uint16_t u = ob[tid + j * kThreads];
+        ov[j] = u;
+        const float v = bf(u);
         sq += v * v;
     }
     const float inv = rsqrtf(block_sum(sq, red) / static_cast<float>(kHidden) + peps);
@@ -183,14 +192,15 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms_quant_
 #pragma unroll
     for (int j = 0; j < P; ++j) {
         const int idx = tid + j * kThreads;
-        const float rv = bf(f2bf_mg(bf(so[idx]) * inv * pw[idx]));
-        const uint16_t hb = f2bf_mg(bf(sh[idx]) + rv);
+        const float rv = bf(f2bf_mg(bf(ov[j]) * inv * pw[idx]));
+        const uint16_t hb = f2bf_mg(bf(hb_g[idx]) + rv);
         sh[idx] = hb;
         const float v = bf(hb);
         sq2 += v * v;
     }
     const float inv2 = rsqrtf(block_sum(sq2, red) / static_cast<float>(kHidden) + neps);
 
+    const u32x4_mg* sh4 = reinterpret_cast<const u32x4_mg*>(sh);
     u32x4_mg* h_out4 = reinterpret_cast<u32x4_mg*>(h + base);
     u32x4_mg* x_out4 = x ? reinterpret_cast<u32x4_mg*>(x + base) : nullptr;
     uint2* q_out = reinterpret_cast<uint2*>(xq + base);
@@ -229,13 +239,8 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms_quant_
         if ((lane & 15) == 0) xsc_t[static_cast<long long>(gidx) * m + r] = sc;
         uint32_t b0 = 0, b1 = 0;
         if (fin && am > 0.f) {
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int v0 = max(-127, min(127, __float2int_rn(f[j] * qinv)));
-                const int v1 = max(-127, min(127, __float2int_rn(f[j + 4] * qinv)));
-                b0 |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v0))) << (8 * j));
-                b1 |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v1))) << (8 * j));
-            }
+            b0 = pack_i8_4_mg(f[0], f[1], f[2], f[3], qinv);
+            b1 = pack_i8_4_mg(f[4], f[5], f[6], f[7], qinv);
         }
         q_out[i] = uint2{b0, b1};
     }

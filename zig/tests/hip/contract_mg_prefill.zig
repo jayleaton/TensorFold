@@ -85,6 +85,18 @@ pub const registrations = [_]Reg{
     .{ .name = "control: mg_prefill I8 w128 gemm storing NaN as 0", .arm = .i8_w128, .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_i8_w128_drop_nan", .gate = .nonfinite } },
 };
 
+const Q128Reg = struct {
+    name: []const u8,
+    layout: Layout = .native,
+    control: ?struct { symbol: [:0]const u8, gate: g.Gate } = null,
+};
+
+const q128_regs = [_]Q128Reg{
+    .{ .name = base ++ "opt-in FP8 tf_mg_pre_swiglu_fp8_q128 (checkpoint layout) == swiglu_fp8_tall then quant_i8_128" },
+    .{ .name = base ++ "opt-in FP8 tf_mg_pre_swiglu_fp8_q128 (records) == swiglu_fp8_tall then quant_i8_128", .layout = .records },
+    .{ .name = "control: mg_prefill FP8 swiglu_q128 without its last K step", .layout = .records, .control = .{ .symbol = "tf_ctl_mg_pre_swiglu_fp8_q128_short_tail", .gate = .shapes } },
+};
+
 /// The `mg_prefill` contract entry (contract_families.zig): every registration, then the controls.
 pub fn run(a: std.mem.Allocator, _: std.Io, profile: Profile) anyerror!g.Tally {
     var r = try hip.Runtime.open();
@@ -107,8 +119,15 @@ pub fn run(a: std.mem.Allocator, _: std.Io, profile: Profile) anyerror!g.Tally {
     var cases: [registrations.len]Case = undefined;
     for (&cases, registrations) |*x, reg| x.* = .{ .rig = .{ .a = a, .r = &r, .s = s }, .fns = &fns, .reg = reg, .profile = profile, .arena = .init(a), .silu_mul = try ops.function("tf_silu_mul") };
     defer for (&cases) |*x| x.deinit();
-    var list: [registrations.len]g.Kernel = undefined;
-    for (&cases, &list) |*x, *k| {
+    var q128_cases: [q128_regs.len]Q128Case = undefined;
+    for (&q128_cases, q128_regs) |*x, reg| x.* = .{ .rig = .{ .a = a, .r = &r, .s = s }, .fns = &fns, .reg = reg, .profile = profile, .arena = .init(a) };
+    defer for (&q128_cases) |*x| x.deinit();
+    var list: [registrations.len + q128_regs.len]g.Kernel = undefined;
+    for (&cases, list[0..registrations.len]) |*x, *k| {
+        if (x.reg.control) |ct| x.planted = try ctl.function(ct.symbol);
+        k.* = x.kernel();
+    }
+    for (&q128_cases, list[registrations.len..]) |*x, *k| {
         if (x.reg.control) |ct| x.planted = try ctl.function(ct.symbol);
         k.* = x.kernel();
     }
@@ -345,5 +364,121 @@ pub const Case = struct {
 
     fn scratchOutputs(t: *Case, a: *mg.Args) !void {
         for (a.seg[0..if (t.reg.pair) 1 else @as(usize, @intCast(a.nseg))]) |*sg| sg.y = try t.rig.scratch(t.outLen(sg.*));
+    }
+};
+
+/// Fused FP8 SwiGLU + G=128 INT8 quantizer under the replacement contract: bit-equal to swiglu_fp8_tall then quant_i8_128.
+const Q128Case = struct {
+    const vt = g.hooks(Q128Case);
+    rig: Rig,
+    fns: *const mg.Kernels,
+    reg: Q128Reg,
+    profile: Profile,
+    arena: std.heap.ArenaAllocator,
+    planted: ?hip.Function = null,
+    host: ?ref.Host = null,
+    args: mg.Args = undefined,
+    x: u64 = 0,
+    q: u64 = 0,
+    sc: u64 = 0,
+    want: []const u8 = &.{},
+
+    pub fn deinit(t: *Q128Case) void {
+        t.arena.deinit();
+        t.rig.deinit();
+    }
+
+    fn q128Spec(reg: Q128Reg, profile: Profile) c.Spec {
+        const k_tile: c.Tile = switch (reg.layout) {
+            .records => .{ .size = 512, .step = 256, .min = 256 },
+            .native => .{ .size = 128, .step = 64, .min = 64 },
+        };
+        return .{
+            .name = reg.name,
+            .replaces = "tf_mg_pre_swiglu_fp8_tall then tf_mg_pre_quant_i8_128",
+            .nan = .{ .stated = "byte-identical to tf_mg_pre_swiglu_fp8_tall then tf_mg_pre_quant_i8_128" },
+            .accum = .none,
+            .depth = depth,
+            .out = .bf16,
+            .served = if (profile == .smoke or reg.control != null) bytes_served[0..2] else &bytes_served,
+            .tiles = .{ .{ .size = 256 }, .{ .size = 256, .step = 256, .min = 256 }, k_tile },
+        };
+    }
+
+    pub fn kernel(t: *Q128Case) g.Kernel {
+        return .{ .spec = q128Spec(t.reg, t.profile), .ctx = t, .vt = &vt, .control = if (t.reg.control) |ct| ct.gate else null };
+    }
+
+    pub fn count(t: *Q128Case) usize {
+        return t.host.?.count();
+    }
+
+    pub fn prepare(t: *Q128Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+        const step: usize = if (t.reg.layout == .records) 256 else 64;
+        if (shape.rows == 0 or shape.n < 256 or shape.n % 256 != 0 or shape.k == 0 or shape.k % step != 0) return false;
+        t.rig.reset();
+        _ = t.arena.reset(.retain_capacity);
+        const a = t.arena.allocator();
+        t.host = try ref.build(a, shape, .fp8, true, fill, seed);
+        const h = &t.host.?;
+        const rows, const k, const half = .{ shape.rows, shape.k, h.w[0].n };
+        t.x = try t.rig.input(std.mem.sliceAsBytes(h.x));
+        var args: mg.Args = .{ .x = 0, .seg = undefined, .ldx = @intCast(k), .m = @intCast(rows), .n = @intCast(shape.n), .k = @intCast(k), .nseg = 2, .y_f32 = 0, .rec = @intFromBool(t.reg.layout == .records) };
+        @memset(&args.seg, .{ .w = 0, .y = 0, .s2 = 0, .ldy = 0, .n0 = 0, .n = 0 });
+        for (h.w, args.seg[0..2]) |w, *sg| {
+            const codes = if (t.reg.layout == .records) try ref.records(a, w, k) else w.codes;
+            sg.* = .{ .w = try t.rig.input(codes), .s2 = w.s2, .y = 0, .ldy = @intCast(half), .n0 = 0, .n = @intCast(half) };
+            if (t.reg.layout == .native) sg.s = try t.rig.input(w.scales);
+            sg.c = try t.rig.input(std.mem.sliceAsBytes(w.fold));
+        }
+        const q_out_bytes = rows * half;
+        const xsc_out_bytes = (half / 128) * rows * 4;
+        args.seg[0].y = try t.rig.output(q_out_bytes);
+        args.seg[1].y = try t.rig.output(xsc_out_bytes);
+        t.q = try t.rig.scratch(rows * k);
+        t.sc = try t.rig.scratch(rows * 4);
+        args.x = t.q;
+        args.xsc = t.sc;
+        t.args = args;
+
+        // Baseline: quantRows -> swigluFp8Tall -> quantI8_128
+        const st = t.rig.s.handle;
+        const act_bf16 = try t.rig.scratch(rows * half * 2);
+        const ref_q = try t.rig.scratch(q_out_bytes);
+        const ref_xsc = try t.rig.scratch(xsc_out_bytes);
+        try t.fns.quantRows(t.rig.r, t.x, args.ldx, args.m, args.k, t.q, t.sc, st);
+        var tall_args = args;
+        tall_args.seg[0].y = act_bf16;
+        tall_args.seg[1].y = 0;
+        try t.fns.swigluFp8Tall(t.rig.r, tall_args, st);
+        try t.fns.quantI8_128(t.rig.r, act_bf16, @intCast(half), args.m, @intCast(half), ref_q, ref_xsc, st);
+        var all: std.ArrayList(u8) = .empty;
+        try all.appendSlice(a, try t.rig.bytes(ref_q, q_out_bytes));
+        try all.appendSlice(a, try t.rig.bytes(ref_xsc, xsc_out_bytes));
+        t.want = all.items;
+        return true;
+    }
+
+    pub fn run(t: *Q128Case) !void {
+        const st = t.rig.s.handle;
+        try t.fns.quantRows(t.rig.r, t.x, t.args.ldx, t.args.m, t.args.k, t.q, t.sc, st);
+        const f = t.planted orelse t.fns.swiglu_fp8_q128;
+        try t.fns.with(t.rig.r, f, t.args, .{ .pair = true, .fp8 = true, .q128 = true }, st);
+        try t.rig.s.synchronize();
+    }
+
+    pub fn replaced(t: *Q128Case) ![]const u8 {
+        return t.want;
+    }
+
+    pub fn check(t: *Q128Case, _: g.Gate) !?[]const u8 {
+        const got = try t.rig.outputBytes();
+        if (!std.mem.eql(u8, got, t.want)) return "fused swiglu_fp8_q128 bytes differ from swiglu_fp8_tall then quant_i8_128";
+        return null;
+    }
+
+    pub fn reference(_: *Q128Case, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
     }
 };
