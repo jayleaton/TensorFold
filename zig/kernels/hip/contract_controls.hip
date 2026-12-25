@@ -577,9 +577,34 @@ TF_CTL_MG_PRE(tf_ctl_mg_pre_swiglu_short_tail, true, false, mg_pre_ctl::ShortTai
 TF_CTL_MG_PRE(tf_ctl_mg_pre_fp8_short_tail, false, true, mg_pre_ctl::ShortTail, 8)
 TF_CTL_MG_PRE(tf_ctl_mg_pre_tall_short_tail, false, false, mg_pre_ctl::ShortTail, 16)
 TF_CTL_MG_PRE(tf_ctl_mg_pre_tall_swiglu_short_tail, true, false, mg_pre_ctl::ShortTail, 16)
+extern "C" __global__ __launch_bounds__(32 * mg_pre::TALL) void tf_ctl_mg_pre_tall_swiglu_fp8_short_tail(mg_pre::Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    mg_pre::swiglu_fp8_tall<mg_pre_ctl::ShortTail>(a);
+#else
+    (void)a;
+#endif
+}
 // Gate 4: the accumulators rounded to bf16 after every K step.
 TF_CTL_MG_PRE(tf_ctl_mg_pre_bf16_sums, false, false, mg_pre_ctl::Bf16Sums, 8)
 // Gate 1: a NaN product stored as 0.
 TF_CTL_MG_PRE(tf_ctl_mg_pre_drop_nan, false, false, mg_pre_ctl::DropNan, 8)
 // Gate 3 against gemm_bf16 then tf_silu_mul: silu on the unrounded gate product.
 TF_CTL_MG_PRE(tf_ctl_mg_pre_swiglu_unrounded, true, false, mg_pre_ctl::Unrounded, 8)
+
+#if TF_DEVICE_WMMA_GFX12
+#define TF_CTL_MG_PRE_I8(name, PAIR, W128, Fault) \
+    extern "C" __global__ __launch_bounds__(32 * mg_pre::TALL) void name(mg_pre::Args a) { mg_pre::gemm_i8<PAIR, W128, Fault>(a); }
+#else
+#define TF_CTL_MG_PRE_I8(name, PAIR, W128, Fault) \
+    extern "C" __global__ __launch_bounds__(32 * mg_pre::TALL) void name(mg_pre::Args) {}
+#endif
+
+// W4A8 INT8 arm controls: dropped last 128-K group, bf16 inter-group sums, and dropped NaN.
+TF_CTL_MG_PRE_I8(tf_ctl_mg_pre_i8_short_tail, false, false, mg_pre_ctl::ShortTail)
+TF_CTL_MG_PRE_I8(tf_ctl_mg_pre_swiglu_i8_short_tail, true, false, mg_pre_ctl::ShortTail)
+TF_CTL_MG_PRE_I8(tf_ctl_mg_pre_i8_bf16_sums, false, false, mg_pre_ctl::Bf16Sums)
+TF_CTL_MG_PRE_I8(tf_ctl_mg_pre_i8_drop_nan, false, false, mg_pre_ctl::DropNan)
+TF_CTL_MG_PRE_I8(tf_ctl_mg_pre_i8_w128_short_tail, false, true, mg_pre_ctl::ShortTail)
+TF_CTL_MG_PRE_I8(tf_ctl_mg_pre_swiglu_i8_w128_short_tail, true, true, mg_pre_ctl::ShortTail)
+TF_CTL_MG_PRE_I8(tf_ctl_mg_pre_i8_w128_bf16_sums, false, true, mg_pre_ctl::Bf16Sums)
+TF_CTL_MG_PRE_I8(tf_ctl_mg_pre_i8_w128_drop_nan, false, true, mg_pre_ctl::DropNan)

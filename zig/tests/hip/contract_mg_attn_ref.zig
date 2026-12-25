@@ -397,7 +397,7 @@ const Job = struct {
         }
     }
 
-    /// i8mm: a tile under a sixteenth of every head's sum takes the high bytes' scores; within 2^-9, `either` marks it.
+    /// i8mm: a tile under half of every head's sum takes the high bytes' scores; within 2^-9, `either` marks it.
     fn pickScores(j: *Job, lo: usize, span: usize, m: *const [16]f64) void {
         var l: [16]f64 = @splat(0);
         var i: usize = 0;
@@ -408,7 +408,7 @@ const Job = struct {
                 x.* += @exp(j.high[k * 16 + hh] - top);
             };
             var reach: f64 = 0;
-            for (now, l) |x, before| reach = @max(reach, if (before > 0) 16 * x / before else inf);
+            for (now, l) |x, before| reach = @max(reach, if (before > 0) 2 * x / before else inf);
             @memset(j.either[i..end], @abs(reach - 1) < 0x1p-9);
             if (reach < 1 - 0x1p-9) @memcpy(j.scores[i * 16 .. end * 16], j.high[i * 16 .. end * 16]);
             for (i..end) |k| for (&l, m, 0..) |*x, top, hh| {

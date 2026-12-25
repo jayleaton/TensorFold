@@ -64,7 +64,10 @@ pub const Engine = struct {
     arena: hip.Arena,
     drawer: serve.draw.Drawer,
     scratch: Scratch,
-    meta: hip.HostBuffer,
+    meta: [2]hip.HostBuffer,
+    meta_done: [2]hip.abi.Event = .{ null, null },
+    meta_used: [2]bool = .{ false, false },
+    meta_idx: u1 = 0,
     kv: kv.Kv,
     /// Whether `size` has made the scratch, the metadata buffer and the pages.
     sized: bool = false,
@@ -160,8 +163,17 @@ pub const Engine = struct {
         e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(chunk, o.window));
         errdefer e.scratch.buffer.free();
         _ = try Scratch.plan(chunk, o.window, &e.scratch);
-        e.meta = try hip.HostBuffer.alloc(&e.driver, plan.metaBytes(chunk));
-        errdefer e.meta.free();
+        e.meta[0] = try hip.HostBuffer.alloc(&e.driver, plan.metaBytes(chunk));
+        errdefer e.meta[0].free();
+        e.meta[1] = try hip.HostBuffer.alloc(&e.driver, plan.metaBytes(chunk));
+        errdefer e.meta[1].free();
+        e.meta_done = .{ null, null };
+        e.meta_used = .{ false, false };
+        e.meta_idx = 0;
+        try check(&e.driver, e.driver.api.hipEventCreateWithFlags(&e.meta_done[0], hip.abi.event_disable_timing));
+        errdefer _ = e.driver.api.hipEventDestroy(e.meta_done[0]);
+        try check(&e.driver, e.driver.api.hipEventCreateWithFlags(&e.meta_done[1], hip.abi.event_disable_timing));
+        errdefer _ = e.driver.api.hipEventDestroy(e.meta_done[1]);
         e.cache_bytes = cache;
         e.cache_slots = o.cache_slots;
         e.kv = try kv.Kv.init(e.gpa, &e.driver, kv.Plan.of(o.window, chunk, round_rows, fit, pages));
@@ -195,7 +207,11 @@ pub const Engine = struct {
         e.graphs.deinit();
         if (e.sized) {
             e.kv.deinit(e.gpa);
-            e.meta.free();
+            for (e.meta_done) |ev| if (ev != null) {
+                _ = e.driver.api.hipEventDestroy(ev);
+            };
+            e.meta[1].free();
+            e.meta[0].free();
             e.scratch.buffer.free();
         }
         e.drawer.deinit();
@@ -235,6 +251,45 @@ pub const Engine = struct {
         try e.pre.gemm(&e.driver, a, e.stream.handle);
     }
 
+    fn i8Scratch(e: *const Engine, k: usize, rows: usize) struct { q: u64, xsc: u64 } {
+        const q_buf = e.scratch.q;
+        const xsc_buf = std.mem.alignForward(u64, q_buf + rows * k, 256);
+        const need = (xsc_buf - q_buf) + (k / @as(usize, @intCast(pre.k_i8_group))) * rows * 4;
+        // During l.o (`k <= hidden`), only `d.q` is dead (`d.att` is still read); during `mlp_down`, `d.q..d.att` are all dead.
+        const cap = if (k <= c.hidden) e.chunk * c.q_width * 2 else e.scratch.k - e.scratch.q;
+        std.debug.assert(need <= cap);
+        return .{ .q = q_buf, .xsc = xsc_buf };
+    }
+
+    fn i8ActScratch(e: *const Engine, rows: usize) struct { q: u64, xsc: u64 } {
+        const q_buf = e.scratch.act;
+        const xsc_buf = std.mem.alignForward(u64, q_buf + rows * c.hidden, 256);
+        const need = (xsc_buf - q_buf) + (c.hidden / @as(usize, @intCast(pre.k_i8_group))) * rows * 4;
+        std.debug.assert(need <= e.chunk * c.intermediate * 2);
+        return .{ .q = q_buf, .xsc = xsc_buf };
+    }
+
+    /// W4A8 INT8 prompt projection over pre-quantized `(q_buf, xsc_buf)` with per-column (`!w128`) or per-G=128 (`w128`) weight scales.
+    fn projectI8At(e: *Engine, projs: []const ops.Proj, out: u64, q_buf: u64, xsc_buf: u64, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi, w128: bool) !void {
+        var parts: [2]hip.nvfp4_wmma.Part = undefined;
+        for (projs, 0..) |p, i| parts[i] = p.part(out);
+        var a = try plan.gemmArgs(q_buf, parts[0..projs.len], k, rows, epi);
+        a.xsc = xsc_buf;
+        for (projs, 0..) |p, i| a.seg[i].c = p.col_scale;
+        if (w128) {
+            if (epi == .swiglu) return e.pre.swigluI8W128(&e.driver, a, e.stream.handle);
+            return e.pre.gemmI8W128(&e.driver, a, e.stream.handle);
+        }
+        if (epi == .swiglu) return e.pre.swigluI8(&e.driver, a, e.stream.handle);
+        try e.pre.gemmI8(&e.driver, a, e.stream.handle);
+    }
+
+    /// W4A8 INT8 prompt projection over pre-quantized `(q_buf, xsc_buf)` in dead `d.q..d.att` scratch.
+    fn projectI8Quantized(e: *Engine, projs: []const ops.Proj, out: u64, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi, w128: bool) !void {
+        const s = e.i8Scratch(k, rows);
+        try e.projectI8At(projs, out, s.q, s.xsc, k, rows, epi, w128);
+    }
+
     /// o = x . p then h += rms(o)*pw; decode/verify fuses next-sublayer E4M3 quantization into (xq, xsc).
     fn projectAdd(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64, gemm: bool) !void {
         const d = e.scratch;
@@ -244,6 +299,55 @@ pub const Engine = struct {
         try e.ops.postAddRms(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, rows, c.hidden);
     }
 
+    /// o = x . p (exact BF16 prompt GEMM) then h += rms(o)*pw, writing bf16 `d.x` and G=128 int8 into dead `d.act`.
+    fn projectAddDual(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64) !void {
+        const d = e.scratch;
+        const cfg = &e.w.config;
+        const act_s = e.i8ActScratch(rows);
+        try e.project(x, &.{p}, &.{d.o}, k, rows, .bf16, true, false);
+        try e.ops.postAddRmsQuantI8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, act_s.q, act_s.xsc, rows);
+    }
+
+    /// W4A8 INT8 prompt `mlp_down`: quantize `x` into dead `d.q..d.att`, run `gemmI8`/`gemmI8W128`, then fused dual norm into `d.x` + dead `d.act`.
+    fn projectAddI8Dual(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64, w128: bool) !void {
+        const d = e.scratch;
+        const cfg = &e.w.config;
+        const s = e.i8Scratch(k, rows);
+        const act_s = e.i8ActScratch(rows);
+        try e.pre.quantI8_128(&e.driver, x, @intCast(k), @intCast(rows), @intCast(k), s.q, s.xsc, e.stream.handle);
+        try e.projectI8At(&.{p}, d.o, s.q, s.xsc, k, rows, .bf16, w128);
+        try e.ops.postAddRmsQuantI8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, act_s.q, act_s.xsc, rows);
+    }
+
+    /// o = x . p then fused h += rms(o)*pw and G=128 int8 quantization of rms(h)*nw into dead `d.q` scratch.
+    fn projectAddQuantI8(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64) !void {
+        const d = e.scratch;
+        const cfg = &e.w.config;
+        const s = e.i8Scratch(c.hidden, rows);
+        try e.project(x, &.{p}, &.{d.o}, k, rows, .bf16, true, false);
+        try e.ops.postAddRmsQuantI8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, 0, s.q, s.xsc, rows);
+    }
+
+    /// o = x . p then fused h += rms(o)*pw and per-row FP8 e4m3 quantization of rms(h)*nw into dead `d.q` scratch.
+    fn projectAddQuantFp8(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64) !void {
+        const d = e.scratch;
+        const cfg = &e.w.config;
+        const s = e.i8Scratch(c.hidden, rows);
+        try e.project(x, &.{p}, &.{d.o}, k, rows, .bf16, true, false);
+        try e.ops.postAddRmsQuantFp8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, 0, s.q, s.xsc, rows);
+    }
+
+    /// W4A8 FP8 tall SwiGLU over pre-quantized `(q, xsc)` in dead `d.q` scratch.
+    fn projectFp8SwigluQuantized(e: *Engine, projs: []const ops.Proj, out: u64, k: usize, rows: usize) !void {
+        const s = e.i8Scratch(k, rows);
+        var parts: [2]hip.nvfp4_wmma.Part = undefined;
+        for (projs, 0..) |p, i| parts[i] = p.part(out);
+        var a = try plan.gemmArgs(s.q, parts[0..projs.len], k, rows, .swiglu);
+        a.xsc = s.xsc;
+        for (projs, 0..) |p, i| a.seg[i].c = p.col_scale;
+        try e.pre.swigluFp8Tall(&e.driver, a, e.stream.handle);
+    }
+
     /// Whether `seg`'s prompt rows and their sliding window fit in `seg.slot`'s own ring without aliasing.
     pub fn fitsRing(e: *const Engine, seg: Segment) bool {
         return attn.spanPages(@intCast(seg.p0), @intCast(seg.tokens.len), c.sliding_window) <= e.kv.plan.wrap;
@@ -251,9 +355,11 @@ pub const Engine = struct {
 
     /// The rows' ids, positions, table rows and verify groups to the device; the round's plan per layer kind.
     fn uploadMeta(e: *Engine, segments: []const Segment, rows: usize, prompt: bool, use_wide: bool) !void {
-        // the previous forward's copies read this host buffer: they finish before it is rewritten
-        try e.stream.synchronize();
-        const host = e.meta.slice(u8);
+        // Double-buffered pinned host staging: wait only on this slot's previous HtoD copy event, never draining GPU compute.
+        const idx = e.meta_idx;
+        e.meta_idx ^= 1;
+        if (e.meta_used[idx]) try check(&e.driver, e.driver.api.hipEventSynchronize(e.meta_done[idx]));
+        const host = e.meta[idx].slice(u8);
         const m = plan.metaViews(host, e.chunk);
         var at: usize = 0;
         for (segments) |s| {
@@ -271,13 +377,19 @@ pub const Engine = struct {
         try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.pos), h + e.chunk * 4, rows * 4, e.stream.handle));
         try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.slot), h + e.chunk * 8, rows * 4, e.stream.handle));
         try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.meta), h + e.chunk * 12, rows * 8, e.stream.handle));
-        if (prompt) return;
+        if (prompt) {
+            try check(&e.driver, e.driver.api.hipEventRecord(e.meta_done[idx], e.stream.handle));
+            e.meta_used[idx] = true;
+            return;
+        }
         const n = try attn.buildGroups(m.rows[0..rows], m.groups);
         e.round = .{ .groups = @intCast(n), .verify = n < rows };
         e.round.chunks, e.round.supers = plan.plans(m.rows[0..rows]);
         e.round.split = rows * @max(e.round.chunks[0], e.round.chunks[1]) > Scratch.units(e.window);
         if (e.round.split) e.round.subs = try plan.splitRound(m.rows[0..rows], m.groups[0..n], Scratch.units(e.window), &e.round.parts);
         try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.groups), h + e.chunk * 20, n * 8, e.stream.handle));
+        try check(&e.driver, e.driver.api.hipEventRecord(e.meta_done[idx], e.stream.handle));
+        e.meta_used[idx] = true;
     }
 
     /// QK norms and RoPE into `qn` and layer `li`'s pages; a prompt chunk (`at`: its stream) into the wide ring.
@@ -442,18 +554,45 @@ pub const Engine = struct {
         }
         if (prompt) {
             try e.ops.rms(s, d.h, e.w.layers[0].input_norm, d.x, rows, hidden, cfg.rms_norm_eps);
+            const act_s = e.i8ActScratch(rows);
+            try e.pre.quantI8_128(&e.driver, d.x, @intCast(hidden), @intCast(rows), @intCast(hidden), act_s.q, act_s.xsc, s.handle);
         } else {
             try e.ops.rmsQ8(s, d.h, e.w.layers[0].input_norm, d.xq, d.xsc, rows, hidden, cfg.rms_norm_eps);
         }
         for (e.w.layers, 0..) |l, li| {
-            try e.project(d.x, &.{ l.q, l.k, l.v, l.gate }, &.{ d.q, d.k, d.v, d.g }, hidden, rows, .bf16, prompt, !prompt);
+            if (prompt) {
+                try e.project(d.x, &.{ l.q, l.k, l.v }, &.{ d.q, d.k, d.v }, hidden, rows, .bf16, true, false);
+                const act_s = e.i8ActScratch(rows);
+                try e.projectI8At(&.{l.gate}, d.g, act_s.q, act_s.xsc, hidden, rows, .bf16, false);
+            } else {
+                try e.project(d.x, &.{ l.q, l.k, l.v, l.gate }, &.{ d.q, d.k, d.v, d.g }, hidden, rows, .bf16, false, true);
+            }
             const inv = if (l.sliding) e.w.inv else 0;
             try e.qkKv(li, inv, rows, if (use_wide) slot else null);
             try e.attend(li, segments, rows, prompt, use_wide, slot);
-            try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, prompt);
-            try e.project(d.x, &.{ l.mlp_gate, l.mlp_up }, &.{ d.act, d.act }, hidden, rows, .swiglu, prompt, !prompt);
+            // Edge layers (0..3, 51) keep per-column W4A8 INT8 SwiGLU; interior layers (4..50) use fused FP8 tall SwiGLU.
+            if (prompt) {
+                if (li >= 4 and li + 1 < c.layers) {
+                    try e.projectAddQuantFp8(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm);
+                    try e.projectFp8SwigluQuantized(&.{ l.mlp_gate, l.mlp_up }, d.act, hidden, rows);
+                } else {
+                    try e.projectAddQuantI8(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm);
+                    try e.projectI8Quantized(&.{ l.mlp_gate, l.mlp_up }, d.act, hidden, rows, .swiglu, false);
+                }
+            } else {
+                try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, false);
+                try e.project(d.x, &.{ l.mlp_gate, l.mlp_up }, &.{ d.act, d.act }, hidden, rows, .swiglu, false, true);
+            }
             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
-            try e.projectAdd(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, prompt);
+            // Edge layers (0, 1, 51) keep exact BF16 mlp_down; layers 2..3 use per-G=128 and layers 4..50 use per-column W4A8 INT8.
+            // Layers 0..50 fuse post-ffn norm with G=128 int8 quant into dead d.act for next layer's gate_proj.
+            if (prompt and li >= 2 and li + 1 < c.layers) {
+                try e.projectAddI8Dual(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, li < 4);
+            } else if (prompt and li + 1 < c.layers) {
+                try e.projectAddDual(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next);
+            } else {
+                try e.projectAdd(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, prompt);
+            }
             if (e.taps) |t| if (std.mem.indexOfScalar(u32, t.layers, @intCast(li)) != null) {
                 if (t.takePlan != null and (!prompt or segments.len <= 1)) {
                     try t.takePlan.?(t.ctx, @intCast(li), d.h, d.pos, d.slot, rows, s);
@@ -515,26 +654,37 @@ pub const Engine = struct {
         const graph_ok = e.graphs_on and !hasSplice(segments) and (e.taps == null or e.taps.?.takePlan != null);
         if (prompt) {
             if (use_wide) {
+                // a prompt chunk's sliding layers stay in the wide ring across consecutive chunks; flushed lazily before decode, save, or re-stage
                 const seg = segments[0];
                 try e.kv.stage(e.stream, seg.slot, seg.p0);
-                errdefer e.kv.wide_slot = null;
+                errdefer {
+                    e.kv.wide_slot = null;
+                    e.kv.wide_dirty = false;
+                }
                 // only full-chunk prompts capture so variable-length tails do not churn the graph cache
                 if (graph_ok and rows == e.chunk) {
                     try e.runGraph(segments, rows, true, heads, seg.slot);
                 } else {
                     try e.forwardBody(segments, rows, true, true, heads, seg.slot);
                 }
-                try e.kv.unstage(e.stream, seg.slot, seg.p0 + rows);
+                e.kv.markWide(seg.slot, seg.p0 + rows);
             } else {
+                try e.kv.flushWide(e.stream);
                 for (segments) |seg| if (e.kv.wide_slot == seg.slot) {
                     e.kv.wide_slot = null;
                 };
                 try e.forwardBody(segments, rows, true, false, heads, 0);
             }
-        } else if (graph_ok and !e.round.split) {
-            try e.runGraph(segments, rows, false, heads, 0);
         } else {
-            try e.forwardBody(segments, rows, false, false, heads, 0);
+            try e.kv.flushWide(e.stream);
+            for (segments) |seg| if (e.kv.wide_slot == seg.slot) {
+                e.kv.wide_slot = null;
+            };
+            if (graph_ok and !e.round.split) {
+                try e.runGraph(segments, rows, false, heads, 0);
+            } else {
+                try e.forwardBody(segments, rows, false, false, heads, 0);
+            }
         }
         return if (heads == 0) null else e.scratch.logits;
     }

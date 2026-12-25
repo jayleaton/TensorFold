@@ -175,9 +175,10 @@ pub const Kv = struct {
     /// Who holds which global page; a stream's lease is its global table row, in position order.
     book: kv_pool.Pool,
     leases: []kv_pool.Lease,
-    /// The stream whose rows the wide ring holds up to `wide_at` (null: none).
+    /// The stream whose rows the wide ring holds up to `wide_at` (null: none); `wide_dirty` when its narrow ring has not been updated yet.
     wide_slot: ?usize = null,
     wide_at: usize = 0,
+    wide_dirty: bool = false,
 
     pub fn init(a: std.mem.Allocator, r: *const hip.Runtime, p: Plan) !Kv {
         var kv: Kv = .{ .plan = p, .pools = undefined, .tables = undefined, .owned = try a.alloc(u32, p.tableWords()), .book = undefined, .leases = undefined };
@@ -276,7 +277,10 @@ pub const Kv = struct {
         if (l.ids.items.len != 0 or l.promised != 0) return error.SlotLeased;
         const n = pagesFor(rows);
         if (n > kv.plan.full) return error.PastWindow;
-        if (kv.wide_slot == slot) kv.wide_slot = null;
+        if (kv.wide_slot == slot) {
+            kv.wide_slot = null;
+            kv.wide_dirty = false;
+        }
         try kv.book.promise(l, n);
         errdefer kv.book.finish(l);
         var row: Row = .{ .kv = kv, .slot = slot };
@@ -316,21 +320,43 @@ pub const Kv = struct {
     /// `slot`'s global pages go back to the pool.
     pub fn close(kv: *Kv, slot: usize) void {
         kv.book.finish(&kv.leases[slot]);
-        if (kv.wide_slot == slot) kv.wide_slot = null;
+        if (kv.wide_slot == slot) {
+            kv.wide_slot = null;
+            kv.wide_dirty = false;
+        }
     }
 
     /// The window before `p0` from `slot`'s ring into the wide ring, unless it holds `slot` at `p0` already.
+    /// Flushes any dirty wide ring back to its owner's narrow ring before reusing the wide ring for another cut.
     pub fn stage(kv: *Kv, stream: hip.Stream, slot: usize, p0: usize) !void {
         if (kv.wide_slot == slot and kv.wide_at == p0) return;
+        try kv.flushWide(stream);
         kv.wide_slot = null;
         try kv.copyRing(stream, kv.pages(.ring, slot), kv.owned[kv.plan.wideAt()..][0..kv.plan.wide], p0);
     }
 
-    /// The window before `end` from the wide ring back into `slot`'s ring, which decode and the cache read.
-    pub fn unstage(kv: *Kv, stream: hip.Stream, slot: usize, end: usize) !void {
-        try kv.copyRing(stream, kv.owned[kv.plan.wideAt()..][0..kv.plan.wide], kv.pages(.ring, slot), end);
+    /// Record that the wide ring now holds `slot`'s sliding window up to `end` without copying back yet.
+    pub fn markWide(kv: *Kv, slot: usize, end: usize) void {
         kv.wide_slot = slot;
         kv.wide_at = end;
+        kv.wide_dirty = true;
+    }
+
+    /// Copy any unflushed wide-ring window back into its owner's narrow ring (needed before decode/verify, snap.save, or re-staging).
+    pub fn flushWide(kv: *Kv, stream: hip.Stream) !void {
+        if (!kv.wide_dirty) return;
+        const slot = kv.wide_slot orelse {
+            kv.wide_dirty = false;
+            return;
+        };
+        try kv.copyRing(stream, kv.owned[kv.plan.wideAt()..][0..kv.plan.wide], kv.pages(.ring, slot), kv.wide_at);
+        kv.wide_dirty = false;
+    }
+
+    /// The window before `end` from the wide ring back into `slot`'s ring, which decode and the cache read.
+    pub fn unstage(kv: *Kv, stream: hip.Stream, slot: usize, end: usize) !void {
+        kv.markWide(slot, end);
+        try kv.flushWide(stream);
     }
 
     fn copyRing(kv: *Kv, stream: hip.Stream, src: []const u32, dst: []const u32, hi: usize) !void {
@@ -442,6 +468,62 @@ test "muse_glimmer hip kv: a lease covers its positions' pages and gives them ba
     kv.close(0);
     try std.testing.expectEqual(@as(usize, 0), kv.covered(0));
     try std.testing.expect(kv.fits(100 * 64));
+}
+
+test "muse_glimmer hip kv: lazy wide ring defers unstage until flush or slot switch" {
+    const Counter = struct {
+        var copies: usize = 0;
+        fn d2d(_: hip.abi.DevicePtr, _: hip.abi.DevicePtr, _: usize, _: hip.abi.Stream) callconv(.c) hip.abi.Result {
+            copies += 1;
+            return 0;
+        }
+    };
+    Counter.copies = 0;
+    const a = std.testing.allocator;
+    var r: hip.Runtime = undefined;
+    r.api.hipMemcpyDtoDAsync = Counter.d2d;
+    const stream: hip.Stream = .{ .r = &r, .handle = null };
+    const p = Plan.of(16384, 4096, 32, 2, 256);
+    var kv: Kv = .{ .plan = p, .pools = undefined, .tables = undefined, .owned = try a.alloc(u32, p.tableWords()), .book = try kv_pool.Pool.init(a, p.pages, fullPageBytes()), .leases = try a.alloc(kv_pool.Lease, 2) };
+    defer {
+        for (kv.leases) |*l| kv.book.finish(l);
+        a.free(kv.leases);
+        kv.book.deinit();
+        a.free(kv.owned);
+    }
+    @memset(kv.leases, .{});
+    fillTables(p, kv.owned);
+    for (&kv.pools, 0..) |*b, li| b.* = .{ .r = &r, .ptr = @ptrFromInt((li + 1) << 40), .len = 1 << 40 };
+
+    // Continuous prefill on slot 0: markWide + stage at matching cut does zero copies.
+    kv.markWide(0, 4096);
+    try std.testing.expect(kv.wide_dirty);
+    try kv.stage(stream, 0, 4096);
+    try std.testing.expectEqual(@as(usize, 0), Counter.copies);
+    try std.testing.expect(kv.wide_dirty);
+
+    // Switching wide ring to slot 1 flushes slot 0 first, then stages slot 1 (at p0 = 0: 0 copies for stage).
+    try kv.stage(stream, 1, 0);
+    try std.testing.expect(Counter.copies > 0);
+    try std.testing.expect(!kv.wide_dirty);
+    try std.testing.expectEqual(@as(?usize, null), kv.wide_slot);
+
+    // Flushing slot 1 copies once and is idempotent on a second flush.
+    const after_switch = Counter.copies;
+    kv.markWide(1, 5000);
+    try kv.flushWide(stream);
+    const after_flush = Counter.copies;
+    try std.testing.expect(after_flush > after_switch);
+    try std.testing.expect(!kv.wide_dirty);
+    try kv.flushWide(stream);
+    try std.testing.expectEqual(after_flush, Counter.copies);
+
+    // Closing an active wide slot clears wide_slot and wide_dirty without copying.
+    kv.markWide(1, 6000);
+    kv.close(1);
+    try std.testing.expectEqual(@as(?usize, null), kv.wide_slot);
+    try std.testing.expect(!kv.wide_dirty);
+    try std.testing.expectEqual(after_flush, Counter.copies);
 }
 
 test "muse_glimmer hip kv: growing the pool compiles for the device" {
