@@ -144,9 +144,10 @@ pub const Scratch = struct {
 /// A verify or decode round's plan: its verify groups and, per layer kind (ring, full), the chunk stride and blocks.
 pub const Round = struct {
     groups: u32 = 0,
+    max_group: u32 = attn.group_rows,
     verify: bool = false,
     chunks: [2]u32 = .{ 1, 1 },
-    supers: [2]u32 = .{ 2, 2 },
+    supers: [2]u32 = .{ 1, 1 },
     /// Past the partials: the rows run as `parts[0..subs]` (not graphed); each part's groups' first rows are its own.
     split: bool = false,
     subs: usize = 0,
@@ -154,7 +155,7 @@ pub const Round = struct {
 };
 
 /// Rows [r0, r1) and verify groups [g0, g1) of a round, with their chunk strides and verify blocks per layer kind.
-pub const Part = struct { r0: u32, r1: u32, g0: u32, g1: u32, chunks: [2]u32, supers: [2]u32 };
+pub const Part = struct { r0: u32, r1: u32, g0: u32, g1: u32, max_group: u32, chunks: [2]u32, supers: [2]u32 };
 
 /// Rows a verify group holds at most: a part keeps whole groups, so the partials hold at least one at any window.
 const group_units = 32;
@@ -170,6 +171,18 @@ pub fn plans(meta: []const attn.RowMeta) struct { [2]u32, [2]u32 } {
     return .{ chunks, supers };
 }
 
+/// Exact chunk strides, verify super-blocks, and max group size for `groups` (each `first` relative to `meta`).
+pub fn plansFor(meta: []const attn.RowMeta, groups: []const attn.Group) struct { [2]u32, [2]u32, u32 } {
+    var chunks: [2]u32 = undefined;
+    var supers: [2]u32 = undefined;
+    inline for (.{ kv.Kind.ring, kv.Kind.full }, 0..) |kind, i| {
+        const w = kv.windowOf(kind);
+        chunks[i] = attn.maxChunks(meta, w);
+        supers[i] = attn.verifySupersForGroups(meta, groups, w);
+    }
+    return .{ chunks, supers, attn.maxGroupRows(groups) };
+}
+
 /// Whole groups into parts whose rows times chunk stride fit `units`; each group's first row made its part's own.
 pub fn splitRound(meta: []const attn.RowMeta, groups: []attn.Group, units: usize, out: []Part) !usize {
     var n: usize = 0;
@@ -183,11 +196,11 @@ pub fn splitRound(meta: []const attn.RowMeta, groups: []attn.Group, units: usize
             if ((r1 - r0) * @max(ch[0], ch[1]) > units) break;
         }
         const r1: usize = @intCast(groups[g1 - 1].first + groups[g1 - 1].rows);
-        const ch, const sup = plans(meta[r0..r1]);
-        if ((r1 - r0) * @max(ch[0], ch[1]) > units) return error.Invalid;
         for (groups[g0..g1]) |*g| g.first -= @intCast(r0);
+        const ch, const sup, const mg = plansFor(meta[r0..r1], groups[g0..g1]);
+        if ((r1 - r0) * @max(ch[0], ch[1]) > units) return error.Invalid;
         if (n == out.len) return error.Invalid;
-        out[n] = .{ .r0 = @intCast(r0), .r1 = @intCast(r1), .g0 = @intCast(g0), .g1 = @intCast(g1), .chunks = ch, .supers = sup };
+        out[n] = .{ .r0 = @intCast(r0), .r1 = @intCast(r1), .g0 = @intCast(g0), .g1 = @intCast(g1), .max_group = mg, .chunks = ch, .supers = sup };
         n += 1;
         g0 = g1;
     }

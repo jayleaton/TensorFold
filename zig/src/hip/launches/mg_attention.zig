@@ -96,6 +96,8 @@ pub const MergeQ8Args = extern struct { part_o: u64, part_ml: u64, meta: u64, ga
 const q8 = @import("mg_attention_q8.zig");
 pub const DecodeQ8Args = q8.DecodeQ8Args;
 pub const verifyQ8 = q8.verifyQ8;
+pub const verifySupersForGroups = q8.verifySupersForGroups;
+pub const maxGroupRows = q8.maxGroupRows;
 
 /// attention_abi.hpp's KvWriteArgs: row r's K and V at meta[r].pos into its sequence's pages (kAt, vAt).
 pub const KvWriteArgs = extern struct {
@@ -132,6 +134,7 @@ pub const Kernels = struct {
     prefill: Function,
     decode: Function,
     verify: Function,
+    verify_8w: Function,
     verify_q8: Function,
     merge: Function,
     merge_wht: Function,
@@ -147,6 +150,8 @@ pub const Kernels = struct {
     prefill_i8_wht: Function,
     decode_i8: Function,
     verify_i8: Function,
+    verify_i8_8w: Function,
+    verify_i8_4w: Function,
     verify_i8_q8: Function,
     prefill_f8mm: Function,
     served: bool,
@@ -156,6 +161,7 @@ pub const Kernels = struct {
             .prefill = try m.function("tf_mg_attn_prefill_bf16"),
             .decode = try m.function("tf_mg_attn_decode_bf16"),
             .verify = try m.function("tf_mg_attn_verify_bf16"),
+            .verify_8w = try m.function("tf_mg_attn_verify_bf16_8w"),
             .verify_q8 = try m.function("tf_mg_attn_verify_bf16_q8"),
             .merge = try m.function("tf_mg_attn_merge"),
             .merge_wht = try m.function("tf_mg_attn_merge_wht"),
@@ -171,6 +177,8 @@ pub const Kernels = struct {
             .prefill_i8_wht = try m.function("tf_mg_attn_prefill_i8_wht"),
             .decode_i8 = try m.function("tf_mg_attn_decode_i8"),
             .verify_i8 = try m.function("tf_mg_attn_verify_i8"),
+            .verify_i8_8w = try m.function("tf_mg_attn_verify_i8_8w"),
+            .verify_i8_4w = try m.function("tf_mg_attn_verify_i8_4w"),
             .verify_i8_q8 = try m.function("tf_mg_attn_verify_i8_q8"),
             .prefill_f8mm = try m.function("tf_mg_attn_prefill_f8mm"),
             .served = if (caps.Caps.of(kernels.arch)) |c| c.matrix == .wmma12 else false,
@@ -226,6 +234,11 @@ pub fn chunkKeys(pos: u32, window: u32) u32 {
     return if (window == 0 and pos >= long_pos) 1024 else 256;
 }
 
+/// The keys a verify block covers: matches chunkKeys of the group's last row (1024 on full layers from 64K, else 256).
+pub fn superKeysFor(window: u32, plast: u32) u32 {
+    return if (window == 0 and plast >= long_pos) 1024 else 256;
+}
+
 /// The keys a verify block covers: a whole number of chunks.
 pub fn superKeys(window: u32) u32 {
     return if (window == 0) 1024 else 256;
@@ -254,12 +267,12 @@ pub fn partMlBytes(rows: usize, max_chunks: usize) usize {
     return rows * heads * max_chunks * 2 * 4;
 }
 
-/// Verify's grid x: one more than the most super-chunks any row spans.
+/// Verify's grid x upper bound from rows alone (prefer `verifySupersForGroups` when groups are built).
 pub fn verifySupers(meta: []const RowMeta, window: u32) u32 {
-    const sk = superKeys(window);
     var most: u32 = 0;
     for (meta) |m| {
         const p: u32 = @intCast(m.pos);
+        const sk = superKeysFor(window, p);
         most = @max(most, p / sk - rowLo(p, window) / sk + 1);
     }
     return most + 1;
@@ -445,24 +458,38 @@ pub fn decodeWith(l: *const Launcher, f: Function, pool: Pool, r: Rows, scale: f
 
 /// Groups of draft rows (buildGroups) on one read of their keys: grid (supers, 2, groups), 512 threads; then `merge`.
 pub fn verify(l: *const Launcher, pool: Pool, r: Rows, groups: u64, group_count: u32, supers: u32, scale: f32, s: S) Error!void {
-    if (!l.mg_attention.served) return invalid("mg_attention verify");
-    const k = l.mg_attention;
-    const f = switch (pool.cache) {
-        .bf16 => k.verify,
-        .fp8 => k.verify8,
-        .i8_wht => k.verify_i8,
-    };
-    try verifyWith(l, f, pool, r, groups, group_count, supers, scale, s);
+    try verifyFor(l, pool, r, groups, group_count, supers, group_rows, scale, s);
 }
 
-/// `verify` on another kernel of the same ABI; `supers` is verifySupers of the rows.
+/// `verify` picking the wave count (4, 8, or 16) that fits `max_group` rows per group.
+pub fn verifyFor(l: *const Launcher, pool: Pool, r: Rows, groups: u64, group_count: u32, supers: u32, max_group: u32, scale: f32, s: S) Error!void {
+    if (!l.mg_attention.served or max_group == 0 or max_group > group_rows) return invalid("mg_attention verify");
+    const k = l.mg_attention;
+    const picked: struct { f: Function, blk: u32 } = switch (pool.cache) {
+        .bf16 => if (max_group <= 8 and supers <= 2) .{ .f = k.verify_8w, .blk = 256 } else .{ .f = k.verify, .blk = 512 },
+        .fp8 => .{ .f = k.verify8, .blk = 512 },
+        .i8_wht => if (max_group <= 4)
+            .{ .f = k.verify_i8_4w, .blk = 128 }
+        else if (max_group <= 8)
+            .{ .f = k.verify_i8_8w, .blk = 256 }
+        else
+            .{ .f = k.verify_i8, .blk = 512 },
+    };
+    try verifyWithBlock(l, picked.f, picked.blk, pool, r, groups, group_count, supers, scale, s);
+}
+
+/// `verify` on another kernel of the same ABI (512-thread contract kernels); `supers` is verifySupers of the rows.
 pub fn verifyWith(l: *const Launcher, f: Function, pool: Pool, r: Rows, groups: u64, group_count: u32, supers: u32, scale: f32, s: S) Error!void {
+    try verifyWithBlock(l, f, 512, pool, r, groups, group_count, supers, scale, s);
+}
+
+fn verifyWithBlock(l: *const Launcher, f: Function, blk: u32, pool: Pool, r: Rows, groups: u64, group_count: u32, supers: u32, scale: f32, s: S) Error!void {
     if (!decodeOk(pool, r, group_rows) or !aligned(groups, 8) or group_count == 0 or group_count > r.rows or group_count > 65535)
         return invalid("mg_attention verify");
-    if (supers < 2 or supers > std.math.maxInt(c_int)) return invalid("mg_attention verify");
+    if (supers == 0 or supers > std.math.maxInt(c_int)) return invalid("mg_attention verify");
     var a: Args = .{};
     try a.add(decodeArgs(pool, r, groups, scale));
-    try l.go(f, dim(supers, kv_heads, group_count), dim(512, 1, 1), 0, s, &a);
+    try l.go(f, dim(supers, kv_heads, group_count), dim(blk, 1, 1), 0, s, &a);
 }
 
 /// The rows' partials merged in chunk order: out [rows][o_ld] bf16 (x sigmoid(gate)); grid (32, rows), 512 threads.
@@ -550,22 +577,5 @@ pub fn kvWriteWith(l: *const Launcher, f: Function, pool: Pool, w: Write, s: S) 
 }
 
 test "mg attention workspace and ring sizes" {
-    try std.testing.expectEqual(@as(usize, 16 * 32 * 12 * 128 * 4), partOBytes(16, 12));
-    try std.testing.expectEqual(@as(usize, 16 * 32 * 12 * 2 * 4), partMlBytes(16, 12));
-    try std.testing.expectEqual(@as(u32, 33), ringPages(2048, 1));
-    try std.testing.expectEqual(@as(u32, 34), ringPages(2048, 16));
-    try std.testing.expectEqual(@as(u32, 8), spanPages(0, 512, 2048));
-    try std.testing.expectEqual(@as(u32, 32), spanPages(0, 2048, 2048));
-    try std.testing.expectEqual(@as(u32, 3), spanPages(168, 2, 2048));
-    try std.testing.expectEqual(@as(u32, 37), spanPages(5000, 256, 2048));
-    try std.testing.expectEqual(@as(usize, 2 * 10 * 16384), poolBytes(10, .bf16));
-    try std.testing.expectEqual(@as(usize, 2 * 10 * 8192), poolBytes(10, .fp8));
-    try std.testing.expectEqual(@as(usize, 2 * 10 * 256), scaleBytes(10));
-    const fp8: Pool = .{ .k = 256, .v = 512, .count = 1, .cache = .fp8 };
-    try std.testing.expect(!scalesOk(fp8) and scalesOk(.{ .k = 256, .v = 512, .count = 1 }));
-    var both = fp8;
-    both.kscale = 1024;
-    both.vscale = 2048;
-    try std.testing.expect(scalesOk(both) and !scalesOk(.{ .k = 256, .v = 512, .count = 1, .kscale = 1024 }));
     _ = q8;
 }

@@ -86,6 +86,7 @@ const decode_full = [_]c.Shape{
 const decode_window = [_]c.Shape{
     .{ .rows = 16, .n = 16, .k = 2100 },
     .{ .rows = 1, .n = 1, .k = 3000 },
+    .{ .rows = 6, .n = 6, .k = 400 },
     .{ .rows = 5, .n = 1, .k = 1500 },
     .{ .rows = 128, .n = 16, .k = 5000 },
     .{ .rows = 7, .n = 7, .k = 200000 },
@@ -133,6 +134,7 @@ pub const Attn = struct {
     groups: u64 = 0,
     group_count: u32 = 0,
     supers: u32 = 0,
+    max_group: u32 = mg.group_rows,
     base: u64 = 0,
 
     pub fn init(a: std.mem.Allocator, rt: *const hip.Runtime, s: hip.Stream, l: *const hip.Launcher, case: Case) Attn {
@@ -196,7 +198,8 @@ pub const Attn = struct {
             const groups = try a.alloc(mg.Group, meta.len);
             self.group_count = @intCast(try mg.buildGroups(meta, groups));
             self.groups = try self.input(groups[0..self.group_count]);
-            self.supers = mg.verifySupers(meta, self.case.window);
+            self.supers = mg.verifySupersForGroups(meta, groups[0..self.group_count], self.case.window);
+            self.max_group = mg.maxGroupRows(groups[0..self.group_count]);
             self.base = try self.rig.scratch(out_bytes);
         }
         return true;
@@ -228,12 +231,16 @@ pub const Attn = struct {
                 try mg.decodeWith(self.l, self.pick(.attend, served_fn), self.pool, self.rows, ref.scale, st);
             },
             .verify => {
-                const served_fn = switch (self.case.cache) {
-                    .bf16 => k.verify,
-                    .fp8 => k.verify8,
-                    .i8_wht => k.verify_i8,
-                };
-                try mg.verifyWith(self.l, self.pick(.attend, served_fn), self.pool, self.rows, self.groups, self.group_count, self.supers, ref.scale, st);
+                if (self.case.plant != null) {
+                    const served_fn = switch (self.case.cache) {
+                        .bf16 => k.verify,
+                        .fp8 => k.verify8,
+                        .i8_wht => k.verify_i8,
+                    };
+                    try mg.verifyWith(self.l, self.pick(.attend, served_fn), self.pool, self.rows, self.groups, self.group_count, self.supers, ref.scale, st);
+                } else {
+                    try mg.verifyFor(self.l, self.pool, self.rows, self.groups, self.group_count, self.supers, self.max_group, ref.scale, st);
+                }
             },
         }
         if (self.case.path != .prefill) {

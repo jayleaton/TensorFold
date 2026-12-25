@@ -26,6 +26,12 @@ extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_bf16(DecodeA
 #endif
 }
 
+extern "C" __global__ __launch_bounds__(256) void tf_mg_attn_verify_bf16_8w(DecodeArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    verify<Exact, CacheFmt::Bf16, 8>(a);
+#endif
+}
+
 extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_bf16_q8(DecodeQ8Args a) {
 #if TF_DEVICE_WMMA_GFX12
     verify_q8<Exact, CacheFmt::Bf16>(a);
@@ -95,6 +101,18 @@ extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_decode_i8(DecodeArg
 extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_i8(DecodeArgs a) {
 #if TF_DEVICE_WMMA_GFX12
     verify<Exact, CacheFmt::I8>(a);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(256) void tf_mg_attn_verify_i8_8w(DecodeArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    verify<Exact, CacheFmt::I8, 8>(a);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_verify_i8_4w(DecodeArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    verify<Exact, CacheFmt::I8, 4>(a);
 #endif
 }
 

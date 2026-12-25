@@ -5,7 +5,7 @@ const hip_graph = @import("graph.zig");
 const Stream = @import("stream.zig").Stream;
 
 /// Shapes kept at once; the least recently used one is dropped for a new one.
-const max_entries = 64;
+const max_entries = 256;
 
 pub const State = enum { seen, ready, failed };
 

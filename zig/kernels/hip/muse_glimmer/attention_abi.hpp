@@ -118,7 +118,8 @@ constexpr int kVerifyWaves = 16;  // rows a verify group at most
 // A row's split: chunks of chunk_keys keys at absolute positions (1024 on full layers from 64K, else 256).
 constexpr int kLongPos = 65536;
 __host__ __device__ __forceinline__ int chunk_keys(int pos, int window) { return window == 0 && pos >= kLongPos ? 1024 : 256; }
-// Keys a verify block covers: a whole number of chunks.
+// Keys a verify block covers: matches chunk_keys of the group's last row (1024 on full layers from 64K, else 256).
+__host__ __device__ __forceinline__ int super_keys_for(int window, int plast) { return window == 0 && plast >= kLongPos ? 1024 : 256; }
 __host__ __device__ __forceinline__ int super_keys(int window) { return window == 0 ? 1024 : 256; }
 __host__ __device__ __forceinline__ int row_lo(int pos, int window) {
     return window > 0 && pos - window + 1 > 0 ? pos - window + 1 : 0;

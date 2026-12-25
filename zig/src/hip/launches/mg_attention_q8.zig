@@ -79,6 +79,25 @@ fn decodeQ8Args(pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8, groups: u64, scale: f3
     };
 }
 
+/// Exact verify grid x for `groups` (each group's `first` is an index into `meta`).
+pub fn verifySupersForGroups(meta: []const mg.RowMeta, groups: []const mg.Group, window: u32) u32 {
+    var most: u32 = 0;
+    for (groups) |g| {
+        const first: u32 = @intCast(meta[@intCast(g.first)].pos);
+        const last: u32 = @intCast(meta[@intCast(g.first + g.rows - 1)].pos);
+        const sk = mg.superKeysFor(window, last);
+        most = @max(most, last / sk - mg.rowLo(first, window) / sk + 1);
+    }
+    return most;
+}
+
+/// Largest group size across `groups` (1..group_rows).
+pub fn maxGroupRows(groups: []const mg.Group) u32 {
+    var most: u32 = 0;
+    for (groups) |g| most = @max(most, @as(u32, @intCast(g.rows)));
+    return most;
+}
+
 /// Single-chunk verify directly to E4M3 `(xq, xsc)` (BF16 and i8_wht caches; skips part_o/part_ml and merge256_q8).
 pub fn verifyQ8(l: *const Launcher, pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8, groups: u64, group_count: u32, scale: f32, s: S) Error!void {
     if (!l.mg_attention.served or !decodeQ8Ok(pool, r, m, mg.group_rows) or !aligned(groups, 8) or group_count == 0 or group_count > r.rows or group_count > 65535)
@@ -91,6 +110,26 @@ pub fn verifyQ8(l: *const Launcher, pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8, gr
     var a: Args = .{};
     try a.add(decodeQ8Args(pool, r, m, groups, scale));
     try l.go(f, dim(1, mg.kv_heads, group_count), dim(512, 1, 1), 0, s, &a);
+}
+
+test "mg attention workspace and ring sizes" {
+    try std.testing.expectEqual(@as(usize, 16 * 32 * 12 * 128 * 4), mg.partOBytes(16, 12));
+    try std.testing.expectEqual(@as(usize, 16 * 32 * 12 * 2 * 4), mg.partMlBytes(16, 12));
+    try std.testing.expectEqual(@as(u32, 33), mg.ringPages(2048, 1));
+    try std.testing.expectEqual(@as(u32, 34), mg.ringPages(2048, 16));
+    try std.testing.expectEqual(@as(u32, 8), mg.spanPages(0, 512, 2048));
+    try std.testing.expectEqual(@as(u32, 32), mg.spanPages(0, 2048, 2048));
+    try std.testing.expectEqual(@as(u32, 3), mg.spanPages(168, 2, 2048));
+    try std.testing.expectEqual(@as(u32, 37), mg.spanPages(5000, 256, 2048));
+    try std.testing.expectEqual(@as(usize, 2 * 10 * 16384), mg.poolBytes(10, .bf16));
+    try std.testing.expectEqual(@as(usize, 2 * 10 * 8192), mg.poolBytes(10, .fp8));
+    try std.testing.expectEqual(@as(usize, 2 * 10 * 256), mg.scaleBytes(10));
+    const fp8: mg.Pool = .{ .k = 256, .v = 512, .count = 1, .cache = .fp8 };
+    try std.testing.expect(!mg.poolOk(fp8, 0, 1) and mg.poolOk(.{ .k = 256, .v = 512, .count = 1 }, 0, 1));
+    var both = fp8;
+    both.kscale = 1024;
+    both.vscale = 2048;
+    try std.testing.expect(mg.poolOk(both, 0, 1) and !mg.poolOk(.{ .k = 256, .v = 512, .count = 1, .kscale = 1024 }, 0, 1));
 }
 
 test "mg attention DecodeQ8Args ABI matches attention_abi.hpp" {
@@ -107,7 +146,17 @@ test "mg attention chunks: 256 keys at fixed positions, 1,024 on full layers fro
     try std.testing.expectEqual(@as(u32, 3), mg.rowLo(2050, 2048));
     const meta = [_]mg.RowMeta{ .{ .pos = 65530, .seq = 0 }, .{ .pos = 65545, .seq = 0 } };
     try std.testing.expectEqual(@as(u32, 256), mg.maxChunks(&meta, 0));
-    try std.testing.expectEqual(@as(u32, 66), mg.verifySupers(&meta, 0));
+    try std.testing.expectEqual(@as(u32, 257), mg.verifySupers(&meta, 0));
+    var g2: [2]mg.Group = undefined;
+    const gn2 = try mg.buildGroups(&meta, &g2);
+    try std.testing.expectEqual(@as(u32, 256), mg.verifySupersForGroups(&meta, g2[0..gn2], 0));
+    var consec: [13]mg.RowMeta = undefined;
+    for (&consec, 0..) |*m, i| m.* = .{ .pos = @intCast(65533 + i), .seq = 0 };
+    var gc: [2]mg.Group = undefined;
+    const gnc = try mg.buildGroups(&consec, &gc);
+    try std.testing.expectEqual(@as(usize, 1), gnc);
+    try std.testing.expectEqual(@as(u32, 65), mg.verifySupersForGroups(&consec, gc[0..gnc], 0));
+    try std.testing.expectEqual(@as(u32, 13), mg.maxGroupRows(gc[0..gnc]));
 }
 
 test "mg attention groups: consecutive rows of one sequence, at most 16" {

@@ -269,7 +269,7 @@ pub const Engine = struct {
         }
         const n = try attn.buildGroups(m.rows[0..rows], m.groups);
         e.round = .{ .groups = @intCast(n), .verify = n < rows };
-        e.round.chunks, e.round.supers = plan.plans(m.rows[0..rows]);
+        e.round.chunks, e.round.supers, e.round.max_group = plan.plansFor(m.rows[0..rows], m.groups[0..n]);
         e.round.split = rows * @max(e.round.chunks[0], e.round.chunks[1]) > Scratch.units(e.window);
         if (e.round.split) e.round.subs = try plan.splitRound(m.rows[0..rows], m.groups[0..n], Scratch.units(e.window), &e.round.parts);
         try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.rmeta), h, Scratch.round_meta_groups + n * 8, e.stream.handle));
@@ -319,7 +319,7 @@ pub const Engine = struct {
         }
         const ma = d.metaAddrs(false);
         const k = @backingInt(kind);
-        const whole: Part = .{ .r0 = 0, .r1 = rows32, .g0 = 0, .g1 = e.round.groups, .chunks = e.round.chunks, .supers = e.round.supers };
+        const whole: Part = .{ .r0 = 0, .r1 = rows32, .g0 = 0, .g1 = e.round.groups, .max_group = e.round.max_group, .chunks = e.round.chunks, .supers = e.round.supers };
         // a round past the partials' rows times chunks runs as row parts, whole verify groups each, one after another
         for (if (e.round.split) e.round.parts[0..e.round.subs] else (&whole)[0..1]) |p| {
             const q = @as(u64, p.r0) * c.q_width * 2;
@@ -330,7 +330,7 @@ pub const Engine = struct {
                 try attn.verifyQ8(&e.launcher, pool, r, mq8, ma.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, softmax_scale, s);
             } else {
                 if (is_verify) {
-                    try attn.verify(&e.launcher, pool, r, ma.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, p.supers[k], softmax_scale, s);
+                    try attn.verifyFor(&e.launcher, pool, r, ma.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, p.supers[k], p.max_group, softmax_scale, s);
                 } else try attn.decode(&e.launcher, pool, r, softmax_scale, s);
                 try attn.mergeQ8For(&e.launcher, pool.cache, r, mq8, s);
             }
@@ -356,10 +356,11 @@ pub const Engine = struct {
     }
 
     fn graphKey(e: *const Engine, rows: usize) GraphKey {
+        const vw: u8 = if (!e.round.verify) 0 else if (e.round.max_group <= 4) 4 else if (e.round.max_group <= 8) 8 else 16;
         return .{
             .rows = @intCast(rows),
             .groups = @intCast(e.round.groups),
-            .verify = e.round.verify,
+            .verify_w = vw,
             .chunks = .{ @intCast(e.round.chunks[0]), @intCast(e.round.chunks[1]) },
             .supers = .{ @intCast(e.round.supers[0]), @intCast(e.round.supers[1]) },
             .taps = e.taps != null,
@@ -462,7 +463,7 @@ pub const Engine = struct {
                     e.graphs.replayed += 1;
                 },
                 .seen => {
-                    if (entry.hits < 2) {
+                    if (entry.hits < 3) {
                         try e.forwardLayers(segments, rows, false, false);
                     } else {
                         try e.stream.synchronize();
@@ -520,7 +521,7 @@ pub fn cacheAsked(gib: ?f64) !?usize {
     return @intFromFloat(g * (1 << 30));
 }
 
-const GraphKey = struct { rows: u16, groups: u16, verify: bool, chunks: [2]u16, supers: [2]u16, taps: bool };
+const GraphKey = struct { rows: u16, groups: u16, verify_w: u8, chunks: [2]u16, supers: [2]u16, taps: bool };
 const Graphs = hip.graph_cache.Cache(GraphKey, void);
 
 fn hasSplice(segments: []const Segment) bool {

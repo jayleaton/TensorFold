@@ -361,19 +361,19 @@ __device__ __forceinline__ void decode(const DecodeArgs& a) {
     store_partial(a, row, kvh, j, m, l, o);
 }
 
-// grid (super-chunks from each group's first row on, 2, groups), 512 threads: a wave a row of the group, each K page staged
-// once for all of them; a row flushes a partial at each of its chunk boundaries, so its bits equal decode's.
-template <class F, CacheFmt C>
+// grid (super-chunks from each group's first row on, 2, groups), W * 32 threads: a wave a row of the group, each K page
+// staged once for all of them; a row flushes a partial at each of its chunk boundaries, so its bits equal decode's.
+template <class F, CacheFmt C, int W = kVerifyWaves>
 __device__ __forceinline__ void verify(const DecodeArgs& a) {
     __shared__ u32x4 sK[1024];
     __shared__ u32x4 sS[C != CacheFmt::Bf16 ? 32 : 1];
-    constexpr int W = kVerifyWaves;
     const int kvh = blockIdx.y, wave = threadIdx.x >> 5;
     const int2 g = a.groups[blockIdx.z];
     const RowMeta first = a.meta[g.x];
-    const int glo = row_lo(first.pos, a.window), S = super_keys(a.window);
-    const int sc = glo / S + blockIdx.x;
+    const int glo = row_lo(first.pos, a.window);
     const int plast = a.meta[g.x + g.y - 1].pos;
+    const int S = super_keys_for(a.window, plast);
+    const int sc = glo / S + blockIdx.x;
     if (sc * S > plast) return;
     const bool live = wave < g.y;
     const int row = g.x + min(wave, g.y - 1);

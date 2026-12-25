@@ -188,10 +188,7 @@ pub fn chooseBlk256For(m: usize, kdim: usize) Kind {
     if (m <= 32) return if (kdim > 8192) .f64_w128_16w_b256 else .f32_b256;
     if (m <= 48 and kdim > 8192) return .f224_b112_14w_b256;
     if (m <= 64) return .f64_b256_w32;
-    if (m <= 224) {
-        if (kdim > 8192 and m > 176 and m <= 192) return .f256_b112_16w_b256;
-        return .f224_b112_14w_b256;
-    }
+    if (m <= 224) return .f224_b112_14w_b256;
     if (m <= 256) return .f256_b112_16w_b256;
     return if (kdim <= 8192) .f64_b256 else .f256_b112_16w_b256;
 }
@@ -541,7 +538,7 @@ test "nvfp4_fp8 chooses pipelined A-in-LDS and LUT DTVB across all row counts" {
     try std.testing.expectEqual(Kind.f224_b112_14w_b256, chooseBlk256(96));
     try std.testing.expectEqual(Kind.f224_b112_14w_b256, chooseBlk256(128));
     try std.testing.expectEqual(Kind.f224_b112_14w_b256, chooseBlk256(160));
-    try std.testing.expectEqual(Kind.f256_b112_16w_b256, chooseBlk256(192));
+    try std.testing.expectEqual(Kind.f224_b112_14w_b256, chooseBlk256(192));
     try std.testing.expectEqual(Kind.f224_b112_14w_b256, chooseBlk256(193));
     try std.testing.expectEqual(Kind.f256_b112_16w_b256, chooseBlk256(256));
     try std.testing.expectEqual(Kind.f16_b256, chooseBlk256For(16, 4096));
