@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -27,18 +28,21 @@ __device__ __forceinline__ void unpack8(uint4 v, float (&f)[8]) {
 // The larger, or a NaN when either is: a row or block holding a NaN keeps it.
 __device__ __forceinline__ float max_nan(float a, float b) { return (a > b || a != a) ? a : b; }
 
-// Hardware E2M1x2 conversion on sm_12xa with -0 nibble cleared to +0: bit-exact to nvfp4q::e2m1 on all inputs.
+// Hardware E2M1x2 encode/decode on sm_12xa: bit-exact to nvfp4q::e2m1 and nvfp4q::e2m1_mag.
 __device__ __forceinline__ uint32_t cvt_e2m1x2(float a, float b) {
     uint32_t r;
     asm("{ .reg .b8 d; cvt.rn.satfinite.e2m1x2.f32 d, %2, %1; cvt.u32.u8 %0, d; }\n" : "=r"(r) : "f"(a), "f"(b));
     return r;
 }
-
+__device__ __forceinline__ float2 cvt_e2m1x2_f32(uint32_t b8) {
+    uint32_t h2;
+    asm volatile("{ .reg .b8 s; cvt.u8.u32 s, %1; cvt.rn.f16x2.e2m1x2 %0, s; }\n" : "=r"(h2) : "r"(b8));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+}
 __device__ __forceinline__ uint32_t clear_neg_zero(uint32_t w) {
     const uint32_t nz = (w | (w >> 1) | (w >> 2)) & 0x11111111u;
     return w & ~((~nz & 0x11111111u) << 3);
 }
-
 // One 16-input block of floats as e2m1 codes under global scale g; f becomes the residual f - decoded when RES.
 template <bool RES>
 __device__ __forceinline__ uint32_t block4f(float (&f)[16], float g, uint2& w) {
@@ -58,15 +62,15 @@ __device__ __forceinline__ uint32_t block4f(float (&f)[16], float g, uint2& w) {
     if constexpr (RES) {
         const float deq = sc.mul != 0.0f ? __fdiv_rn(1.0f, sc.mul) : 0.0f;
 #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const uint32_t q = (c[j / 8] >> (4 * (j % 8))) & 15u;
-            const float v = nvfp4q::e2m1_mag(q) * deq;
-            f[j] -= (q & 8u) ? -v : v;
+        for (int j = 0; j < 4; ++j) {
+            const float2 d0 = cvt_e2m1x2_f32((c[0] >> (8 * j)) & 0xffu);
+            const float2 d1 = cvt_e2m1x2_f32((c[1] >> (8 * j)) & 0xffu);
+            f[2 * j] = __fsub_rn(f[2 * j], __fmul_rn(d0.x, deq)), f[2 * j + 1] = __fsub_rn(f[2 * j + 1], __fmul_rn(d0.y, deq));
+            f[8 + 2 * j] = __fsub_rn(f[8 + 2 * j], __fmul_rn(d1.x, deq)), f[8 + 2 * j + 1] = __fsub_rn(f[8 + 2 * j + 1], __fmul_rn(d1.y, deq));
         }
     }
     return sc.sf8;
 }
-
 // One 16-input bf16 block as e2m1 codes under global scale g: its e4m3 scale byte and two code words.
 __device__ __forceinline__ uint32_t block4(const uint4* src, float g, uint2& w) {
     float f[16];
@@ -74,7 +78,6 @@ __device__ __forceinline__ uint32_t block4(const uint4* src, float g, uint2& w) 
     unpack8(src[1], *reinterpret_cast<float(*)[8]>(f + 8));
     return block4f<false>(f, g, w);
 }
-
 __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t s) {
     uint32_t r;
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(s));

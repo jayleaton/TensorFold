@@ -443,7 +443,7 @@ pub const W4a4 = struct {
     pub fn gateUp2RowsQ2(q: *const W4a4, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, g_out: f32, codes_out: u64, sf_out: u64, rows: usize) !void {
         const use_d16 = rows <= 16 and gate.k % 128 == 0;
         const use_d64 = !use_d16 and rows <= 128;
-        const use_d96 = rows > 144 and rows <= 192;
+        const use_d96 = rows > 128 and rows <= 192;
         const bm_t: usize = if (use_d16) 16 else if (use_d64) 64 else if (use_d96) 96 else bm;
         const rows_t = (rows + bm_t - 1) / bm_t;
         var a: Args = .{};

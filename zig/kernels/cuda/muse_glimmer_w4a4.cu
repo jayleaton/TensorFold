@@ -1,6 +1,7 @@
 // Muse Glimmer 1.5 prompt MLP as trained: NVFP4 rows x NVFP4 qmm.pack/frag weights (W4A4) on the block-scaled FP4 mma.
 
 #include "muse_glimmer_w4a4_core.cuh"
+#include "muse_glimmer_w4a4_quant.cuh"
 #include "muse_glimmer_w4a4_head2.cuh"
 #include "muse_glimmer_w4a4_fsk.cuh"
 #include "muse_glimmer_w4a4_g96.cuh"
@@ -133,117 +134,6 @@ extern "C" __global__ void __launch_bounds__(256)
     }
 }
 
-namespace tf_mg4 {
-// RMS: branch input normed as tf_rms_rows_bf16 (wb, eps_b); dynamic SMEM (width * 2 B), 6 blk/SM, bit-exact.
-template <bool RMS>
-__device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__ x, const float* __restrict__ wb,
-                                               float eps_b, const __nv_bfloat16* __restrict__ r,
-                                               const float* __restrict__ w, __nv_bfloat16* __restrict__ h,
-                                               __nv_bfloat16* __restrict__ y, int width, float eps,
-                                               uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
-                                               float* __restrict__ inv) {
-    constexpr int NT = tf_rms_tail::NT;
-    tf_common::pdl_wait();  // the previous kernel's rows first
-    tf_common::pdl_launch();
-    const int chunks = width / 8;
-    extern __shared__ uint4 s_row[];  // width * 2 bytes (up to 16 KiB at width 8192)
-    __shared__ float s_scalar;
-    if constexpr (RMS) {
-        const uint4* xp = reinterpret_cast<const uint4*>(x + static_cast<int64_t>(blockIdx.x) * width);
-        float part = 0.f;
-        for (int c = threadIdx.x; c < chunks; c += NT) {
-            const uint4 op = xp[c];
-            s_row[c] = op;
-            float f[8];
-            tf_common::unpack8(op, f);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) part = __fmaf_rn(f[i], f[i], part);
-        }
-        const float rb = tf_rms_tail::inv_rms<false>(part, width, eps_b);
-        if (threadIdx.x == 0) s_scalar = rb;
-        __syncthreads();
-    }
-    {
-        const float rb = RMS ? s_scalar : 1.0f;
-        const int64_t at = static_cast<int64_t>(blockIdx.x) * width;
-        const uint4* rp = reinterpret_cast<const uint4*>(r + at);
-        uint4* hp_dst = reinterpret_cast<uint4*>(h + at);
-        float part2 = 0.f;
-        for (int c = threadIdx.x; c < chunks; c += NT) {
-            float xv[8], rv[8];
-            if constexpr (RMS) {
-                float ov[8], bv[8];
-                tf_common::unpack8(s_row[c], ov);
-                load8w(wb + 8 * c, bv);
-#pragma unroll
-                for (int i = 0; i < 8; ++i) xv[i] = __fmul_rn(__fmul_rn(ov[i], rb), bv[i]);
-                tf_common::unpack8(tf_common::pack8(xv), xv);
-            } else {
-                tf_common::unpack8(reinterpret_cast<const uint4*>(x + at)[c], xv);
-            }
-            tf_common::unpack8(rp[c], rv);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) xv[i] = __fadd_rn(xv[i], rv[i]);
-            const uint4 hp = tf_common::pack8(xv);
-            hp_dst[c] = hp;
-            s_row[c] = hp;
-            tf_common::unpack8(hp, xv);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) part2 = __fmaf_rn(xv[i], xv[i], part2);
-        }
-        const float ir = tf_rms_tail::inv_rms<false>(part2, width, eps);
-        if (threadIdx.x == 0) s_scalar = ir;
-        __syncthreads();
-    }
-    {
-        const float inv_rms = s_scalar;
-        uint4* yp_dst = y != nullptr ? reinterpret_cast<uint4*>(y + static_cast<int64_t>(blockIdx.x) * width) : nullptr;
-        float amax = 0.f;
-        for (int c = threadIdx.x; c < chunks; c += NT) {
-            float hv[8], wv[8];
-            tf_common::unpack8(s_row[c], hv);
-            load8w(w + 8 * c, wv);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) hv[i] = __fmul_rn(__fmul_rn(hv[i], inv_rms), wv[i]);
-            const uint4 yp = tf_common::pack8(hv);
-            if (yp_dst != nullptr) yp_dst[c] = yp;
-            s_row[c] = yp;
-            tf_common::unpack8(yp, hv);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) amax = max_nan(amax, fabsf(hv[i]));
-        }
-#pragma unroll
-        for (int o = 16; o; o >>= 1) amax = max_nan(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        __shared__ float red[NT / 32];
-        if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = amax;
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            float a = red[0];
-#pragma unroll
-            for (int k = 1; k < NT / 32; ++k) a = max_nan(a, red[k]);
-            const float g = 2688.0f / fmaxf(a, 1e-12f);
-            s_scalar = g;
-            inv[blockIdx.x] = 1.0f / g;
-        }
-        __syncthreads();
-    }
-    const float g = s_scalar;
-    const int row = blockIdx.x;
-    const int nb = width / 16;
-    for (int blk = threadIdx.x; blk < nb; blk += NT) {
-        float f[16];
-        tf_common::unpack8(s_row[2 * blk], *reinterpret_cast<float(*)[8]>(f));
-        tf_common::unpack8(s_row[2 * blk + 1], *reinterpret_cast<float(*)[8]>(f + 8));
-        const int at2 = (blk >> 2) * 8 + (blk & 3);
-        uint2 q;
-        uint32_t sf = tf_mg4::block4f<true>(f, g, q);
-        tf_mg4::put(codes, scales, row, at2, 2 * width, q, sf);
-        sf = tf_mg4::block4f<false>(f, g, q);
-        tf_mg4::put(codes, scales, row, at2 + 4, 2 * width, q, sf);
-    }
-}
-}  // namespace tf_mg4
-
 // tf_add_rms_rows_bf16h_f32w then tf_mg4_quant_row2 in one launch, their bytes (h, codes, scales, inv; y if not null).
 extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT, 6)
     tf_mg4_add_rms_quant2(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ r,
@@ -349,45 +239,49 @@ extern "C" __global__ void __launch_bounds__(256)
     } else {
         v[0] = a0.x, v[1] = a0.y, v[2] = a1.x, v[3] = a1.y;
     }
-    float amax = tf_mg4::max_nan(tf_mg4::max_nan(fabsf(v[0]), fabsf(v[1])), tf_mg4::max_nan(fabsf(v[2]), fabsf(v[3])));
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = tf_mg4::max_nan(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    const float g = 2688.0f / fmaxf(amax, 1e-12f);
-    if (lane == 0) inv_head[static_cast<size_t>(row) * n_heads + head] = 1.0f / g;
-
     float bmax = tf_mg4::max_nan(tf_mg4::max_nan(fabsf(v[0]), fabsf(v[1])), tf_mg4::max_nan(fabsf(v[2]), fabsf(v[3])));
     bmax = tf_mg4::max_nan(bmax, __shfl_xor_sync(0xffffffffu, bmax, 1));
     bmax = tf_mg4::max_nan(bmax, __shfl_xor_sync(0xffffffffu, bmax, 2));
+    float amax = bmax;
+    amax = tf_mg4::max_nan(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = tf_mg4::max_nan(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+    amax = tf_mg4::max_nan(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+    const float g = 2688.0f / fmaxf(amax, 1e-12f);
+    if (lane == 0) inv_head[static_cast<size_t>(row) * n_heads + head] = 1.0f / g;
+
     const nvfp4q::Scale sc_hi = nvfp4q::block_scale(bmax, g);
-    uint32_t hi_16 = tf_mg4::clear_neg_zero(tf_mg4::cvt_e2m1x2(v[0] * sc_hi.mul, v[1] * sc_hi.mul) |
-                                            (tf_mg4::cvt_e2m1x2(v[2] * sc_hi.mul, v[3] * sc_hi.mul) << 8));
+    const uint32_t hi_16 = tf_mg4::clear_neg_zero(tf_mg4::cvt_e2m1x2(v[0] * sc_hi.mul, v[1] * sc_hi.mul) |
+                                                  (tf_mg4::cvt_e2m1x2(v[2] * sc_hi.mul, v[3] * sc_hi.mul) << 8));
     const uint32_t hi_lo = hi_16 | (__shfl_down_sync(0xffffffffu, hi_16, 1) << 16);
-    const uint32_t hi_hi =
-        __shfl_down_sync(0xffffffffu, hi_16, 2) | (__shfl_down_sync(0xffffffffu, hi_16, 3) << 16);
+    const uint32_t hi_hi = __shfl_down_sync(0xffffffffu, hi_16, 2) | (__shfl_down_sync(0xffffffffu, hi_16, 3) << 16);
+    const uint32_t hi_ox = __shfl_xor_sync(0xffffffffu, hi_lo, 4), hi_oy = __shfl_xor_sync(0xffffffffu, hi_hi, 4);
+    uint32_t sh_p = (sc_hi.sf8 & 0xffu) | ((__shfl_xor_sync(0xffffffffu, sc_hi.sf8, 4) & 0xffu) << 8);
+    sh_p |= (__shfl_xor_sync(0xffffffffu, sh_p, 8) << 16);
+
+    const int r = row & 127, kg2 = K / 32, blk = head * 8 + (lane >> 2);
+    const size_t b0 = (static_cast<size_t>(row >> 7) * kg2 + (blk >> 2) * 2) * 128 + r;
+    const int ch = mma4::chunk<mma4::A4>(r, (blk & 3) >> 1);
+    if ((lane & 7) == 0) reinterpret_cast<uint4*>(codes + b0 * 32)[ch] = make_uint4(hi_lo, hi_hi, hi_ox, hi_oy);
+    if ((lane & 15) == 0) *reinterpret_cast<uint32_t*>(scales + b0 * 4) = sh_p;
 
     const float deq_hi = sc_hi.mul != 0.0f ? __fdiv_rn(1.0f, sc_hi.mul) : 0.0f;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const uint32_t q = (hi_16 >> (4 * j)) & 15u;
-        const float dv = nvfp4q::e2m1_mag(q) * deq_hi;
-        v[j] -= (q & 8u) ? -dv : dv;
-    }
+    const float2 d0 = tf_mg4::cvt_e2m1x2_f32(hi_16 & 0xffu), d1 = tf_mg4::cvt_e2m1x2_f32((hi_16 >> 8) & 0xffu);
+    v[0] = __fsub_rn(v[0], __fmul_rn(d0.x, deq_hi)), v[1] = __fsub_rn(v[1], __fmul_rn(d0.y, deq_hi));
+    v[2] = __fsub_rn(v[2], __fmul_rn(d1.x, deq_hi)), v[3] = __fsub_rn(v[3], __fmul_rn(d1.y, deq_hi));
     float rmax = tf_mg4::max_nan(tf_mg4::max_nan(fabsf(v[0]), fabsf(v[1])), tf_mg4::max_nan(fabsf(v[2]), fabsf(v[3])));
     rmax = tf_mg4::max_nan(rmax, __shfl_xor_sync(0xffffffffu, rmax, 1));
     rmax = tf_mg4::max_nan(rmax, __shfl_xor_sync(0xffffffffu, rmax, 2));
     const nvfp4q::Scale sc_lo = nvfp4q::block_scale(rmax, g);
-    uint32_t lo_16 = tf_mg4::clear_neg_zero(tf_mg4::cvt_e2m1x2(v[0] * sc_lo.mul, v[1] * sc_lo.mul) |
-                                            (tf_mg4::cvt_e2m1x2(v[2] * sc_lo.mul, v[3] * sc_lo.mul) << 8));
+    const uint32_t lo_16 = tf_mg4::clear_neg_zero(tf_mg4::cvt_e2m1x2(v[0] * sc_lo.mul, v[1] * sc_lo.mul) |
+                                                  (tf_mg4::cvt_e2m1x2(v[2] * sc_lo.mul, v[3] * sc_lo.mul) << 8));
     const uint32_t lo_lo = lo_16 | (__shfl_down_sync(0xffffffffu, lo_16, 1) << 16);
-    const uint32_t lo_hi =
-        __shfl_down_sync(0xffffffffu, lo_16, 2) | (__shfl_down_sync(0xffffffffu, lo_16, 3) << 16);
-
-    if ((lane & 3) == 0) {
-        const int blk = head * 8 + (lane >> 2);
-        const int at = (blk >> 2) * 8 + (blk & 3);
-        tf_mg4::put(codes, scales, row, at, 2 * K, make_uint2(hi_lo, hi_hi), sc_hi.sf8);
-        tf_mg4::put(codes, scales, row, at + 4, 2 * K, make_uint2(lo_lo, lo_hi), sc_lo.sf8);
-    }
+    const uint32_t lo_hi = __shfl_down_sync(0xffffffffu, lo_16, 2) | (__shfl_down_sync(0xffffffffu, lo_16, 3) << 16);
+    const uint32_t lo_ox = __shfl_xor_sync(0xffffffffu, lo_lo, 4), lo_oy = __shfl_xor_sync(0xffffffffu, lo_hi, 4);
+    uint32_t sl_p = (sc_lo.sf8 & 0xffu) | ((__shfl_xor_sync(0xffffffffu, sc_lo.sf8, 4) & 0xffu) << 8);
+    sl_p |= (__shfl_xor_sync(0xffffffffu, sl_p, 8) << 16);
+    const size_t b1 = b0 + 128;
+    if ((lane & 7) == 0) reinterpret_cast<uint4*>(codes + b1 * 32)[ch] = make_uint4(lo_lo, lo_hi, lo_ox, lo_oy);
+    if ((lane & 15) == 0) *reinterpret_cast<uint32_t*>(scales + b1 * 4) = sl_p;
 }
 
 extern "C" __global__ void __launch_bounds__(tf_mg4::Head2_64s3::THREADS, 2)

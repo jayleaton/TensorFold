@@ -34,7 +34,7 @@ using Geo96Swi = Geo96<128, 2, 4, 4, false, false>;
 #else
 using Geo96Swi = Geo96<128, 1, 8, 4, false, false>;
 #endif
-using Geo96Lm = Geo96<128, 2, 4, 4, true, true>;
+using Geo96Lm = Geo96<128, 2, 4, 4, true, false>;
 using Head96_64 = Geo96<64, 3, 2, 5, false, false>;
 static_assert(Geo96Swi::SMEM == 46144 && Geo96Swi::THREADS == 288);
 static_assert(Geo96Lm::SMEM == 46144 && Geo96Lm::THREADS == 288);
@@ -257,153 +257,16 @@ __device__ __forceinline__ void gemm2_argmax_sc_d96(const uint8_t* __restrict__ 
                                                     const uint8_t* __restrict__ ws, float alpha, float cap,
                                                     TilePick* __restrict__ tp, int M, int N, int K, int group) {
     using G = Geo96Lm;
-    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, WN = G::WN, MT = G::MT, NT = G::NT;
     (void)group;
-    float acc[MT][NT][4];
+    float acc[G::MT][G::NT][4];
     {
-        const int rows_t0 = (M + BM - 1) / BM;
-        const int m0_init = (blockIdx.x % rows_t0) * BM;
-        const int n0_init = (blockIdx.x / rows_t0) * BN;
+        const int rows_t0 = (M + G::BM - 1) / G::BM;
+        const int m0_init = (blockIdx.x % rows_t0) * G::BM;
+        const int n0_init = (blockIdx.x / rows_t0) * G::BN;
         if (!mainloop96<G, BF16, B1>(Operands{codes, xs, w, ws, nullptr, nullptr, M, N, K}, m0_init, n0_init, acc))
             return;
     }
-    asm volatile("bar.sync 1, 256;\n" ::: "memory");
-    int tid, bx_ep;
-    asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid));
-    asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(bx_ep));
-    const int rows_t = (M + BM - 1) / BM;
-    const int col_t = bx_ep / rows_t;
-    const int m0 = (bx_ep % rows_t) * BM;
-    const int n0 = col_t * BN;
-    const int lane = tid & 31, warp = tid >> 5, wm = warp / WN, wn = warp % WN, g = lane >> 2, t = lane & 3;
-    extern __shared__ __align__(128) unsigned char smem_raw[];
-    static_assert((2 * MT * NT) * 256 * 4 + WN * BM * 7 + BM * 12 <= G::SMEM, "argmax_sc_d96 fits SMEM");
-    uint32_t* s_raw = reinterpret_cast<uint32_t*>(smem_raw);
-    uint32_t* s_id = s_raw + (2 * MT * NT) * 256;
-    uint16_t* s_val = reinterpret_cast<uint16_t*>(s_id + WN * BM);
-    uint8_t* s_msk = reinterpret_cast<uint8_t*>(s_val + WN * BM);
-    float* s_sc = reinterpret_cast<float*>(s_msk + WN * BM);
-    float* s_th = s_sc + BM;
-    uint32_t* s_tie = reinterpret_cast<uint32_t*>(s_th + BM);
-
-#pragma unroll
-    for (int i = 0; i < MT; ++i)
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int row = m0 + wm * (BM / WM) + i * 16 + g + h * 8;
-            if (row >= M) continue;
-            const float sc = alpha * (inv ? inv[row] : 1.0f);
-#pragma unroll
-            for (int j = 0; j < NT; ++j) {
-                const __nv_bfloat162 b2 = __floats2bfloat162_rn(acc[i][j][2 * h] * sc, acc[i][j][2 * h + 1] * sc);
-                s_raw[((i * 2 + h) * NT + j) * 256 + tid] = *reinterpret_cast<const uint32_t*>(&b2);
-            }
-        }
-#pragma unroll
-    for (int i = 0; i < MT; ++i)
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int r_loc = wm * (BM / WM) + i * 16 + g + h * 8;
-            const int row = m0 + r_loc;
-            float best = -INFINITY;
-            uint32_t id = 0xffffffffu, msk = 0u;
-            if (row < M) {
-#pragma unroll
-                for (int j = 0; j < NT; ++j) {
-                    const int col = n0 + G::template frag<BF16>(wn, j) * 8 + t * 2;
-                    const uint32_t pk = s_raw[((i * 2 + h) * NT + j) * 256 + tid];
-                    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pk));
-                    if (col < N) {
-                        const float v0 = f2.x;
-                        if (isnan(v0)) msk |= 1u;
-                        else if (id == 0xffffffffu || v0 > best || (v0 == best && static_cast<uint32_t>(col) < id)) {
-                            best = v0;
-                            id = static_cast<uint32_t>(col);
-                        }
-                    }
-                    if (col + 1 < N) {
-                        const float v1 = f2.y;
-                        if (isnan(v1)) msk |= 1u;
-                        else if (id == 0xffffffffu || v1 > best ||
-                                 (v1 == best && static_cast<uint32_t>(col + 1) < id)) {
-                            best = v1;
-                            id = static_cast<uint32_t>(col + 1);
-                        }
-                    }
-                }
-            }
-#pragma unroll
-            for (int off = 1; off <= 2; off <<= 1) {
-                const float ov = __shfl_xor_sync(0xffffffffu, best, off);
-                const uint32_t oi = __shfl_xor_sync(0xffffffffu, id, off);
-                const uint32_t om = __shfl_xor_sync(0xffffffffu, msk, off);
-                if (oi != 0xffffffffu && (id == 0xffffffffu || ov > best || (ov == best && oi < id))) {
-                    best = ov;
-                    id = oi;
-                }
-                msk |= om;
-            }
-            if (t == 0) {
-                s_val[wn * BM + r_loc] = __bfloat16_as_ushort(__float2bfloat16_rn(best));
-                s_id[wn * BM + r_loc] = id;
-                s_msk[wn * BM + r_loc] = static_cast<uint8_t>(msk);
-            }
-        }
-    asm volatile("bar.sync 1, 256;\n" ::: "memory");
-    if (tid < BM && m0 + tid < M) {
-        float best = __bfloat162float(__ushort_as_bfloat16(s_val[tid]));
-        uint32_t id = s_id[tid];
-        uint32_t msk = s_msk[tid];
-#pragma unroll
-        for (int w_i = 1; w_i < WN; ++w_i) {
-            const float ov = __bfloat162float(__ushort_as_bfloat16(s_val[w_i * BM + tid]));
-            const uint32_t oi = s_id[w_i * BM + tid];
-            if (oi != 0xffffffffu && (id == 0xffffffffu || ov > best || (ov == best && oi < id))) {
-                best = ov;
-                id = oi;
-            }
-            msk |= s_msk[w_i * BM + tid];
-        }
-        const float bsc = (id != 0xffffffffu) ? softcap_bf16(best, cap) : -INFINITY;
-        s_sc[tid] = bsc;
-        s_th[tid] = (id != 0xffffffffu && isfinite(bsc)) ? softcap_raw_thresh(bsc, cap) : INFINITY;
-        s_tie[tid] = id;
-        s_msk[tid] = static_cast<uint8_t>(msk);
-    }
-    asm volatile("bar.sync 1, 256;\n" ::: "memory");
-#pragma unroll
-    for (int i = 0; i < MT; ++i)
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int r_loc = wm * (BM / WM) + i * 16 + g + h * 8;
-            const int row = m0 + r_loc;
-            if (row >= M) continue;
-            const float th = s_th[r_loc];
-            const float bsc = s_sc[r_loc];
-            uint32_t best_id = s_tie[r_loc];
-#pragma unroll
-            for (int j = 0; j < NT; ++j) {
-                const int col = n0 + G::template frag<BF16>(wn, j) * 8 + t * 2;
-                const uint32_t pk = s_raw[((i * 2 + h) * NT + j) * 256 + tid];
-                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pk));
-                if (col < N && static_cast<uint32_t>(col) < best_id) {
-                    const float v0 = f2.x;
-                    if (!isnan(v0) && v0 >= th && softcap_bf16(v0, cap) == bsc) best_id = static_cast<uint32_t>(col);
-                }
-                if (col + 1 < N && static_cast<uint32_t>(col + 1) < best_id) {
-                    const float v1 = f2.y;
-                    if (!isnan(v1) && v1 >= th && softcap_bf16(v1, cap) == bsc)
-                        best_id = static_cast<uint32_t>(col + 1);
-                }
-            }
-            if (best_id < s_tie[r_loc]) atomicMin(&s_tie[r_loc], best_id);
-        }
-    asm volatile("bar.sync 1, 256;\n" ::: "memory");
-    if (tid < BM && m0 + tid < M) {
-        const int n_tiles = (N + BN - 1) / BN;
-        tp[static_cast<size_t>(m0 + tid) * n_tiles + col_t] = {s_sc[tid], s_tie[tid], static_cast<uint32_t>(s_msk[tid])};
-    }
-    tf_common::pdl_launch();
+    argmax_sc_epilogue<G>(acc, inv, alpha, cap, tp, M, N);
 }
 
 // Batch-invariant 2-zone FSK per-head (128-col) two-term NVFP4 GEMM on Head96_64 (2 blocks/SM, 224 threads).

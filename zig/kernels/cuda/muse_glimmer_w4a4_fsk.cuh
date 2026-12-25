@@ -361,30 +361,20 @@ __device__ __forceinline__ float softcap_raw_thresh(float best_sc, float cap) {
 }
 
 #if TF_QMM_FRAG
-using Pair2Lm = Geo<128, 128, 2, 4, 3, 1, 2, true, false, false>;
+using Pair2Lm = Geo<128, 128, 2, 4, 3, 1, 2, true, true, false>;
 #else
-using Pair2Lm = Geo<128, 128, 1, 8, 3, 1, 2, true, false, false>;
+using Pair2Lm = Geo<128, 128, 1, 8, 3, 1, 2, true, true, false>;
 #endif
 static_assert(Pair2Lm::SMEM == Pair2::SMEM && Pair2Lm::THREADS == Pair2::THREADS);
 
-// Fused Pair2Lm GEMM + softcap(cap) + per-tile argmax (1 tanhf/row, raw bf16x2 staged in SMEM for 0 spills).
-template <bool B1 = false>
-__device__ __forceinline__ void gemm2_argmax_sc(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
-                                                const float* __restrict__ inv, const uint32_t* __restrict__ w,
-                                                const uint8_t* __restrict__ ws, float alpha, float cap,
-                                                TilePick* __restrict__ tp, int M, int N, int K, int group) {
-    using G = Pair2Lm;
+// Shared fused softcap+argmax epilogue for Pair2Lm and Geo96Lm (1-pass register reduce + gated tie-break pass).
+template <class G>
+__device__ __forceinline__ void argmax_sc_epilogue(const float (&acc)[G::MT][G::NT][4],
+                                                   const float* __restrict__ inv, float alpha, float cap,
+                                                   TilePick* __restrict__ tp, int M, int N) {
     constexpr int BM = G::BM, BN = G::BN, WM = G::WM, WN = G::WN, MT = G::MT, NT = G::NT;
-    (void)group;
-    float acc[MT][NT][4];
-    {
-        const int rows_t0 = (M + BM - 1) / BM;
-        const int m0_init = (blockIdx.x % rows_t0) * BM;
-        const int n0_init = (blockIdx.x / rows_t0) * BN;
-        if (!mainloop_range<G, B1>(Operands{codes, xs, w, ws, nullptr, nullptr, M, N, K}, m0_init, n0_init, 0, K / 64,
-                                   acc))
-            return;
-    }
+    static_assert(WN >= 2 && WN <= 8 && (2 * MT * NT) * 256 * 4 + WN * BM * 7 + BM * 12 + 4 <= G::SMEM,
+                  "argmax_sc_epilogue fits mainloop SMEM");
     asm volatile("bar.sync 1, 256;\n" ::: "memory");
     int tid, bx_ep;
     asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid));
@@ -395,29 +385,17 @@ __device__ __forceinline__ void gemm2_argmax_sc(const uint8_t* __restrict__ code
     const int n0 = col_t * BN;
     const int lane = tid & 31, warp = tid >> 5, wm = warp / WN, wn = warp % WN, g = lane >> 2, t = lane & 3;
     extern __shared__ __align__(128) unsigned char smem_raw[];
-    // Total SMEM: 32768 + WN*BM*(4+2+1) + 1536 <= 41472 B <= smem(Pair2) (41520 B).
     uint32_t* s_raw = reinterpret_cast<uint32_t*>(smem_raw);
-    uint32_t* s_id = s_raw + 32 * 256;
+    uint32_t* s_id = s_raw + (2 * MT * NT) * 256;
     uint16_t* s_val = reinterpret_cast<uint16_t*>(s_id + WN * BM);
     uint8_t* s_msk = reinterpret_cast<uint8_t*>(s_val + WN * BM);
     float* s_sc = reinterpret_cast<float*>(s_msk + WN * BM);
     float* s_th = s_sc + BM;
     uint32_t* s_tie = reinterpret_cast<uint32_t*>(s_th + BM);
+    uint32_t* s_any = s_tie + BM;
+    uint8_t* s_need = s_msk + BM;
+    if (tid == 0) *s_any = 0u;
 
-#pragma unroll
-    for (int i = 0; i < MT; ++i)
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int row = m0 + wm * (BM / WM) + i * 16 + g + h * 8;
-            if (row >= M) continue;
-            const float sc = alpha * (inv ? inv[row] : 1.0f);
-#pragma unroll
-            for (int j = 0; j < NT; ++j) {
-                const __nv_bfloat162 b2 =
-                    __floats2bfloat162_rn(acc[i][j][2 * h] * sc, acc[i][j][2 * h + 1] * sc);
-                s_raw[((i * 2 + h) * NT + j) * 256 + tid] = *reinterpret_cast<const uint32_t*>(&b2);
-            }
-        }
 #pragma unroll
     for (int i = 0; i < MT; ++i)
 #pragma unroll
@@ -427,11 +405,14 @@ __device__ __forceinline__ void gemm2_argmax_sc(const uint8_t* __restrict__ code
             float best = -INFINITY;
             uint32_t id = 0xffffffffu, msk = 0u;
             if (row < M) {
+                const float sc = alpha * (inv ? inv[row] : 1.0f);
 #pragma unroll
                 for (int j = 0; j < NT; ++j) {
+                    const __nv_bfloat162 b2 =
+                        __floats2bfloat162_rn(acc[i][j][2 * h] * sc, acc[i][j][2 * h + 1] * sc);
+                    s_raw[((i * 2 + h) * NT + j) * 256 + tid] = *reinterpret_cast<const uint32_t*>(&b2);
+                    const float2 f2 = __bfloat1622float2(b2);
                     const int col = n0 + G::template frag<BF16>(wn, j) * 8 + t * 2;
-                    const uint32_t pk = s_raw[((i * 2 + h) * NT + j) * 256 + tid];
-                    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pk));
                     if (col < N) {
                         const float v0 = f2.x;
                         if (isnan(v0)) msk |= 1u;
@@ -469,60 +450,100 @@ __device__ __forceinline__ void gemm2_argmax_sc(const uint8_t* __restrict__ code
             }
         }
     asm volatile("bar.sync 1, 256;\n" ::: "memory");
-    if (tid < BM && m0 + tid < M) {
-        float best = __bfloat162float(__ushort_as_bfloat16(s_val[tid]));
-        uint32_t id = s_id[tid];
-        uint32_t msk = s_msk[tid];
+    if (tid < BM) {
+        uint32_t need = 0u;
+        if (m0 + tid < M) {
+            float wv[WN];
+            uint32_t wi[WN];
+            uint32_t msk = 0u;
 #pragma unroll
-        for (int w_i = 1; w_i < WN; ++w_i) {
-            const float ov = __bfloat162float(__ushort_as_bfloat16(s_val[w_i * BM + tid]));
-            const uint32_t oi = s_id[w_i * BM + tid];
-            if (oi != 0xffffffffu && (id == 0xffffffffu || ov > best || (ov == best && oi < id))) {
-                best = ov;
-                id = oi;
+            for (int w_i = 0; w_i < WN; ++w_i) {
+                wv[w_i] = __bfloat162float(__ushort_as_bfloat16(s_val[w_i * BM + tid]));
+                wi[w_i] = s_id[w_i * BM + tid];
+                msk |= s_msk[w_i * BM + tid];
             }
-            msk |= s_msk[w_i * BM + tid];
+            float best = wv[0];
+            uint32_t id = wi[0];
+#pragma unroll
+            for (int w_i = 1; w_i < WN; ++w_i) {
+                if (wi[w_i] != 0xffffffffu && (id == 0xffffffffu || wv[w_i] > best || (wv[w_i] == best && wi[w_i] < id))) {
+                    best = wv[w_i];
+                    id = wi[w_i];
+                }
+            }
+            const float bsc = (id != 0xffffffffu) ? softcap_bf16(best, cap) : -INFINITY;
+            const float th = (id != 0xffffffffu && isfinite(bsc)) ? softcap_raw_thresh(bsc, cap) : INFINITY;
+            if (id != 0xffffffffu && isfinite(bsc)) {
+#pragma unroll
+                for (int w_i = 0; w_i < WN; ++w_i) {
+                    const uint32_t w_col0 = static_cast<uint32_t>(n0 + w_i * (BN / WN));
+                    if (wi[w_i] != 0xffffffffu && w_col0 < id && wv[w_i] >= th) need |= (1u << w_i);
+                }
+            }
+            s_sc[tid] = bsc;
+            s_th[tid] = th;
+            s_tie[tid] = id;
+            s_msk[tid] = static_cast<uint8_t>(msk);
+            s_need[tid] = static_cast<uint8_t>(need);
         }
-        const float bsc = (id != 0xffffffffu) ? softcap_bf16(best, cap) : -INFINITY;
-        s_sc[tid] = bsc;
-        s_th[tid] = (id != 0xffffffffu && isfinite(bsc)) ? softcap_raw_thresh(bsc, cap) : INFINITY;
-        s_tie[tid] = id;
-        s_msk[tid] = static_cast<uint8_t>(msk);
+        if (__any_sync(0xffffffffu, need != 0u) && lane == 0) atomicOr(s_any, 1u);
     }
     asm volatile("bar.sync 1, 256;\n" ::: "memory");
+    if (*s_any != 0u) {
 #pragma unroll
-    for (int i = 0; i < MT; ++i)
+        for (int i = 0; i < MT; ++i)
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int r_loc = wm * (BM / WM) + i * 16 + g + h * 8;
-            const int row = m0 + r_loc;
-            if (row >= M) continue;
-            const float th = s_th[r_loc];
-            const float bsc = s_sc[r_loc];
-            uint32_t best_id = s_tie[r_loc];
+            for (int h = 0; h < 2; ++h) {
+                const int r_loc = wm * (BM / WM) + i * 16 + g + h * 8;
+                if (m0 + r_loc >= M || (s_need[r_loc] & (1u << wn)) == 0u) continue;
+                const float th = s_th[r_loc];
+                const float bsc = s_sc[r_loc];
+                uint32_t best_id = s_tie[r_loc];
 #pragma unroll
-            for (int j = 0; j < NT; ++j) {
-                const int col = n0 + G::template frag<BF16>(wn, j) * 8 + t * 2;
-                const uint32_t pk = s_raw[((i * 2 + h) * NT + j) * 256 + tid];
-                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pk));
-                if (col < N && static_cast<uint32_t>(col) < best_id) {
-                    const float v0 = f2.x;
-                    if (!isnan(v0) && v0 >= th && softcap_bf16(v0, cap) == bsc) best_id = static_cast<uint32_t>(col);
+                for (int j = 0; j < NT; ++j) {
+                    const int col = n0 + G::template frag<BF16>(wn, j) * 8 + t * 2;
+                    const uint32_t pk = s_raw[((i * 2 + h) * NT + j) * 256 + tid];
+                    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pk));
+                    if (col < N && static_cast<uint32_t>(col) < best_id) {
+                        const float v0 = f2.x;
+                        if (!isnan(v0) && v0 >= th && softcap_bf16(v0, cap) == bsc)
+                            best_id = static_cast<uint32_t>(col);
+                    }
+                    if (col + 1 < N && static_cast<uint32_t>(col + 1) < best_id) {
+                        const float v1 = f2.y;
+                        if (!isnan(v1) && v1 >= th && softcap_bf16(v1, cap) == bsc)
+                            best_id = static_cast<uint32_t>(col + 1);
+                    }
                 }
-                if (col + 1 < N && static_cast<uint32_t>(col + 1) < best_id) {
-                    const float v1 = f2.y;
-                    if (!isnan(v1) && v1 >= th && softcap_bf16(v1, cap) == bsc)
-                        best_id = static_cast<uint32_t>(col + 1);
-                }
+                if (best_id < s_tie[r_loc]) atomicMin(&s_tie[r_loc], best_id);
             }
-            if (best_id < s_tie[r_loc]) atomicMin(&s_tie[r_loc], best_id);
-        }
-    asm volatile("bar.sync 1, 256;\n" ::: "memory");
+        asm volatile("bar.sync 1, 256;\n" ::: "memory");
+    }
     if (tid < BM && m0 + tid < M) {
         const int n_tiles = (N + BN - 1) / BN;
         tp[static_cast<size_t>(m0 + tid) * n_tiles + col_t] = {s_sc[tid], s_tie[tid], static_cast<uint32_t>(s_msk[tid])};
     }
     tf_common::pdl_launch();
+}
+
+// Fused Pair2Lm GEMM + softcap(cap) + per-tile argmax (1 tanhf/row, 0 spills).
+template <bool B1 = false>
+__device__ __forceinline__ void gemm2_argmax_sc(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                                const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                                const uint8_t* __restrict__ ws, float alpha, float cap,
+                                                TilePick* __restrict__ tp, int M, int N, int K, int group) {
+    using G = Pair2Lm;
+    (void)group;
+    float acc[G::MT][G::NT][4];
+    {
+        const int rows_t0 = (M + G::BM - 1) / G::BM;
+        const int m0_init = (blockIdx.x % rows_t0) * G::BM;
+        const int n0_init = (blockIdx.x / rows_t0) * G::BN;
+        if (!mainloop_range<G, B1>(Operands{codes, xs, w, ws, nullptr, nullptr, M, N, K}, m0_init, n0_init, 0, K / 64,
+                                   acc))
+            return;
+    }
+    argmax_sc_epilogue<G>(acc, inv, alpha, cap, tp, M, N);
 }
 
 // Merge per-tile picks [M, n_tiles] into tree_round Pick { token, nonfinite } [M].
