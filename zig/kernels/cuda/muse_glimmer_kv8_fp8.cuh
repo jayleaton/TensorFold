@@ -106,9 +106,9 @@ __device__ __forceinline__ void bar_arr_256(int id) { asm volatile("bar.arrive %
 __device__ __forceinline__ void bar_syn_256(int id) { asm volatile("bar.sync %0, 256;\n" ::"r"(id) : "memory"); }
 __device__ __forceinline__ void vland_128() { asm volatile("bar.sync 7, 128;\n" ::: "memory"); }
 
-template <bool GATE, bool Q2 = false>
+template <bool GATE, bool Q2 = false, bool Q_FP8 = false>
 __device__ __forceinline__ void
-gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
+gqa_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
                  __nv_bfloat16* __restrict__ out, int p0, int W_, int H_, int HK_, int G_, float scale,
                  const int* __restrict__ PT, long long PS, const __nv_bfloat16* __restrict__ gate = nullptr,
                  int gate_ld = 0, uint8_t* __restrict__ codes_out = nullptr, uint8_t* __restrict__ scales_out = nullptr,
@@ -122,7 +122,10 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
     const uint32_t sbase = fp8_smem_u32(smem);
     const int tid = threadIdx.x & 127, hw = tid >> 5, lane = tid & 31, g = lane >> 2, qd = lane & 3, mt = lane >> 3;
     const int groups = G_ / FP8_HEADS, bid = blockIdx.x + gridDim.x * blockIdx.y;
-    const int hy = bid % gridDim.y, rt = bid / gridDim.y;
+    const int max_tiles = (p0 + max(W_, 1) - 1) / BK + 1;
+    const bool hk_first = (max_tiles >= 128 && max_tiles <= 2400);
+    const int hy = hk_first ? ((bid % groups) + groups * (bid / (gridDim.x * groups))) : (bid % gridDim.y);
+    const int rt = hk_first ? ((bid / groups) % gridDim.x) : (bid / gridDim.y);
     const int hk = hy / groups, head = hk * G_ + (hy % groups) * FP8_HEADS + hw;
     const int row0 = (gridDim.x - 1 - rt) * FP8_ROWS, last = min(row0 + FP8_ROWS, W_) - 1;
     const int tiles = (p0 + last) / BK + 1, whole = min(tiles, (p0 + row0) / BK);
@@ -136,17 +139,31 @@ gqa_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict_
     if (threadIdx.x < ROLE) {
         uint32_t qa[2][4][4];
         {
-            const char* qb = reinterpret_cast<const char*>(q + static_cast<int64_t>(head) * D + 4 * qd);
-            const int64_t ld = static_cast<int64_t>(H_) * D * 2;
             const int rows4[4] = {min(rA0, W_ - 1), min(rA1, W_ - 1), min(rB0, W_ - 1), min(rB1, W_ - 1)};
+            if constexpr (Q_FP8) {
+                const uint8_t* qb = reinterpret_cast<const uint8_t*>(q) + static_cast<int64_t>(head) * D + 4 * qd;
+                const int64_t ld = static_cast<int64_t>(H_) * D;
 #pragma unroll
-            for (int m = 0; m < 2; ++m)
+                for (int m = 0; m < 2; ++m)
 #pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    const uint2 w = *reinterpret_cast<const uint2*>(qb + rows4[2 * m + (i >> 3)] * ld + 32 * (i & 7));
-                    qa[m][(i & 7) >> 1][2 * (i & 1) + (i >> 3)] =
-                        pack_e4m3_4_nan_safe(lo16(w.x), hi16(w.x), lo16(w.y), hi16(w.y));
-                }
+                    for (int i = 0; i < 16; ++i) {
+                        qa[m][(i & 7) >> 1][2 * (i & 1) + (i >> 3)] =
+                            *reinterpret_cast<const uint32_t*>(qb + rows4[2 * m + (i >> 3)] * ld + 16 * (i & 7));
+                    }
+            } else {
+                const char* qb =
+                    reinterpret_cast<const char*>(reinterpret_cast<const __nv_bfloat16*>(q) + static_cast<int64_t>(head) * D + 4 * qd);
+                const int64_t ld = static_cast<int64_t>(H_) * D * 2;
+#pragma unroll
+                for (int m = 0; m < 2; ++m)
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        const uint2 w =
+                            *reinterpret_cast<const uint2*>(qb + rows4[2 * m + (i >> 3)] * ld + 32 * (i & 7));
+                        qa[m][(i & 7) >> 1][2 * (i & 1) + (i >> 3)] =
+                            pack_e4m3_4_nan_safe(lo16(w.x), hi16(w.x), lo16(w.y), hi16(w.y));
+                    }
+            }
         }
         const float sq = __fmul_rn(scale, LOG2E);
         constexpr float LOG2_PS = 8.0f;  // exact 2^8 shift keeps P in [0, 256] <= 448; cancels in O / L

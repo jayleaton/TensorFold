@@ -17,17 +17,17 @@ __device__ __forceinline__ void rope_cs_body(const float* __restrict__ inv, floa
     sin_out[idx] = sinf(a);
 }
 
-// Fused Pair2 [Q (H) | Gate (H) | K (HK) | V (HK)] projection (head_dim=128) with per-head SMEM-staged epilogue.
+// Fused Pair2 [Q (H) | Gate (H) | K (HK) | V (HK)] projection (head_dim=128); q_fp8 writes FP8 WHT-128 Q directly.
 template <bool SLIDING, bool B1 = false>
 __device__ __forceinline__ void gemm2_qkvg(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
                                            const float* __restrict__ inv, const uint32_t* __restrict__ w,
                                            const uint8_t* __restrict__ ws, float alpha,
                                            const float* __restrict__ q_norm, const float* __restrict__ k_norm,
                                            const float* __restrict__ rope_cos, const float* __restrict__ rope_sin,
-                                           __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* __restrict__ gate_out,
+                                           void* __restrict__ q_out, __nv_bfloat16* __restrict__ gate_out,
                                            void* __restrict__ kc_out, void* __restrict__ vc_out,
                                            const int* __restrict__ pt, long long page_bytes, int p0, int ring, int M,
-                                           int H, int HK, int K, float eps, int group) {
+                                           int H, int HK, int K, float eps, int group, int q_fp8) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     using G = Pair2;
     constexpr int BM = G::BM, BN = G::BN, MT = G::MT, NT = G::NT, NB = G::NB;
@@ -155,11 +155,21 @@ __device__ __forceinline__ void gemm2_qkvg(const uint8_t* __restrict__ codes, co
                     v[e] = __fadd_rn(__fmul_rn(v[e], c4[e]), __fmul_rn(__fmul_rn(rsign, yp), s4[e]));
                 }
             }
-            const uint2 out2 =
-                make_uint2(tf_prefill_attention::pack(v[0], v[1]), tf_prefill_attention::pack(v[2], v[3]));
             if (is_q) {
-                *reinterpret_cast<uint2*>(q_out + (static_cast<int64_t>(row) * H + n_tile) * D + 4 * lane) = out2;
+                if (q_fp8) {
+                    tf_mg_kv8::wht128_warp4(v, lane);
+                    *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(q_out) +
+                                                 (static_cast<int64_t>(row) * H + n_tile) * D + 4 * lane) =
+                        tf_mg_kv8::pack_e4m3_4_nan_safe(v[0], v[1], v[2], v[3]);
+                } else {
+                    const uint2 out2 =
+                        make_uint2(tf_prefill_attention::pack(v[0], v[1]), tf_prefill_attention::pack(v[2], v[3]));
+                    *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(q_out) +
+                                              (static_cast<int64_t>(row) * H + n_tile) * D + 4 * lane) = out2;
+                }
             } else {
+                const uint2 out2 =
+                    make_uint2(tf_prefill_attention::pack(v[0], v[1]), tf_prefill_attention::pack(v[2], v[3]));
                 const int pos = p0 + row;
                 const int r_ring = ring > 0 ? (pos < ring ? pos : pos % ring) : pos;
                 *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(kc_out) +
@@ -169,9 +179,16 @@ __device__ __forceinline__ void gemm2_qkvg(const uint8_t* __restrict__ codes, co
         }
         tf_mg_kv8::wht128_warp4(v, lane);
         if (is_q) {
-            const uint2 out2 =
-                make_uint2(tf_prefill_attention::pack(v[0], v[1]), tf_prefill_attention::pack(v[2], v[3]));
-            *reinterpret_cast<uint2*>(q_out + (static_cast<int64_t>(row) * H + n_tile) * D + 4 * lane) = out2;
+            if (q_fp8) {
+                *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(q_out) +
+                                             (static_cast<int64_t>(row) * H + n_tile) * D + 4 * lane) =
+                    tf_mg_kv8::pack_e4m3_4_nan_safe(v[0], v[1], v[2], v[3]);
+            } else {
+                const uint2 out2 =
+                    make_uint2(tf_prefill_attention::pack(v[0], v[1]), tf_prefill_attention::pack(v[2], v[3]));
+                *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(q_out) +
+                                          (static_cast<int64_t>(row) * H + n_tile) * D + 4 * lane) = out2;
+            }
         } else {
             const uint32_t pk = tf_mg_kv8::pack_e4m3_4_nan_safe(v[0], v[1], v[2], v[3]);
             const int pos = p0 + row;
@@ -190,6 +207,7 @@ __device__ __forceinline__ void gemm2_qkvg(const uint8_t* __restrict__ codes, co
     (void)q_norm; (void)k_norm; (void)rope_cos; (void)rope_sin;
     (void)q_out; (void)gate_out; (void)kc_out; (void)vc_out;
     (void)pt; (void)page_bytes; (void)p0; (void)ring; (void)M; (void)H; (void)HK; (void)K; (void)eps; (void)group;
+    (void)q_fp8;
     __trap();
 #endif
 }

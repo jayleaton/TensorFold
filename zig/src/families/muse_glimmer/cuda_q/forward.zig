@@ -439,14 +439,16 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             const p0 = chains[0].p0;
             if (l.sliding) {
                 const off = chains[0].slot * ring * kvw * 2;
-                try k.w4a4.?.qkvg2Sliding(s, fw, x.q4_codes, x.q4_scales, x.q4_inv, w.qk_norms, x.rope_cs, x.rope_cs + rows * 64 * 4, x.q, x.wide, m.ringOf(sliding_at, false) + off, m.ringOf(sliding_at, true) + off, p0, ring, w.q_heads, w.kv_heads, cfg.rms_norm_eps, rows);
-                attn_q2 = try p.slidingAttn(sliding_at, x.wide, qw, want_q2);
+                const use_wattn_q2 = want_q2 and m.kv_fmt == .fp8_wht and
+                    @TypeOf(k.kv8).wattnScratchBytes(p0, rows, c.sliding_window, w.kv_heads) <= (prompt_rows + 127) / 128 * 128 * inter;
+                try k.w4a4.?.qkvg2Sliding(s, fw, x.q4_codes, x.q4_scales, x.q4_inv, w.qk_norms, x.rope_cs, x.rope_cs + rows * 64 * 4, x.q, x.wide, m.ringOf(sliding_at, false) + off, m.ringOf(sliding_at, true) + off, p0, ring, w.q_heads, w.kv_heads, cfg.rms_norm_eps, rows, use_wattn_q2);
+                attn_q2 = try p.slidingAttn(sliding_at, x.wide, qw, use_wattn_q2);
                 sliding_at += 1;
             } else {
                 const pl = m.cacheI8(full_at);
                 const pt = m.tableOf(chains[0].slot);
                 const pb = m.pageBytes();
-                try k.w4a4.?.qkvg2Full(s, fw, x.q4_codes, x.q4_scales, x.q4_inv, w.qk_norms, x.q, x.wide, pl.kc, pl.vc, pt, pb, p0, w.q_heads, w.kv_heads, cfg.rms_norm_eps, rows);
+                try k.w4a4.?.qkvg2Full(s, fw, x.q4_codes, x.q4_scales, x.q4_inv, w.qk_norms, x.q, x.wide, pl.kc, pl.vc, pt, pb, p0, w.q_heads, w.kv_heads, cfg.rms_norm_eps, rows, want_q2);
                 if (want_q2) {
                     const rows_128 = (rows + 127) / 128 * 128;
                     try k.kv8.promptGateFp8Q2(s, x.q, pl.kc, pl.vc, x.wide, qw, x.y, x.y + rows_128 * qw, attn_q2_g, p0, rows, w.q_heads, w.kv_heads, pt, pb);
@@ -484,7 +486,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             ag = if (prompt) at[3] else null;
             gate_ld = ld[3];
             if (!l.sliding and m.kv_fmt != .bf16) {
-                attn_q2 = try p.fullAttnKv8(full_at, src, ag, gate_ld, want_q2 and ag != null);
+                attn_q2 = try p.fullAttnKv8(full_at, src, ag, gate_ld, false);
                 full_at += 1;
             } else {
                 const qk_shape: cuda.qk_rows.Shape = .{
@@ -500,7 +502,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
                 }
                 try k.qk.rowsFrom(s, src, .{ .h = w.q_heads, .hk = w.kv_heads, .dim = c.head_dim }, qk_shape, x.pos, x.slot, qk_out, rows);
                 if (l.sliding) {
-                    attn_q2 = try p.slidingAttn(sliding_at, ag, gate_ld, want_q2 and ag != null);
+                    attn_q2 = try p.slidingAttn(sliding_at, ag, gate_ld, false);
                     sliding_at += 1;
                 } else {
                     try p.fullAttn(full_at, ag, gate_ld);

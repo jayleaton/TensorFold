@@ -21,9 +21,30 @@ const attn_scale = fp8_ref.attn_scale;
 const pattn_fp8_smem = fp8_ref.pattn_fp8_smem;
 const fp8_layer_page_bytes = fp8_ref.fp8_layer_page_bytes;
 const wattn_bk: usize = 64;
-const wattn_smem: u32 = 4 * 512 * 16;
+const wattn_smem: u32 = 4 * 512 * 16 + 32;
 const test_win: usize = 512;
 const test_ring: usize = 768;
+
+fn packE4m3NanSafe(x: f32) u8 {
+    return if (std.math.isFinite(x)) fp8_ref.packE4m3(x) else 0x7f;
+}
+
+fn wht128F32(v: *[head_dim]f32) void {
+    var s: usize = 1;
+    while (s < head_dim) : (s <<= 1) {
+        var i: usize = 0;
+        while (i < head_dim) : (i += 2 * s) {
+            for (0..s) |j| {
+                const a = v[i + j];
+                const b = v[i + j + s];
+                v[i + j] = a + b;
+                v[i + j + s] = a - b;
+            }
+        }
+    }
+    const sc: f32 = @floatCast(1.0 / @sqrt(@as(f64, head_dim)));
+    for (v) |*x| x.* *= sc;
+}
 
 fn noSums(_: c.Shape) usize {
     return 0;
@@ -75,7 +96,7 @@ pub const PattnFp8Q2 = struct {
     arena: ?std.heap.ArenaAllocator = null,
     shape: c.Shape = undefined,
     g_out: f32 = 64.0,
-    dev: [4]u64 = @splat(0),
+    dev: [5]u64 = @splat(0),
     out_dev: [2]u64 = @splat(0),
     base_y: u64 = 0,
     msg: [240]u8 = undefined,
@@ -162,11 +183,14 @@ pub const PattnFp8Q2 = struct {
             @memcpy(arena_bytes[pbase + into * kv_width ..][0..kv_width], kc[pos * kv_width ..][0..kv_width]);
             @memcpy(arena_bytes[pbase + cb + into * kv_width ..][0..kv_width], vc[pos * kv_width ..][0..kv_width]);
         }
+        const q8 = try a.alloc(u8, rows * q_width);
+        for (q, q8) |x, *d| d.* = packE4m3NanSafe(@floatCast(c.fromBf16(x)));
         self.g_out = 32.0 + rng.float(f32) * 64.0;
         self.dev[0] = try self.rig.input(std.mem.sliceAsBytes(q));
         self.dev[1] = try self.rig.input(arena_bytes);
         self.dev[2] = try self.rig.input(std.mem.sliceAsBytes(gate));
         self.dev[3] = try self.rig.input(std.mem.sliceAsBytes(pt));
+        self.dev[4] = try self.rig.input(q8);
         const sz = self.sizes();
         self.out_dev[0] = try self.rig.output(sz[0]);
         self.out_dev[1] = try self.rig.output(sz[1]);
@@ -178,7 +202,7 @@ pub const PattnFp8Q2 = struct {
         const cb = page_tokens * kv_width;
         const sc: f32 = if (self.control) -attn_scale else attn_scale;
         var a: cuda.Args = .{};
-        for ([_]u64{ self.dev[0], self.dev[1], self.dev[1] + cb, self.dev[2] }) |v| a.add(v);
+        for ([_]u64{ self.dev[4], self.dev[1], self.dev[1] + cb, self.dev[2] }) |v| a.add(v);
         a.add(@as(c_int, @intCast(gate_ld)));
         a.add(self.out_dev[0]);
         a.add(self.out_dev[1]);
@@ -231,7 +255,7 @@ pub const WattnFp8Q2 = struct {
     arena: ?std.heap.ArenaAllocator = null,
     shape: c.Shape = undefined,
     g_out: f32 = 64.0,
-    dev: [5]u64 = @splat(0),
+    dev: [6]u64 = @splat(0),
     out_dev: [2]u64 = @splat(0),
     base_y: u64 = 0,
     k0: usize = 0,
@@ -311,6 +335,13 @@ pub const WattnFp8Q2 = struct {
                 vr[(r1 * kv_heads + 0) * head_dim] = c.toBf16(std.math.inf(f32));
             }
         }
+        const q8 = try a.alloc(u8, rows * q_width);
+        for (0..rows * q_heads) |hi| {
+            var v: [head_dim]f32 = undefined;
+            for (0..head_dim) |d| v[d] = @floatCast(c.fromBf16(q[hi * head_dim + d]));
+            wht128F32(&v);
+            for (0..head_dim) |d| q8[hi * head_dim + d] = packE4m3NanSafe(v[d]);
+        }
         self.g_out = 32.0 + rng.float(f32) * 64.0;
         const scratch_bytes = self.n_tiles * kv_heads * (2 * wattn_bk * head_dim + 8);
         self.dev[0] = try self.rig.input(std.mem.sliceAsBytes(q));
@@ -318,6 +349,7 @@ pub const WattnFp8Q2 = struct {
         self.dev[2] = try self.rig.input(std.mem.sliceAsBytes(vr));
         self.dev[3] = try self.rig.input(std.mem.sliceAsBytes(gate));
         self.dev[4] = try self.rig.scratch(scratch_bytes);
+        self.dev[5] = try self.rig.input(q8);
         const sz = self.sizes();
         self.out_dev[0] = try self.rig.output(sz[0]);
         self.out_dev[1] = try self.rig.output(sz[1]);
@@ -332,7 +364,7 @@ pub const WattnFp8Q2 = struct {
         try cuda.launch.launch(self.prep_fn, .{ .grid = .{ .x = @intCast(self.n_tiles), .y = kv_heads, .z = 1 }, .block = .{ .x = 128 } }, self.rig.s, &pa);
         const sc: f32 = if (self.control) -attn_scale else attn_scale;
         var a: cuda.Args = .{};
-        for ([_]u64{ self.dev[0], self.dev[4], self.dev[3] }) |v| a.add(v);
+        for ([_]u64{ self.dev[5], self.dev[4], self.dev[3] }) |v| a.add(v);
         a.add(@as(c_int, @intCast(gate_ld)));
         a.add(self.out_dev[0]);
         a.add(self.out_dev[1]);

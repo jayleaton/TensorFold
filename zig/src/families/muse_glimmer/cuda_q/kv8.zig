@@ -19,7 +19,7 @@ pub const pattn_fp8_smem: u32 = (6144 + 64 + 1) * 16; // 99344 bytes (fits 99 Ki
 pub const wattn_fp8_bk: usize = 64;
 pub const wattn_fp8_rows: usize = 16;
 pub const wattn_fp8_threads: usize = 128;
-pub const wattn_fp8_smem: u32 = 4 * 512 * 16; // 32768 bytes (K0, V0, K1, V1 -> 3 blocks/SM)
+pub const wattn_fp8_smem: u32 = 4 * 512 * 16 + 32; // 32800 bytes (K0, V0, K1, V1 + 2 TMA mbarriers -> 3 blocks/SM)
 pub const scale: f32 = 1.0 / @sqrt(@as(f32, c.head_dim));
 
 /// TF_MG_CUDA_KV: global NoPE KV cache format on CUDA (default fp8_wht on sm_89+, i8_wht on sm_80/86).
@@ -336,6 +336,6 @@ test "kv8 format default, shared bytes, and AttnSegsI8 ABI size" {
     try std.testing.expectEqual(KvFmt.fp8_wht, selectKvFmt(2, 121));
     try std.testing.expectEqual(@as(u32, 33792), pattn_smem);
     try std.testing.expectEqual(@as(u32, 99344), pattn_fp8_smem);
-    try std.testing.expectEqual(@as(u32, 32768), wattn_fp8_smem);
+    try std.testing.expectEqual(@as(u32, 32800), wattn_fp8_smem);
     try std.testing.expectEqual(@as(usize, 432), @sizeOf(AttnSegsI8));
 }

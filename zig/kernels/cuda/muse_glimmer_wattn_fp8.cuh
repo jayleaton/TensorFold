@@ -14,9 +14,31 @@ constexpr int WATTN_ROWS = 16;
 constexpr int WATTN_HEADS = 4;
 constexpr int WATTN_THREADS = 128;
 constexpr int WATTN_TILE_U4 = 512;  // 64 keys * 128 bytes / 16 B
-constexpr int WATTN_SMEM = 4 * WATTN_TILE_U4 * 16;  // 32,768 bytes (K0, V0, K1, V1 -> 3 blocks/SM)
+constexpr int WATTN_SMEM_KV = 4 * WATTN_TILE_U4 * 16;  // 32,768 bytes (K0, V0, K1, V1)
+constexpr int WATTN_SMEM = WATTN_SMEM_KV + 32;  // 32,800 bytes (+ 2 TMA mbarriers -> 3 blocks/SM)
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+
+#if __CUDA_ARCH__ >= 900
+__device__ __forceinline__ void wattn_mbar_init(uint32_t bar, int cnt) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(bar), "r"(cnt) : "memory");
+}
+__device__ __forceinline__ void wattn_mbar_expect(uint32_t bar, uint32_t bytes) {
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(bar), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void wattn_mbar_wait(uint32_t bar, int phase) {
+    asm volatile(
+        "{ .reg .pred p; L_%=: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1; @!p bra L_%=; }\n" ::"r"(bar),
+        "r"(phase)
+        : "memory");
+}
+__device__ __forceinline__ void wattn_tma_16k(uint32_t dst, const void* src, uint32_t bar) {
+    asm volatile(
+        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], 16384, [%2];\n" ::"r"(dst), "l"(src),
+        "r"(bar)
+        : "memory");
+}
+#endif
 
 __device__ __forceinline__ void wattn_bfly(float& a, float& b) {
     const float u = a, v = b;
@@ -60,7 +82,7 @@ __device__ __forceinline__ void wht128_quad(float (&x)[8][4], int qd) {
         for (int e = 0; e < 4; ++e) x[c][e] = __fmul_rn(x[c][e], WHT_SCALE);
 }
 
-// Pack [K (8 KiB) | pre-regrouped VT (8 KiB)] per (tile, hk) and trailing uint64_t V-NaN masks into kv_buf.
+// Pack [pre-swizzled K (8 KiB) | pre-regrouped VT (8 KiB)] per (tile, hk) and trailing uint64_t V-NaN masks.
 __device__ __forceinline__ void
 prep_wattn_kv_fp8_body(const __nv_bfloat16* __restrict__ kr, const __nv_bfloat16* __restrict__ vr,
                        uint8_t* __restrict__ kv_buf, int k0, int k_min, int k_end, int n_tiles, int HK_, int ring) {
@@ -70,6 +92,7 @@ prep_wattn_kv_fp8_body(const __nv_bfloat16* __restrict__ kr, const __nv_bfloat16
     const int tid = threadIdx.x, hw = tid >> 5, lane = tid & 31, mt = lane >> 3;
     const int block_idx = tile * HK_ + hk;
     uint8_t* kc_tile = kv_buf + static_cast<int64_t>(block_idx) * (2 * WATTN_BK * D);
+    uint32_t* kc_u32 = reinterpret_cast<uint32_t*>(kc_tile);
     uint4* vt_tile = reinterpret_cast<uint4*>(kc_tile + WATTN_BK * D);
     uint64_t* vnan_out = reinterpret_cast<uint64_t*>(kv_buf + static_cast<int64_t>(n_tiles * HK_) * (2 * WATTN_BK * D));
     uint32_t* vs_u32 = reinterpret_cast<uint32_t*>(vs);
@@ -82,7 +105,7 @@ prep_wattn_kv_fp8_body(const __nv_bfloat16* __restrict__ kr, const __nv_bfloat16
         const int sw_col = (lane >> 2) ^ (r_loc & 7);
         const int vs_idx = (r_loc * 8 + sw_col) * 4 + (lane & 3);
         if (pos < k_min || pos >= k_end) {
-            *reinterpret_cast<uint32_t*>(kc_tile + r_loc * D + 4 * lane) = 0u;
+            kc_u32[vs_idx] = 0u;
             vs_u32[vs_idx] = 0u;
             continue;
         }
@@ -91,7 +114,7 @@ prep_wattn_kv_fp8_body(const __nv_bfloat16* __restrict__ kr, const __nv_bfloat16
         const uint2 kw = *reinterpret_cast<const uint2*>(kr + src_off);
         float kf[4] = {lo16(kw.x), hi16(kw.x), lo16(kw.y), hi16(kw.y)};
         wht128_warp4(kf, lane);
-        *reinterpret_cast<uint32_t*>(kc_tile + r_loc * D + 4 * lane) = pack_e4m3_4_nan_safe(kf[0], kf[1], kf[2], kf[3]);
+        kc_u32[vs_idx] = pack_e4m3_4_nan_safe(kf[0], kf[1], kf[2], kf[3]);
 
         const uint2 vw = *reinterpret_cast<const uint2*>(vr + src_off);
         float vf[4] = {lo16(vw.x), hi16(vw.x), lo16(vw.y), hi16(vw.y)};
@@ -119,12 +142,12 @@ prep_wattn_kv_fp8_body(const __nv_bfloat16* __restrict__ kr, const __nv_bfloat16
     }
 }
 
-// 3-CTA/SM sliding-window FP8 E4M3 GQA attention with inline Q WHT-128 and pre-regrouped double-buffered KV.
-template <bool GATE, bool Q2 = false>
+// 3-CTA/SM sliding-window FP8 E4M3 GQA attention with TMA (sm_90+) or cp.async (sm_89) double-buffered KV.
+template <bool GATE, bool Q2 = false, bool Q_FP8 = false>
 __device__ __forceinline__ void
-wattn_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restrict__ kv_buf,
-                   __nv_bfloat16* __restrict__ out, int p0, int W_, int H_, int HK_, int G_, float scale, int win,
-                   int k0_base, int n_tiles, const __nv_bfloat16* __restrict__ gate = nullptr, int gate_ld = 0,
+wattn_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kv_buf, __nv_bfloat16* __restrict__ out,
+                   int p0, int W_, int H_, int HK_, int G_, float scale, int win, int k0_base, int n_tiles,
+                   const __nv_bfloat16* __restrict__ gate = nullptr, int gate_ld = 0,
                    uint8_t* __restrict__ codes_out = nullptr, uint8_t* __restrict__ scales_out = nullptr,
                    float g_out = 0.0f) {
     using namespace tf_prefill_attention;
@@ -138,52 +161,81 @@ wattn_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restric
     const int row0 = (gridDim.x - 1 - rt) * WATTN_ROWS, last = min(row0 + WATTN_ROWS, W_) - 1;
     const int t0 = win > 0 ? max(p0 + row0 - win + 1, 0) / WATTN_BK : 0;
     const int tend = (p0 + last) / WATTN_BK + 1, ntiles = tend - t0;
-    const int hi_lo = win > 0 ? p0 + last - win + 1 : 0;
-    const int wlo = min(tend, max(t0, hi_lo > 0 ? (hi_lo + WATTN_BK - 1) / WATTN_BK : 0));
-    const int whi = max(wlo, min(tend, (p0 + row0 + 1) / WATTN_BK));
     const int r0 = row0 + g;
-
-    const int cr = tid >> 3, cc = tid & 7;
-    const uint32_t k_at_bytes = static_cast<uint32_t>(fp8_sw64(cr, cc)) * 16u;
-    const uint32_t tile_stride = static_cast<uint32_t>(HK_) * (2u * WATTN_BK * D);
     const int t_base = t0 - (k0_base / WATTN_BK);
-    const uint8_t* kv_base = kv_buf + static_cast<uint32_t>(t_base * HK_ + hk) * (2u * WATTN_BK * D);
+
+#if __CUDA_ARCH__ >= 900
+    const uint32_t bar0 = sbase + static_cast<uint32_t>(WATTN_SMEM_KV);
+    if (tid == 0) {
+        const uint32_t tile_stride = static_cast<uint32_t>(HK_) * (2u * WATTN_BK * D);
+        const uint8_t* kb0 = kv_buf + static_cast<size_t>(t_base * HK_ + hk) * (2u * WATTN_BK * D);
+        wattn_mbar_init(bar0, 1);
+        wattn_mbar_init(bar0 + 8u, 1);
+        asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+        wattn_mbar_expect(bar0, 16384u);
+        wattn_tma_16k(sbase, kb0, bar0);
+        if (ntiles > 1) {
+            wattn_mbar_expect(bar0 + 8u, 16384u);
+            wattn_tma_16k(sbase + 16384u, kb0 + tile_stride, bar0 + 8u);
+        }
+    }
+    if constexpr (Q_FP8) __syncthreads();
+#else
+    const uint32_t tile_stride = static_cast<uint32_t>(HK_) * (2u * WATTN_BK * D);
+    const uint8_t* kv_base = kv_buf + static_cast<size_t>(t_base * HK_ + hk) * (2u * WATTN_BK * D);
     auto copy_kv = [&](int slot, int ti) {
-        const uint32_t kd = sbase + static_cast<uint32_t>((2 * slot) * WATTN_TILE_U4 * 16) + k_at_bytes;
+        const uint32_t kd = sbase + static_cast<uint32_t>((2 * slot) * WATTN_TILE_U4 * 16 + tid * 16);
         const uint32_t vd = sbase + static_cast<uint32_t>((2 * slot + 1) * WATTN_TILE_U4 * 16 + tid * 16);
-        const uint8_t* base = kv_base + static_cast<uint32_t>(ti) * tile_stride;
-        const uint8_t* ks = base + cr * D + cc * 16;
+        const uint8_t* base = kv_base + static_cast<size_t>(ti) * tile_stride;
+        const uint8_t* ks = base + tid * 16;
         const uint8_t* vs = base + WATTN_BK * D + tid * 16;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) fp8_cp16_u32(kd + static_cast<uint32_t>(j * 128 * 16), ks + j * 16 * D);
+        for (int j = 0; j < 4; ++j) fp8_cp16_u32(kd + static_cast<uint32_t>(j * 128 * 16), ks + j * 128 * 16);
 #pragma unroll
         for (int j = 0; j < 4; ++j) fp8_cp16_u32(vd + static_cast<uint32_t>(j * 128 * 16), vs + j * 128 * 16);
         commit();
     };
     copy_kv(0, 0);
     if (ntiles > 1) copy_kv(1, 1);
+#endif
 
     uint32_t qa[4][4];
     {
-        const char* qb = reinterpret_cast<const char*>(q + static_cast<int64_t>(head) * D + 4 * qd);
-        const int64_t ld = static_cast<int64_t>(H_) * D * 2;
         const int rows2[2] = {min(r0, W_ - 1), min(r0 + 8, W_ - 1)};
+        if constexpr (Q_FP8) {
+            const uint8_t* qb = reinterpret_cast<const uint8_t*>(q) + static_cast<int64_t>(head) * D + 4 * qd;
+            const int64_t ld = static_cast<int64_t>(H_) * D;
 #pragma unroll
-        for (int ri = 0; ri < 2; ++ri) {
-            float x[8][4];
+            for (int ri = 0; ri < 2; ++ri) {
+                const uint8_t* qr = qb + rows2[ri] * ld;
 #pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                const uint2 w = *reinterpret_cast<const uint2*>(qb + rows2[ri] * ld + 32 * c);
-                x[c][0] = lo16(w.x);
-                x[c][1] = hi16(w.x);
-                x[c][2] = lo16(w.y);
-                x[c][3] = hi16(w.y);
+                for (int c = 0; c < 8; ++c)
+                    qa[c >> 1][2 * (c & 1) + ri] = *reinterpret_cast<const uint32_t*>(qr + 16 * c);
             }
-            wht128_quad(x, qd);
+        } else {
+            const char* qb =
+                reinterpret_cast<const char*>(reinterpret_cast<const __nv_bfloat16*>(q) + static_cast<int64_t>(head) * D + 4 * qd);
+            const int64_t ld = static_cast<int64_t>(H_) * D * 2;
 #pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                qa[c >> 1][2 * (c & 1) + ri] = pack_e4m3_4_nan_safe(x[c][0], x[c][1], x[c][2], x[c][3]);
+            for (int ri = 0; ri < 2; ++ri) {
+                float x[8][4];
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const uint2 w = *reinterpret_cast<const uint2*>(qb + rows2[ri] * ld + 32 * c);
+                    x[c][0] = lo16(w.x);
+                    x[c][1] = hi16(w.x);
+                    x[c][2] = lo16(w.y);
+                    x[c][3] = hi16(w.y);
+                }
+                wht128_quad(x, qd);
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    qa[c >> 1][2 * (c & 1) + ri] = pack_e4m3_4_nan_safe(x[c][0], x[c][1], x[c][2], x[c][3]);
+                }
             }
+#if __CUDA_ARCH__ >= 900
+            __syncthreads();
+#endif
         }
     }
 
@@ -195,15 +247,22 @@ wattn_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restric
     constexpr float LOG2_PS = 8.0f;
     const uint32_t k_off_base = static_cast<uint32_t>(8 * (mt >> 1) + (lane & 7)) * 128u;
     const uint32_t k_row_sw = static_cast<uint32_t>((8 * (mt >> 1) + (lane & 7)) & 7);
+    const int hi_lo = win > 0 ? p0 + last - win + 1 : 0;
+    const int wlo = min(tend, max(t0, hi_lo > 0 ? (hi_lo + WATTN_BK - 1) / WATTN_BK : 0));
+    const int whi = max(wlo, min(tend, (p0 + row0 + 1) / WATTN_BK));
 
 #pragma unroll 1
     for (int t = t0; t < tend; ++t) {
         const int ti = t - t0, slot = ti & 1;
+#if __CUDA_ARCH__ >= 900
+        wattn_mbar_wait(bar0 + static_cast<uint32_t>(slot * 8), (ti >> 1) & 1);
+#else
         if (ti + 1 < ntiles)
             cp_wait<1>();
         else
             cp_wait<0>();
         __syncthreads();
+#endif
 
         const uint32_t ks_u32 = sbase + static_cast<uint32_t>((2 * slot) * WATTN_TILE_U4 * 16);
         float sf[8][4];
@@ -307,13 +366,22 @@ wattn_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restric
         }
         if (ti + 2 < ntiles) {
             __syncthreads();
+#if __CUDA_ARCH__ >= 900
+            if (tid == 0) {
+                const uint32_t bar = bar0 + static_cast<uint32_t>(slot * 8);
+                const uint8_t* src = kv_buf + static_cast<size_t>((t_base + ti + 2) * HK_ + hk) * (2u * WATTN_BK * D);
+                wattn_mbar_expect(bar, 16384u);
+                wattn_tma_16k(sbase + static_cast<uint32_t>(slot * 16384), src, bar);
+            }
+#else
             copy_kv(slot, ti + 2);
+#endif
         }
     }
 
     {
         const uint64_t* vnan_hk =
-            reinterpret_cast<const uint64_t*>(kv_buf + static_cast<uint32_t>(n_tiles * HK_) * (2u * WATTN_BK * D)) +
+            reinterpret_cast<const uint64_t*>(kv_buf + static_cast<size_t>(n_tiles * HK_) * (2u * WATTN_BK * D)) +
             t_base * HK_ + hk;
         bool any_vnan = false;
 #pragma unroll 1
@@ -341,8 +409,11 @@ wattn_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restric
     }
 
     const int rows2[2] = {r0, r0 + 8};
+    if constexpr (GATE && !Q2) {
+        asm volatile("" : "+l"(gate), "+l"(out));
+    }
     uint2 gv[8][2];
-    if constexpr (GATE) {
+    if constexpr (GATE && Q2) {
 #pragma unroll
         for (int c = 0; c < 8; ++c)
 #pragma unroll
@@ -367,13 +438,15 @@ wattn_rows_fp8_wht(const __nv_bfloat16* __restrict__ q, const uint8_t* __restric
             const float y2 = __fmul_rn(o[c][0][2 * r + 1], f), y3 = __fmul_rn(o[c][1][2 * r + 1], f);
             uint2 v;
             if constexpr (GATE) {
+                const uint2 gr =
+                    Q2 ? gv[c][r] : *reinterpret_cast<const uint2*>(gate + static_cast<int64_t>(row_o) * gate_ld + d);
                 auto gate2 = [](float a, float b, uint32_t raw_g) {
                     const float2 of = __bfloat1622float2(__floats2bfloat162_rn(a, b));
                     const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_g));
                     return pack(__fmul_rn(of.x, tf_common::sigmoid_rn(gf.x)),
                                 __fmul_rn(of.y, tf_common::sigmoid_rn(gf.y)));
                 };
-                v = make_uint2(gate2(y0, y1, gv[c][r].x), gate2(y2, y3, gv[c][r].y));
+                v = make_uint2(gate2(y0, y1, gr.x), gate2(y2, y3, gr.y));
             } else {
                 v = make_uint2(pack(y0, y1), pack(y2, y3));
             }

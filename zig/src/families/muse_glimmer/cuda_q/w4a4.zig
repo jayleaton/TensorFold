@@ -157,8 +157,8 @@ pub const W4a4 = struct {
         try go(q.rope_cs, s, .{ (rows * 64 + 255) / 256, 1, 1 }, 256, 0, &a);
     }
 
-    /// Fused Pair2 [Q|Gate|K|V] + sliding QK-norm + RoPE + compact gate + BF16 ring K/V write.
-    pub fn qkvg2Sliding(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, norms: ?u64, rope_cos: u64, rope_sin: u64, q_out: u64, gate_out: u64, kr: u64, vr: u64, p0: usize, ring_len: usize, h: usize, hk: usize, eps: f32, rows: usize) !void {
+    /// Fused Pair2 [Q|Gate|K|V] + sliding QK-norm + RoPE (+ optional FP8 WHT-128 Q) + compact gate + ring K/V write.
+    pub fn qkvg2Sliding(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, norms: ?u64, rope_cos: u64, rope_sin: u64, q_out: u64, gate_out: u64, kr: u64, vr: u64, p0: usize, ring_len: usize, h: usize, hk: usize, eps: f32, rows: usize, q_fp8: bool) !void {
         if (rows == 0) return;
         const rows_t = (rows + bm - 1) / bm;
         const nq = norms orelse 0;
@@ -169,12 +169,13 @@ pub const W4a4 = struct {
         for ([_]u64{ nq, nk, rope_cos, rope_sin, q_out, gate_out, kr, vr }) |v| a.add(v);
         for ([_]usize{ p0, ring_len, rows, h, hk, w.k }) |v| a.add(int(v));
         a.add(eps);
-        a.add(int(@min(rows_t, band)));
+        a.add(int(@min(rows_t, 12)));
+        a.add(int(@intFromBool(q_fp8)));
         try goDep(q.gemm2_qkvg_sliding, s, .{ rows_t * (w.n / 128), 1, 1 }, threads2, smem2, &a, false);
     }
 
-    /// Fused Pair2 [Q|Gate|K|V] + global NoPE QK-norm + WHT-128 + compact gate + paged FP8 K/V cache write.
-    pub fn qkvg2Full(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, norms: ?u64, q_out: u64, gate_out: u64, kc: u64, vc: u64, pt: u64, page_bytes: usize, p0: usize, h: usize, hk: usize, eps: f32, rows: usize) !void {
+    /// Fused Pair2 [Q|Gate|K|V] + global NoPE QK-norm + WHT-128 (+ optional FP8 Q) + compact gate + paged FP8 K/V.
+    pub fn qkvg2Full(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, norms: ?u64, q_out: u64, gate_out: u64, kc: u64, vc: u64, pt: u64, page_bytes: usize, p0: usize, h: usize, hk: usize, eps: f32, rows: usize, q_fp8: bool) !void {
         if (rows == 0) return;
         const rows_t = (rows + bm - 1) / bm;
         const nq = norms orelse 0;
@@ -187,6 +188,7 @@ pub const W4a4 = struct {
         for ([_]usize{ p0, rows, h, hk, w.k }) |v| a.add(int(v));
         a.add(eps);
         a.add(int(@min(rows_t, band)));
+        a.add(int(@intFromBool(q_fp8)));
         try goDep(q.gemm2_qkvg_full, s, .{ rows_t * (w.n / 128), 1, 1 }, threads2, smem2, &a, false);
     }
 

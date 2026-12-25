@@ -12,7 +12,7 @@ namespace tf_mg_kv8 {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 
-static constexpr int Q2_SMEM_STRIDE_U2 = 132;  // 512 bf16 (128 u2) + 4 u2 pad = 1056 B/row (bank-conflict-free)
+static constexpr int Q2_SMEM_STRIDE_U2 = 130;  // 512 bf16 (128 u2) + 2 u2 pad = 1040 B/row (2-way bank-conflict)
 
 __device__ __forceinline__ float q2_max_nan(float a, float b) { return (a > b || a != a) ? a : b; }
 
@@ -181,7 +181,7 @@ __device__ __forceinline__ void store_q2_smem_gated(const uint2* __restrict__ sm
 
 #else
 
-static constexpr int Q2_SMEM_STRIDE_U2 = 132;
+static constexpr int Q2_SMEM_STRIDE_U2 = 130;
 template <int ROWS>
 __device__ __forceinline__ void store_q2_smem(const uint2*, int, int, int, int, float, uint8_t*, uint8_t*) {}
 template <int ROWS>
