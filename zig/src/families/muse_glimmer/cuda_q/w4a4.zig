@@ -38,6 +38,7 @@ pub const W4a4 = struct {
     gemm_swiglu_p1: Function,
     draft_conv_quant1: Function,
     draft_conv_add_norm_quant1: Function,
+    draft_tail_dual_norm_quant1: Function,
     quant_row2: Function,
     quant_row2_amax: Function,
     gemm2: Function,
@@ -92,9 +93,9 @@ pub const W4a4 = struct {
     /// Wide (gate|up, down) and Narrow (down at few row tiles).
     pub const smem: u32 = shared(3, 4);
     pub const smem_narrow: u32 = shared(4, 3);
-    /// One-term per-token rows, Pair1 / Pair1Swi (2 blocks/SM, 128-col tile) and Pair1Topk (fused top-16).
-    pub const smem_p1: u32 = 4 * (bm * 32 + bm * 4 + 2 * (2048 + 256)) + 4 * 16;
-    pub const smem_p1_swi: u32 = smem_p1;
+    /// One-term per-token rows, Pair1 (5-stage) / Pair1Swi (4-stage) (2 blocks/SM, 128-col tile) and Pair1Topk.
+    pub const smem_p1: u32 = 5 * (bm * 32 + bm * 4 + 2 * (2048 + 256)) + 5 * 16;
+    pub const smem_p1_swi: u32 = 4 * (bm * 32 + bm * 4 + 2 * (2048 + 256)) + 4 * 16;
     pub const smem_p1_ks2: u32 = 5 * 2 * (bm * 32 + bm * 4 + 2 * (2048 + 256)) + 5 * 16;
     pub const smem_p1_topk: u32 = 48640;
     /// Two-term rows, stages of `ks` steps: 2 x `bm_t` rows (36 B/row), `tiles` weights (2304 B), 2 mbarriers.
@@ -146,6 +147,7 @@ pub const W4a4 = struct {
             .gemm_swiglu_p1 = try mod.function("tf_mg4_gemm_swiglu_p1"),
             .draft_conv_quant1 = try mod.function("tf_mg4_draft_conv_quant1"),
             .draft_conv_add_norm_quant1 = try mod.function("tf_mg4_draft_conv_add_norm_quant1"),
+            .draft_tail_dual_norm_quant1 = try mod.function("tf_mg4_draft_tail_dual_norm_quant1"),
             .quant_row2 = try mod.function("tf_mg4_quant_row2"),
             .quant_row2_amax = try mod.function("tf_mg4_quant_row2_amax"),
             .gemm2 = try mod.function("tf_mg4_gemm2"),
@@ -289,16 +291,14 @@ pub const W4a4 = struct {
     /// x [rows, k] bf16 to two-term per-token rows (hi + lo on one g) in gemm2's tiles; codes, sf: rows to 128 x k.
     pub fn quantize2(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, rows: usize, codes: u64, sf: u64, inv: u64) !void {
         var a: Args = .{};
-        a.add(x);
+        for ([_]u64{ x }) |v| a.add(v);
         a.add(int(ldx));
         a.add(int(k));
         for ([_]u64{ codes, sf, inv }) |v| a.add(v);
         try goDep(q.quant_row2, s, .{ rows, 1, 1 }, 256, 0, &a, rows <= 256);
     }
-
     /// Fixed-Zone Split-K plan: cols [0, z_col) full K, cols [z_col, N) split K (`splits` chunks); bit-exact across M.
     pub const FskPlan = struct { z_col: usize, splits: usize };
-
     pub fn fskPlan(w: cuda.qmmf.Weight) ?FskPlan {
         if (w.n == 6656 and w.k == 19968) return .{ .z_col = 6144, .splits = 6 };
         if (w.n == 8704 and w.k == 6656) return .{ .z_col = 6144, .splits = 2 };

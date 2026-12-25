@@ -152,4 +152,62 @@ __device__ __forceinline__ void draft_conv_add_norm_quant1(
     if (do_q) quant1_from_smem(s_row, amax, part, r, width, codes, scales, inv);
 }
 
+// Fused drafter tail: conv(Y_in) + R -> pack rows 1..block-1 -> tk_sel (bf16 norm) + head (f32 norm) -> quant1.
+__device__ __forceinline__ void draft_tail_dual_norm_quant1(
+    const __nv_bfloat16* __restrict__ R, const __nv_bfloat16* __restrict__ Y_in,
+    const __nv_bfloat16* __restrict__ D, const __nv_bfloat16* __restrict__ base,
+    const __nv_bfloat16* __restrict__ w_sel, const float* __restrict__ w_head, __nv_bfloat16* __restrict__ tk_sel,
+    int streams, int width, int block, int groups, int side, int taps, float eps, uint8_t* __restrict__ codes,
+    uint8_t* __restrict__ scales, float* __restrict__ inv) {
+    tf_common::pdl_wait();
+    tf_common::pdl_launch();
+    const int b = blockIdx.x;
+    const int depth = block - 1;
+    if (b >= streams * depth) return;
+    const int r = (b / depth) * block + 1 + (b % depth);
+    extern __shared__ uint4 s_row[];
+    __shared__ float part[8];
+    const int chunks = width / 8;
+    const int gsize = width / groups;
+    const __nv_bfloat16* d = D + static_cast<size_t>(r) * 2 * taps * groups + static_cast<size_t>(side) * taps * groups;
+    const __nv_bfloat16* bs = base + static_cast<size_t>(side) * taps * width;
+    const int lim = min(taps, (r % block) + 1);
+    const uint4* rp_g = reinterpret_cast<const uint4*>(R + static_cast<size_t>(r) * width);
+    float ss = 0.0f;
+    for (int c = threadIdx.x; c < chunks; c += 256) {
+        float y[8], rv[8];
+        conv_chunk8(Y_in, d, bs, r, c * 8, width, groups, gsize, lim, y);
+        tf_common::unpack8(rp_g[c], rv);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) rv[e] = __bfloat162float(__float2bfloat16_rn(__fadd_rn(rv[e], y[e])));
+        s_row[c] = tf_common::pack8(rv);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) ss = __fmaf_rn(rv[e], rv[e], ss);
+    }
+    const float inv_sel = tf_common::rms_scale(tf_common::block_sum_tree(ss, part, 8), width, eps);
+    const float inv_head = tf_rms_tail::inv_rms<true>(ss, width, eps);
+    const uint4* ws4 = reinterpret_cast<const uint4*>(w_sel);
+    uint4* sel_g = reinterpret_cast<uint4*>(tk_sel + static_cast<size_t>(b) * width);
+    float amax = 0.0f;
+    for (int c = threadIdx.x; c < chunks; c += 256) {
+        float rv[8], wsv[8], whv[8], sv[8], hv[8];
+        tf_common::unpack8(s_row[c], rv);
+        tf_common::unpack8(ws4[c], wsv);
+        load8w(w_head + 8 * c, whv);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            sv[e] = __fmul_rn(wsv[e], __bfloat162float(__float2bfloat16_rn(__fmul_rn(rv[e], inv_sel))));
+            hv[e] = __fmul_rn(__fmul_rn(rv[e], inv_head), whv[e]);
+        }
+        sel_g[c] = tf_common::pack8(sv);
+        const uint4 hp = tf_common::pack8(hv);
+        s_row[c] = hp;
+        float hf[8];
+        unpack8(hp, hf);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) amax = max_nan(amax, fabsf(hf[e]));
+    }
+    quant1_from_smem(s_row, amax, part, b, width, codes, scales, inv);
+}
+
 }  // namespace tf_mg4

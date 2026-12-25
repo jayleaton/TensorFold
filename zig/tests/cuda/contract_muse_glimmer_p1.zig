@@ -314,7 +314,7 @@ pub const P1FskCase = struct {
         a.add(self.dev_out);
         a.add(self.dev_part);
         for ([_]usize{ x.rows, x.n, x.k, self.z_col, self.splits }) |v| a.add(@as(c_int, @intCast(v)));
-        try cuda.launch.launch(self.f, .{ .grid = .{ .x = @intCast(rows_t * (c0 + c1 * self.splits)) }, .block = .{ .x = 288 }, .shared = 36928 }, self.rig.s, &a);
+        try cuda.launch.launch(self.f, .{ .grid = .{ .x = @intCast(rows_t * (c0 + c1 * self.splits)) }, .block = .{ .x = 288 }, .shared = 46160 }, self.rig.s, &a);
         const split_w = x.n - self.z_col;
         var fa: cuda.Args = .{};
         for ([_]u64{ self.dev_part, self.dev_inv }) |p| fa.add(p);
@@ -521,7 +521,7 @@ pub const P1TopkCase = struct {
         a.add(@as(f32, 0));
         a.add(self.dev_logits);
         for ([_]usize{ x.rows, x.n, x.k, @min(rows_t, 8) }) |v| a.add(@as(c_int, @intCast(v)));
-        try cuda.launch.launch(self.ref_gemm_f, .{ .grid = .{ .x = @intCast(rows_t * n_tiles) }, .block = .{ .x = 288 }, .shared = 36928 }, self.rig.s, &a);
+        try cuda.launch.launch(self.ref_gemm_f, .{ .grid = .{ .x = @intCast(rows_t * n_tiles) }, .block = .{ .x = 288 }, .shared = 46160 }, self.rig.s, &a);
         if (self.cap > 0.0) try self.act.softcap(self.rig.s, self.dev_logits, self.dev_logits, x.rows, x.n, self.cap);
         const ta: TopkArgs = .{ .rows = @intCast(x.rows), .vocab = @intCast(x.n), .k = 16, .stride = @intCast(x.n) };
         var ka: cuda.Args = .{};
@@ -567,9 +567,9 @@ pub const Set = struct {
         const df_topk = try self.df_mod.?.function("tf_fn_df2_topk16");
         try swi_f.allowDynamicShared(36928);
         try swi_ref.allowDynamicShared(82992);
-        try fsk_f.allowDynamicShared(36928);
+        try fsk_f.allowDynamicShared(46160);
         try topk_f.allowDynamicShared(48640);
-        try p1_f.allowDynamicShared(36928);
+        try p1_f.allowDynamicShared(46160);
         for (&self.swi, 0..) |*x, i| {
             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = swi_f, .ref_f = swi_ref, .pack = &self.pack.?, .control = i == 1 };
         }

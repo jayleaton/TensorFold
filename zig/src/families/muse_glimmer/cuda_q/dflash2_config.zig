@@ -19,6 +19,7 @@ pub const num_layers: usize = 5;
 pub const num_taps: usize = 5;
 pub const attn_chunk: usize = 128;
 pub const attn_shared: u32 = attn_chunk * head_dim * 2 + 4 * block * (head_dim * 2 + 8); // K then V, 4 heads' Q then weights
+pub const attn_1pass_shared: u32 = 2 * 64 * head_dim * 2 + 4 * block * (64 * 2 + 16); // 41984 B: 2x64 K/V + P + 2xtops
 pub const bf16_mm_shared: u32 = 3 * (64 * 64 + 64 * 64) * 2; // 49152 B: 3 stages of 64x64 A and B bf16 tiles
 pub const max_batch: usize = 16; // streams drafted in one GPU batch (16 * 16 = 256 rows)
 pub const absorb_rows: usize = 512;
@@ -188,7 +189,7 @@ pub const DKernels = struct {
         const attn_part = try mod_m.function("tf_mg_draft_attn_part");
         try attn_part.allowDynamicShared(attn_shared);
         const attn_1pass = try mod_m.function("tf_mg_draft_attn_1pass");
-        try attn_1pass.allowDynamicShared(attn_shared);
+        try attn_1pass.allowDynamicShared(attn_1pass_shared);
         const bf16_mm_sk = try mod_m.function("tf_mg_draft_bf16_mm_sk");
         try bf16_mm_sk.allowDynamicShared(bf16_mm_shared);
         return .{

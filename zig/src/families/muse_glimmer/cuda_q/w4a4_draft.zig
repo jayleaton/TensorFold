@@ -81,7 +81,7 @@ pub fn rows1SkPre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf
             a.add(o_ptr);
             a.add(partials);
             for ([_]usize{ n, w.n, w.k, z_col, splits }) |v| a.add(int(v));
-            const use_ks2 = n > 128 and (w.k == 19968 or w.k == 4096);
+            const use_ks2 = n > 128 and w.k == 4096;
             const f = if (use_ks2) q.gemm_p1_ks2_fsk else q.gemm_p1_fsk;
             const sm: u32 = if (use_ks2) W4a4.smem_p1_ks2 else W4a4.smem_p1;
             try w4a4.goDep(f, s, .{ rows_t * (c0 + c1 * splits), 1, 1 }, W4a4.threads2, sm, &a, true);
@@ -159,10 +159,21 @@ pub fn gateUp1(q: *const W4a4, s: Stream, x: u64, gate: cuda.qmmf.Weight, up: cu
     try gateUp1Pre(q, s, gate, up, y, codes, sf, inv, rows);
 }
 
-/// Fused Pair1 lm_head + optional softcap(cap > 0) + exact top-16 into (vals, ids), staging chunk winners in `scratch`.
-pub fn rows1Topk16(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, cap: f32, scratch: u64, vals: u64, ids: u64, rows: usize) !void {
+/// Fused drafter tail: conv(y_in) + resid -> pack rows 1..blk-1 -> tk_sel (bf16 norm) + head (f32 norm) -> quant1.
+pub fn tailDualNormQuant1(q: *const W4a4, s: Stream, resid: u64, y_in: u64, dyn: u64, base: u64, w_sel: u64, w_head: u64, tk_sel: u64, streams: usize, width: usize, blk: usize, groups: usize, side: usize, taps: usize, eps: f32, codes: u64, sf: u64, inv: u64) !void {
+    const n1 = streams * (blk - 1);
+    if (n1 == 0) return;
+    var a: Args = .{};
+    for ([_]u64{ resid, y_in, dyn, base, w_sel, w_head, tk_sel }) |v| a.add(v);
+    for ([_]usize{ streams, width, blk, groups, side, taps }) |v| a.add(int(v));
+    a.add(eps);
+    for ([_]u64{ codes, sf, inv }) |v| a.add(v);
+    try w4a4.goDep(q.draft_tail_dual_norm_quant1, s, .{ n1, 1, 1 }, 256, @intCast(width * 2), &a, n1 <= 256);
+}
+
+/// Fused Pair1 lm_head + optional softcap(cap > 0) + exact top-16 on pre-quantized rows.
+pub fn rows1Topk16Pre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, cap: f32, scratch: u64, vals: u64, ids: u64, rows: usize) !void {
     if (rows == 0) return;
-    try quantize1(q, s, x, w.k, w.k, rows, codes, sf, inv);
     const rows_t = (rows + 127) / 128;
     const n_tiles = (w.n + 127) / 128;
     const n_chunks: usize = @min(n_tiles, if (rows_t == 1) @as(usize, 96) else @as(usize, 48));
@@ -183,4 +194,11 @@ pub fn rows1Topk16(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes
     ma.add(vals);
     ma.add(ids);
     try w4a4.goDep(q.topk16_merge, s, .{ rows, 1, 1 }, 256, 0, &ma, pdl);
+}
+
+/// Fused Pair1 lm_head + optional softcap(cap > 0) + exact top-16 into (vals, ids), staging chunk winners in `scratch`.
+pub fn rows1Topk16(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, cap: f32, scratch: u64, vals: u64, ids: u64, rows: usize) !void {
+    if (rows == 0) return;
+    try quantize1(q, s, x, w.k, w.k, rows, codes, sf, inv);
+    try rows1Topk16Pre(q, s, w, codes, sf, inv, cap, scratch, vals, ids, rows);
 }

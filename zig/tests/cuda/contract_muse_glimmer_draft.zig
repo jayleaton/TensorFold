@@ -25,6 +25,7 @@ const chunks = (span + block - 1 + 2 * (chunk - 1)) / chunk;
 const width = heads * D;
 const half = ring_rows * kv_heads * D;
 const attn_shared = chunk * D * 2 + group * block * (D * 2 + 8);
+const attn_1pass_shared = 2 * 64 * D * 2 + group * block * (64 * 2 + 16);
 const scale: f32 = 1.0 / @sqrt(@as(f32, D));
 
 const Segment = extern struct { ring: u64, anchor: i32, from: i32, span: i32, rows: i32 };
@@ -166,7 +167,7 @@ const Attn = struct {
             for ([_]u64{ self.dev[0], self.dev[1], self.dev[5] }) |v| a.add(v);
             a.add(int(kv_heads));
             a.add(scale);
-            try cuda.launch.launch(self.part, .{ .grid = .{ .x = kv_heads, .y = @intCast(self.streams), .z = 1 }, .block = .{ .x = 256 }, .shared = attn_shared }, rig.s, &a);
+            try cuda.launch.launch(self.part, .{ .grid = .{ .x = kv_heads, .y = @intCast(self.streams), .z = 1 }, .block = .{ .x = 256 }, .shared = attn_1pass_shared }, rig.s, &a);
             return;
         }
         var a: cuda.Args = .{};
@@ -555,7 +556,7 @@ pub const Set = struct {
         const merge = try self.mods[1].?.function("tf_rcd_attn_merge");
         for (&self.attn, attn_entries) |*x, e| {
             const part = try (if (e.control) ctl_mod else self.mods[0].?).function(e.part);
-            try part.allowDynamicShared(attn_shared);
+            try part.allowDynamicShared(if (e.one_pass) attn_1pass_shared else attn_shared);
             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .k = .{ .entry = e, .part = part, .merge = merge } };
         }
         for (&self.tops, [_]bool{ false, true }) |*x, ctl| {

@@ -12,17 +12,6 @@ namespace tf_mg_draft {
 constexpr int BF16_BM = 64, BF16_BN = 64, BF16_BK = 64, BF16_STAGES = 3, BF16_THREADS = 128;
 constexpr int BF16_SMEM = BF16_STAGES * (BF16_BM * BF16_BK + BF16_BN * BF16_BK) * 2;  // 49152 B
 
-__device__ __forceinline__ int swz8(int row, int c) { return c ^ (row & 7); }
-
-__device__ __forceinline__ void cp_async16_z(uint32_t dst, const void* src, int src_bytes) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(src_bytes) : "memory");
-}
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
-template <int N>
-__device__ __forceinline__ void cp_async_wait() {
-    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
-}
-
 // Grid (ceil(M/64), ceil(N/64), splits): FP32 partials[split_id, M, N], or direct BF16 out when splits == 1.
 __device__ __forceinline__ void bf16_mm_sk(const bf16* __restrict__ X, const bf16* __restrict__ W,
                                            float* __restrict__ partials, bf16* __restrict__ out, int M, int N, int K,

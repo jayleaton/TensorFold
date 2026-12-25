@@ -20,6 +20,7 @@ const head_dim = dc.head_dim;
 const num_layers = dc.num_layers;
 const num_taps = dc.num_taps;
 const attn_shared = dc.attn_shared;
+const attn_1pass_shared = dc.attn_1pass_shared;
 const max_batch = dc.max_batch;
 const absorb_rows = dc.absorb_rows;
 const max_pieces = dc.max_pieces;
@@ -466,7 +467,7 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
             for ([_]u64{ self.q_rot, aseg, self.att }) |v| a.add(v);
             a.add(int(self.kv_heads));
             a.add(attn_scale);
-            try cuda.launch.launch(self.dk.attn_1pass, .{ .grid = .{ .x = @intCast(self.kv_heads), .y = @intCast(S), .z = 1 }, .block = .{ .x = 256 }, .shared = attn_shared }, self.s, &a);
+            try cuda.launch.launch(self.dk.attn_1pass, .{ .grid = .{ .x = @intCast(self.kv_heads), .y = @intCast(S), .z = 1 }, .block = .{ .x = 256 }, .shared = attn_1pass_shared }, self.s, &a);
         } else {
             var a: cuda.Args = .{};
             for ([_]u64{ self.q_rot, aseg, self.pm, self.pl, self.po }) |v| a.add(v);
@@ -525,57 +526,47 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
         } else try project2(self, L.down, self.act, self.y, rows);
     }
 
-    // Final residual add + unscaled norm (for selector) and output_multiplier-scaled norm (for target lm_head)
-    if (use_dfuse) {
-        try kern.W4a4.draft.convAddNormQuant1(&self.tk.w4a4.?, self.s, self.resid, self.y, self.dyn, self.layers[cfg.layers - 1].mconv.base, self.norm_bf16, self.x, rows, cfg.hidden, cfg.block_size, groups, 1, cfg.conv_k, cfg.eps, 0, 0, 0);
-    } else {
-        try launchConv(self, self.y, self.layers[cfg.layers - 1].mconv.base, self.yc, rows, 1);
-        try launchAddNorm(self, self.resid, self.yc, self.norm_bf16, self.x, rows);
-    }
-    try self.tk.norms.rms(self.s, self.resid, .bf16, self.norm_head_f32, self.y, .bf16, rows, cfg.hidden, cfg.eps);
-
-    // Pack the 15 draft rows (indices 1..15) of each 16-row stream block in two 2D copies
-    const h_bytes = cfg.hidden * 2;
-    const cp_sel: cuda.abi.Memcpy2D = .{
-        .src = self.x + h_bytes,
-        .src_pitch = block * h_bytes,
-        .dst = self.tk_sel,
-        .dst_pitch = draft_depth * h_bytes,
-        .width = draft_depth * h_bytes,
-        .height = S,
-    };
-    const cp_head: cuda.abi.Memcpy2D = .{
-        .src = self.y + h_bytes,
-        .src_pitch = block * h_bytes,
-        .dst = self.tk_head,
-        .dst_pitch = draft_depth * h_bytes,
-        .width = draft_depth * h_bytes,
-        .height = S,
-    };
-    try self.d.check(self.d.api.cuMemcpy2DAsync_v2(&cp_sel, self.s.handle), "cuMemcpy2DAsync");
-    try self.d.check(self.d.api.cuMemcpy2DAsync_v2(&cp_head, self.s.handle), "cuMemcpy2DAsync");
-
-    // Target lm_head + draft softcap (when configured) -> top-16 + selector hidden projection
-    if (n1 > 30 and self.m.w.head == .nvfp4 and canW4a41(self, self.m.w.head.nvfp4, n1) and cfg.sel_top_k == 16) {
+    // Final residual add + dual norm (selector + scaled lm_head) + pack 15 draft rows + lm_head top-16
+    const head_topk = n1 > 30 and self.m.w.head == .nvfp4 and canW4a41(self, self.m.w.head.nvfp4, n1) and cfg.sel_top_k == 16;
+    if (use_dfuse and head_topk) {
         const ms = self.m.s;
-        try kern.W4a4.draft.rows1Topk16(&self.tk.w4a4.?, self.s, self.m.w.head.nvfp4, self.tk_head, ms.q4_codes, ms.q4_scales, ms.q4_inv, cfg.softcap orelse 0.0, self.logits, self.vals, self.top_ids, n1);
+        const q4 = &self.tk.w4a4.?;
+        try kern.W4a4.draft.tailDualNormQuant1(q4, self.s, self.resid, self.y, self.dyn, self.layers[cfg.layers - 1].mconv.base, self.norm_bf16, self.norm_head_f32, self.tk_sel, S, cfg.hidden, cfg.block_size, groups, 1, cfg.conv_k, cfg.eps, ms.q4_codes, ms.q4_scales, ms.q4_inv);
+        try kern.W4a4.draft.rows1Topk16Pre(q4, self.s, self.m.w.head.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, cfg.softcap orelse 0.0, self.logits, self.vals, self.top_ids, n1);
     } else {
-        if (n1 > 30) {
-            try project1(self, self.m.w.head, self.tk_head, self.logits, n1);
-        } else try project(self, self.m.w.head, self.tk_head, self.logits, n1, false);
-        if (cfg.softcap) |cap| try self.tk.act.softcap(self.s, self.logits, self.logits, n1, cfg.vocab, cap);
-        const ta: TopkArgs = .{ .rows = @intCast(n1), .vocab = @intCast(cfg.vocab), .k = @intCast(cfg.sel_top_k), .stride = @intCast(cfg.vocab) };
-        var a: cuda.Args = .{};
-        a.add(self.logits);
-        a.add(ta);
-        for ([_]u64{ self.topk_v, self.topk_i, self.topk_bad }) |v| a.add(v);
-        try cuda.launch.launch(self.dk.topk_part, .{ .grid = .{ .x = @intCast(n1), .y = dc.topk_chunks }, .block = .{ .x = 256 } }, self.s, &a);
-        var b: cuda.Args = .{};
-        for ([_]u64{ self.topk_v, self.topk_i, self.topk_bad }) |v| b.add(v);
-        b.add(ta);
-        b.add(self.vals);
-        b.add(self.top_ids);
-        try cuda.launch.launch(self.dk.topk_merge, .{ .grid = .{ .x = @intCast(n1) }, .block = .{ .x = 256 } }, self.s, &b);
+        if (use_dfuse) {
+            try kern.W4a4.draft.convAddNormQuant1(&self.tk.w4a4.?, self.s, self.resid, self.y, self.dyn, self.layers[cfg.layers - 1].mconv.base, self.norm_bf16, self.x, rows, cfg.hidden, cfg.block_size, groups, 1, cfg.conv_k, cfg.eps, 0, 0, 0);
+        } else {
+            try launchConv(self, self.y, self.layers[cfg.layers - 1].mconv.base, self.yc, rows, 1);
+            try launchAddNorm(self, self.resid, self.yc, self.norm_bf16, self.x, rows);
+        }
+        try self.tk.norms.rms(self.s, self.resid, .bf16, self.norm_head_f32, self.y, .bf16, rows, cfg.hidden, cfg.eps);
+        const h_bytes = cfg.hidden * 2;
+        const cp_sel: cuda.abi.Memcpy2D = .{ .src = self.x + h_bytes, .src_pitch = block * h_bytes, .dst = self.tk_sel, .dst_pitch = draft_depth * h_bytes, .width = draft_depth * h_bytes, .height = S };
+        const cp_head: cuda.abi.Memcpy2D = .{ .src = self.y + h_bytes, .src_pitch = block * h_bytes, .dst = self.tk_head, .dst_pitch = draft_depth * h_bytes, .width = draft_depth * h_bytes, .height = S };
+        try self.d.check(self.d.api.cuMemcpy2DAsync_v2(&cp_sel, self.s.handle), "cuMemcpy2DAsync");
+        try self.d.check(self.d.api.cuMemcpy2DAsync_v2(&cp_head, self.s.handle), "cuMemcpy2DAsync");
+        if (head_topk) {
+            const ms = self.m.s;
+            try kern.W4a4.draft.rows1Topk16(&self.tk.w4a4.?, self.s, self.m.w.head.nvfp4, self.tk_head, ms.q4_codes, ms.q4_scales, ms.q4_inv, cfg.softcap orelse 0.0, self.logits, self.vals, self.top_ids, n1);
+        } else {
+            if (n1 > 30) {
+                try project1(self, self.m.w.head, self.tk_head, self.logits, n1);
+            } else try project(self, self.m.w.head, self.tk_head, self.logits, n1, false);
+            if (cfg.softcap) |cap| try self.tk.act.softcap(self.s, self.logits, self.logits, n1, cfg.vocab, cap);
+            const ta: TopkArgs = .{ .rows = @intCast(n1), .vocab = @intCast(cfg.vocab), .k = @intCast(cfg.sel_top_k), .stride = @intCast(cfg.vocab) };
+            var a: cuda.Args = .{};
+            a.add(self.logits);
+            a.add(ta);
+            for ([_]u64{ self.topk_v, self.topk_i, self.topk_bad }) |v| a.add(v);
+            try cuda.launch.launch(self.dk.topk_part, .{ .grid = .{ .x = @intCast(n1), .y = dc.topk_chunks }, .block = .{ .x = 256 } }, self.s, &a);
+            var b: cuda.Args = .{};
+            for ([_]u64{ self.topk_v, self.topk_i, self.topk_bad }) |v| b.add(v);
+            b.add(ta);
+            b.add(self.vals);
+            b.add(self.top_ids);
+            try cuda.launch.launch(self.dk.topk_merge, .{ .grid = .{ .x = @intCast(n1) }, .block = .{ .x = 256 } }, self.s, &b);
+        }
     }
     if (self.sel_proj_raw != 0 and n1 >= 64 and cfg.sel_rank % 64 == 0 and cfg.hidden % 64 == 0) {
         try self.dk.launchBf16MmSk(self.s, self.tk_sel, self.sel_proj_raw, self.part, self.hid, n1, cfg.sel_rank, cfg.hidden, 3);

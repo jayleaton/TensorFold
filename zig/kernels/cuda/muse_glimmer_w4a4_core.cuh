@@ -197,13 +197,13 @@ using Narrow = Geo<128, 192, 1, 8, 4, 2>;
 using Decode = Geo<128, 128, 1, 8, 3, 2>;
 using Narrow2 = Geo<128, 192, 1, 8, 5, 1, 2>;
 #if TF_QMM_FRAG
-using Pair1 = Geo<128, 128, 1, 8, 4, 1, 1, true, true, false>;
+using Pair1 = Geo<128, 128, 2, 4, 5, 1, 1, true, true, false>;
 using Pair1Swi = Geo<128, 128, 2, 4, 4, 1, 1, true, true, false>;
 using Pair2 = Geo<128, 128, 2, 4, 3, 1, 2, true, true, false>;
 using Dec2Swi64 = Geo<64, 128, 2, 4, 5, 1, 2, false, false, false>;
 using Dec2Out64W = Geo<64, 128, 2, 4, 5, 1, 2, false, false, false>;
 #else
-using Pair1 = Geo<128, 128, 1, 8, 4, 1, 1, true, true, false>;
+using Pair1 = Geo<128, 128, 1, 8, 5, 1, 1, true, true, false>;
 using Pair1Swi = Geo<128, 128, 1, 8, 4, 1, 1, true, true, false>;
 using Pair2 = Geo<128, 128, 1, 8, 3, 1, 2, true, true, false>;
 using Dec2Swi64 = Geo<64, 128, 1, 8, 5, 1, 2, false, false, false>;
@@ -216,7 +216,7 @@ using Dec2Swi256 = Geo<256, 128, 2, 4, 4, 1, 2>;
 using Dec2Out16 = Geo<16, 64, 1, 4, 4, 2, 2>;
 using Dec2Out64 = Geo<64, 64, 2, 2, 4, 1, 2, false, false, false>;
 using Dec2Out192 = Geo<192, 128, 3, 4, 5, 1, 2, true, true, true>;
-static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Decode::SMEM == 55344 && Pair1::SMEM == 36928 &&
+static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Decode::SMEM == 55344 && Pair1::SMEM == 46160 &&
               Pair1Swi::SMEM == 36928 && Pair1Ks2::SMEM == 92240 && Narrow2::SMEM == 80720 && Pair2::SMEM == 41520 &&
               Pair2::THREADS == 288);
 static_assert(Dec2Swi16::SMEM == 46144 && Dec2Swi64::SMEM == 46160 &&

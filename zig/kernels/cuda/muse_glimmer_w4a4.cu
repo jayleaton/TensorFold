@@ -481,6 +481,17 @@ extern "C" __global__ void __launch_bounds__(256, 4)
                                        scales, inv);
 }
 
+extern "C" __global__ void __launch_bounds__(256, 4)
+    tf_mg4_draft_tail_dual_norm_quant1(const __nv_bfloat16* __restrict__ R, const __nv_bfloat16* __restrict__ Y_in,
+                                       const __nv_bfloat16* __restrict__ D, const __nv_bfloat16* __restrict__ base,
+                                       const __nv_bfloat16* __restrict__ w_sel, const float* __restrict__ w_head,
+                                       __nv_bfloat16* __restrict__ tk_sel, int streams, int width, int block,
+                                       int groups, int side, int taps, float eps, uint8_t* __restrict__ codes,
+                                       uint8_t* __restrict__ scales, float* __restrict__ inv) {
+    tf_mg4::draft_tail_dual_norm_quant1(R, Y_in, D, base, w_sel, w_head, tk_sel, streams, width, block, groups, side,
+                                        taps, eps, codes, scales, inv);
+}
+
 // Batch-invariant Fixed-Zone Split-K two-term GEMMs and deterministic fixup.
 #define TF_MG4_FSK(name, G, B)                                                                                    \
     extern "C" __global__ void __launch_bounds__(tf_mg4::G::THREADS, B)                                           \

@@ -28,6 +28,16 @@ constexpr int KV_BYTES = CHUNK * D * 2, Q_BYTES = GROUP * BLOCK * D * 2, TOP_BYT
 constexpr int SMEM = KV_BYTES + Q_BYTES + TOP_BYTES;
 
 __device__ __forceinline__ int swz(int row, int chunk) { return chunk ^ (row & 15); }
+__device__ __forceinline__ int swz8(int row, int chunk) { return chunk ^ (row & 7); }
+
+__device__ __forceinline__ void cp_async16_z(uint32_t dst, const void* src, int src_bytes) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(src_bytes) : "memory");
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+}
 
 __device__ __forceinline__ void mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -175,35 +185,42 @@ __device__ __forceinline__ void attn_part(const bf16* __restrict__ Q, const Segm
     }
 }
 
-// Grid (kv_heads, streams, 1): single-pass online-softmax block attention directly to O (no PM/PL/PO or merge).
+// 64-key 2-stage cp.async single-pass online-softmax attention (SMEM1 = 41984 B, 2 blk/SM on sm_12x).
+constexpr int CHUNK1 = 64, KV1_BYTES = CHUNK1 * D * 2, P1_BYTES = GROUP * BLOCK * CHUNK1 * 2;
+constexpr int SMEM1 = 2 * KV1_BYTES + P1_BYTES + 2 * TOP_BYTES;
+
+// Grid (kv_heads, streams, 1): single-pass pipelined cp.async block attention directly to O.
 template <int FAULT = NONE>
 __device__ __forceinline__ void attn_1pass(const bf16* __restrict__ Q, const Segment* __restrict__ segs,
                                            bf16* __restrict__ O, int kv_heads, float scale) {
     extern __shared__ __align__(16) unsigned char smem[];
-    unsigned char* kv = smem;
-    unsigned char* qp = smem + KV_BYTES;
-    float* tops = reinterpret_cast<float*>(qp + Q_BYTES);
+    const uint32_t sbase = smem_of(smem);
     const int hk = blockIdx.x, s = blockIdx.y, tid = threadIdx.x;
     const int lane = tid & 31, warp = tid >> 5, h = warp >> 1, half = warp & 1, g = lane >> 2, t = lane & 3;
     const int heads = kv_heads * GROUP;
     const Segment sg = segs[s];
     const int end = sg.anchor + (FAULT == NO_BLOCK ? 0 : BLOCK);
+    const int sg_rows = sg.rows;
     auto low = [&](int r) { return max(max(sg.anchor + r + (FAULT == FLOOR ? 0 : 1) - sg.span, sg.from), 0); };
-    const int base0 = (low(0) / CHUNK) * CHUNK;
+    const int lo0 = low(0);
+    const int lo_r[2] = {low(g), low(g + 8)};
+    const int base0 = (lo0 / CHUNK1) * CHUNK1;
+    const int n_tiles = (end > lo0) ? ((end - base0 + CHUNK1 - 1) / CHUNK1) : 0;
 
-    // Load Q once into qp, then into per-warp register fragments qa[8][4].
+    // Load Q once into kv0 (16 KiB), then into per-warp register fragments qa[8][4].
     for (int i = tid; i < GROUP * BLOCK * 16; i += THREADS) {
-        const int row = i / 16, c = i % 16;
-        reinterpret_cast<uint4*>(qp)[row * 16 + swz(row, c)] =
-            reinterpret_cast<const uint4*>(Q)[(((size_t)s * BLOCK + row % BLOCK) * heads + hk * GROUP + row / BLOCK) * 16 + c];
+        const int row = i >> 4, c = i & 15;
+        reinterpret_cast<uint4*>(smem)[row * 16 + swz(row, c)] =
+            reinterpret_cast<const uint4*>(Q)[(((size_t)s * BLOCK + (row & 15)) * heads + hk * GROUP + (row >> 4)) * 16 + c];
     }
     __syncthreads();
     const int arow = h * BLOCK + (lane & 15);
     uint32_t qa[D / 16][4];
 #pragma unroll
     for (int k = 0; k < D / 16; ++k) {
-        qmm_frag::ldmatrix4(qa[k], smem_of(qp + (arow * 16 + swz(arow, k * 2 + (lane >> 4))) * 16));
+        qmm_frag::ldmatrix4(qa[k], sbase + (arow * 16 + swz(arow, k * 2 + (lane >> 4))) * 16);
     }
+    __syncthreads();
 
     float run_m[2] = {-INFINITY, -INFINITY};
     float run_l[2] = {0.0f, 0.0f};
@@ -214,57 +231,64 @@ __device__ __forceinline__ void attn_1pass(const bf16* __restrict__ Q, const Seg
         for (int e = 0; e < 4; ++e) out_acc[j][e] = 0.0f;
 
     const uint4* ring = reinterpret_cast<const uint4*>(sg.ring);
-    for (int base = base0; base < end; base += CHUNK) {
-        const int k0 = max(low(0), base), k1 = min(end, base + CHUNK);
-        if (k0 >= k1) continue;
-        auto load = [&](size_t plane) {
-            for (int i = tid; i < CHUNK * 16; i += THREADS) {
-                const int key = base + i / 16, c = i % 16;
-                const bool live = key >= k0 && key < k1;
-                const size_t at = plane + ((size_t)(live ? key % sg.rows : 0) * kv_heads + hk) * 16 + c;
-                reinterpret_cast<uint4*>(kv)[(key - base) * 16 + swz(key - base, c)] = live ? ring[at] : make_uint4(0, 0, 0, 0);
-            }
-        };
-        load(0);
-        __syncthreads();
-
-        float acc[8][4];
+    const size_t v_plane = (size_t)sg_rows * kv_heads * 16;
+    auto issue_kv = [&](uint32_t dst_off, int tile_base, size_t plane) {
+        const int k0 = max(lo0, tile_base), k1 = min(end, tile_base + CHUNK1);
 #pragma unroll
-        for (int j = 0; j < 8; ++j)
+        for (int u = 0; u < 4; ++u) {
+            const int i = u * THREADS + tid;
+            const int r = i >> 4, c = i & 15;
+            const int key = tile_base + r;
+            const bool live = key >= k0 && key < k1;
+            const size_t at = plane + ((size_t)(live ? key % sg_rows : 0) * kv_heads + hk) * 16 + c;
+            cp_async16_z(dst_off + (r * 16 + swz(r, c)) * 16, ring + at, live ? 16 : 0);
+        }
+        cp_async_commit();
+    };
+
+    float* tops = reinterpret_cast<float*>(smem + 2 * KV1_BYTES + P1_BYTES);
+    if (n_tiles > 0) issue_kv(sbase, base0, 0);
+    for (int ti = 0; ti < n_tiles; ++ti) {
+        const int base = base0 + ti * CHUNK1;
+        cp_async_wait<0>();
+        __syncthreads();
+        issue_kv(sbase + KV1_BYTES, base, v_plane);
+
+        float acc[4][4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[j][e] = 0.0f;
 #pragma unroll
         for (int k = 0; k < D / 16; ++k) {
-            const uint32_t a[4] = {qa[k][0], qa[k][1], qa[k][2], qa[k][3]};
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int key = half * 64 + j * 8 + (lane & 7);
+            for (int j = 0; j < 4; ++j) {
+                const int key = half * 32 + j * 8 + (lane & 7);
                 uint32_t b[2];
-                qmm_frag::ldmatrix2(b, smem_of(kv + (key * 16 + swz(key, k * 2 + ((lane >> 3) & 1))) * 16));
-                mma(acc[j], a, b[0], b[1]);
+                qmm_frag::ldmatrix2(b, sbase + (key * 16 + swz(key, k * 2 + ((lane >> 3) & 1))) * 16);
+                mma(acc[j], qa[k], b[0], b[1]);
             }
         }
         float top[2];
 #pragma unroll
         for (int u = 0; u < 2; ++u) {
-            const int lo = low(g + u * 8);
             float m = -INFINITY;
 #pragma unroll
-            for (int j = 0; j < 8; ++j)
+            for (int j = 0; j < 4; ++j)
 #pragma unroll
                 for (int e = 0; e < 2; ++e) {
-                    const int key = base + half * 64 + j * 8 + t * 2 + e;
+                    const int key = base + half * 32 + j * 8 + t * 2 + e;
                     float& v = acc[j][2 * u + e];
-                    v = key >= lo && key < end ? v * scale : -INFINITY;
+                    v = key >= lo_r[u] && key < end ? v * scale : -INFINITY;
                     m = fmaxf(m, v);
                 }
             m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
             m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
             top[u] = m;
-            if (t == 0) tops[((h * BLOCK + g + u * 8) * 2) + half] = m;
+            if (t == 0) tops[(h * BLOCK + g + u * 8) * 2 + half] = m;
         }
         __syncthreads();
-        float mass[2];
+
 #pragma unroll
         for (int u = 0; u < 2; ++u) {
             const int row = h * BLOCK + g + u * 8;
@@ -278,41 +302,40 @@ __device__ __forceinline__ void attn_1pass(const bf16* __restrict__ Q, const Seg
                 out_acc[j][2 * u] = __fmul_rn(out_acc[j][2 * u], alpha);
                 out_acc[j][2 * u + 1] = __fmul_rn(out_acc[j][2 * u + 1], alpha);
             }
-            mass[u] = 0.0f;
+            float ms = 0.0f;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
+            for (int j = 0; j < 4; ++j) {
                 const bf16 w0 = __float2bfloat16_rn(m_new > -INFINITY ? expf(__fsub_rn(acc[j][2 * u], m_new)) : 0.0f);
                 const bf16 w1 = __float2bfloat16_rn(m_new > -INFINITY ? expf(__fsub_rn(acc[j][2 * u + 1], m_new)) : 0.0f);
-                mass[u] += __bfloat162float(w0) + __bfloat162float(w1);
-                bf16* p = reinterpret_cast<bf16*>(qp + (row * 16 + swz(row, half * 8 + j)) * 16) + t * 2;
+                ms += __bfloat162float(w0) + __bfloat162float(w1);
+                bf16* p = reinterpret_cast<bf16*>(smem + 2 * KV1_BYTES + (row * 8 + swz8(row, half * 4 + j)) * 16) + t * 2;
                 p[0] = w0;
                 p[1] = w1;
             }
-            mass[u] += __shfl_xor_sync(0xffffffffu, mass[u], 1);
-            mass[u] += __shfl_xor_sync(0xffffffffu, mass[u], 2);
+            ms += __shfl_xor_sync(0xffffffffu, ms, 1);
+            ms += __shfl_xor_sync(0xffffffffu, ms, 2);
+            if (t == 0) tops[128 + row * 2 + half] = ms;
         }
-        load((size_t)sg.rows * kv_heads * 16);
+        cp_async_wait<0>();
         __syncthreads();
+        if (ti + 1 < n_tiles) issue_kv(sbase, base + CHUNK1, 0);
+
 #pragma unroll
-        for (int u = 0; u < 2; ++u)
-            if (t == 0) tops[(h * BLOCK + g + u * 8) * 2 + half] = mass[u];
+        for (int u = 0; u < 2; ++u) {
+            const int row = h * BLOCK + g + u * 8;
+            run_l[u] = __fadd_rn(run_l[u], __fadd_rn(tops[128 + row * 2], tops[128 + row * 2 + 1]));
+        }
 #pragma unroll
-        for (int k = 0; k < CHUNK / 16; ++k) {
+        for (int k = 0; k < CHUNK1 / 16; ++k) {
             uint32_t a[4];
-            qmm_frag::ldmatrix4(a, smem_of(qp + (arow * 16 + swz(arow, k * 2 + (lane >> 4))) * 16));
+            qmm_frag::ldmatrix4(a, sbase + 2 * KV1_BYTES + (arow * 8 + swz8(arow, k * 2 + (lane >> 4))) * 16);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int key = k * 16 + (lane & 15);
                 uint32_t b0, b1;
-                ldmatrix2_trans(b0, b1, smem_of(kv + (key * 16 + swz(key, half * 8 + j)) * 16));
+                ldmatrix2_trans(b0, b1, sbase + KV1_BYTES + (key * 16 + swz(key, half * 8 + j)) * 16);
                 mma(out_acc[j], a, b0, b1);
             }
-        }
-        __syncthreads();
-#pragma unroll
-        for (int u = 0; u < 2; ++u) {
-            const int row = h * BLOCK + g + u * 8;
-            run_l[u] = __fadd_rn(run_l[u], __fadd_rn(tops[row * 2], tops[row * 2 + 1]));
         }
     }
 
