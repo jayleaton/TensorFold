@@ -328,9 +328,25 @@ __global__ void __launch_bounds__(128) tf_draft_bf16_gemm_32x32(DraftBf16Args a)
 #endif
 }
 
+__global__ void __launch_bounds__(128) tf_draft_bf16_gemm_32x32_k128(DraftBf16Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf::rocm::wmma12_gemm_tile<DraftW12GeoSwiz<32, 32, 128, 2, 2>, DraftBf16Act, DraftBf16Epi, tf::rocm::W12Step, tf::rocm::W12Exact, true>(a);
+#else
+    (void)a;
+#endif
+}
+
 __global__ void __launch_bounds__(128) tf_draft_bf16_gemm_64x64(DraftBf16Args a) {
 #if TF_DEVICE_WMMA_GFX12
     tf::rocm::wmma12_gemm_tile<DraftW12GeoSwiz<64, 64, 64, 2, 2>, DraftBf16Act, DraftBf16Epi, tf::rocm::W12Step, tf::rocm::W12Exact, true>(a);
+#else
+    (void)a;
+#endif
+}
+
+__global__ void __launch_bounds__(256) tf_draft_bf16_gemm_64x64_k128(DraftBf16Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf::rocm::wmma12_gemm_tile<DraftW12GeoSwiz<64, 64, 128, 2, 4>, DraftBf16Act, DraftBf16Epi, tf::rocm::W12Step, tf::rocm::W12Exact, true>(a);
 #else
     (void)a;
 #endif
