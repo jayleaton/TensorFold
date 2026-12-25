@@ -346,11 +346,11 @@ pub const cuda = [_]R{
     .{
         .launch = .{ .name = "muse_glimmer tf_wattn_gqa_128_tree_segs", .image = "window_attention", .symbol = "tf_wattn_gqa_128_tree_segs", .threads = 128, .dynamic = 32768 },
         .usage = .{
-            .{ .regs = 248, .static = 0, .bound = 128 },
-            .{ .regs = 248, .static = 0, .bound = 128 },
-            .{ .regs = 248, .static = 0, .bound = 128 },
-            .{ .regs = 248, .static = 0, .bound = 128 },
-            .{ .regs = 248, .static = 0, .bound = 128 },
+            .{ .regs = 231, .static = 0, .bound = 128 },
+            .{ .regs = 231, .static = 0, .bound = 128 },
+            .{ .regs = 231, .static = 0, .bound = 128 },
+            .{ .regs = 232, .static = 0, .bound = 128 },
+            .{ .regs = 168, .static = 0, .bound = 128 },
         },
     },
     .{
