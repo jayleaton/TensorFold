@@ -535,8 +535,10 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             const nl = w.layers[li + 1];
             break :blk nl.qg != null and nl.kv != null and nl.qg.? == .nvfp4 and kern.W4a4.eligible2(nl.qg.?.nvfp4);
         } else false;
-        if (next_qkvg or next_qg) {
-            try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.h, if (next_qkvg) null else x.x, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
+        const next_head_q2 = li + 1 == w.layers.len and heads == rows and head0 == 0 and (!prompt or chains.len == 1) and
+            k.mlp4 == .two and k.w4a4 != null and w.head == .nvfp4 and kern.W4a4.eligible2(w.head.nvfp4);
+        if (next_qkvg or next_qg or next_head_q2) {
+            try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.h, if (next_qkvg or next_head_q2) null else x.x, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
             pre_q2 = true;
         } else {
             try k.norms.rmsAddRmsH(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
@@ -561,11 +563,19 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         hx = x.r;
     }
     if (fused_picks != 0 and k.mlp4 == .two and k.w4a4 != null and w.head == .nvfp4 and kern.W4a4.eligible2(w.head.nvfp4) and heads > 64) {
-        try k.w4a4.?.rows2ArgmaxSoftcap(s, w.head.nvfp4, hx, x.q4_codes, x.q4_scales, x.q4_inv, cfg.final_logit_softcapping, x.logits, fused_picks, heads);
+        if (pre_q2) {
+            try k.w4a4.?.rows2ArgmaxSoftcapPre(s, w.head.nvfp4, x.q4_codes, x.q4_scales, x.q4_inv, cfg.final_logit_softcapping, x.logits, fused_picks, heads);
+        } else {
+            try k.w4a4.?.rows2ArgmaxSoftcap(s, w.head.nvfp4, hx, x.q4_codes, x.q4_scales, x.q4_inv, cfg.final_logit_softcapping, x.logits, fused_picks, heads);
+        }
         return;
     }
     if (k.mlp4 == .two and k.w4a4 != null and w.head == .nvfp4 and kern.W4a4.eligible2(w.head.nvfp4)) {
-        try k.w4a4.?.rows2(s, w.head.nvfp4, hx, x.q4_codes, x.q4_scales, x.q4_inv, x.logits, heads);
+        if (pre_q2) {
+            try k.w4a4.?.rows2Pre(s, w.head.nvfp4, x.q4_codes, x.q4_scales, x.q4_inv, w.head.nvfp4.scale, x.logits, heads);
+        } else {
+            try k.w4a4.?.rows2(s, w.head.nvfp4, hx, x.q4_codes, x.q4_scales, x.q4_inv, x.logits, heads);
+        }
     } else {
         try k.linear().decode(s, w.head, .{ .x = hx, .part = x.part }, x.logits, heads);
     }

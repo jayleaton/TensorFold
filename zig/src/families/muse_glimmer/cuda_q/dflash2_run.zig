@@ -490,6 +490,15 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
 
         const gu_q1 = rows > 32 and L.gate == .nvfp4 and L.up == .nvfp4 and canW4a41(self, L.gate.nvfp4, rows) and canW4a41(self, L.up.nvfp4, rows) and L.gate.nvfp4.n == L.up.nvfp4.n and L.gate.nvfp4.n % 128 == 0;
         const down_q1 = rows > 32 and L.down == .nvfp4 and canW4a41(self, L.down.nvfp4, rows);
+        const use_ks2_amax = use_dfuse and gu_q1 and down_q1 and rows > 128 and L.gate.nvfp4.k % 128 == 0;
+        if (use_ks2_amax) {
+            const ms = self.m.s;
+            const q4 = &self.tk.w4a4.?;
+            try kern.W4a4.draft.convQuant1(q4, self.s, self.x, self.dyn, L.mconv.base, rows, cfg.hidden, cfg.block_size, groups, 0, cfg.conv_k, ms.q4_codes, ms.q4_scales, ms.q4_inv);
+            try kern.W4a4.draft.gateUp1PreAmax(q4, self.d, self.s, L.gate.nvfp4, L.up.nvfp4, self.act, ms.xs, ms.q4_codes, ms.q4_scales, ms.q4_inv, rows);
+            try kern.W4a4.draft.rows1AmaxSk(q4, self.s, L.down.nvfp4, self.act, ms.xs, ms.q4_codes, ms.q4_scales, ms.q4_inv, self.y, ms.q4_sk, rows);
+            continue;
+        }
         if (use_dfuse and gu_q1) {
             const ms = self.m.s;
             const q4 = &self.tk.w4a4.?;

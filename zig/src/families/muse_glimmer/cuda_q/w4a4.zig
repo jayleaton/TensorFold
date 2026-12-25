@@ -24,11 +24,15 @@ pub const W4a4 = struct {
     mod: cuda.Module,
     quant: Function,
     quant_row: Function,
+    quant_row_amax: Function,
     gemm: Function,
     gemm_narrow: Function,
     gemm_swiglu: Function,
     gemm_p1: Function,
     gemm_p1_fsk: Function,
+    gemm_p1_ks2: Function,
+    gemm_p1_ks2_fsk: Function,
+    gemm_swiglu_p1_ks2_amax: Function,
     gemm_p1_topk16: Function,
     topk16_merge: Function,
     gemm_swiglu_p1: Function,
@@ -47,6 +51,7 @@ pub const W4a4 = struct {
     gemm2_swiglu_d64: Function,
     gemm2_swiglu_d64_amax: Function,
     gemm2_swiglu_d64_q2: Function,
+    gemm2_swiglu_d96_q2: Function,
     gemm2_swiglu_d256: Function,
     gemm2_d16: Function,
     gemm2_d64: Function,
@@ -57,6 +62,7 @@ pub const W4a4 = struct {
     gemm2_head128_n192: Function,
     gemm2_head128_64_fsk: Function,
     gemm2_head128_128_fsk: Function,
+    gemm2_head128_96_fsk: Function,
     gemm2_head128_192_fsk: Function,
     gemm2_d16_fsk: Function,
     gemm2_d64_fsk: Function,
@@ -64,6 +70,7 @@ pub const W4a4 = struct {
     gemm2_fsk: Function,
     fixup_fsk: Function,
     gemm2_argmax_sc: Function,
+    gemm2_argmax_sc_d96: Function,
     argmax_merge: Function,
     add_rms_quant2: Function,
     rms_add_rms_quant2: Function,
@@ -88,6 +95,7 @@ pub const W4a4 = struct {
     /// One-term per-token rows, Pair1 / Pair1Swi (2 blocks/SM, 128-col tile) and Pair1Topk (fused top-16).
     pub const smem_p1: u32 = 4 * (bm * 32 + bm * 4 + 2 * (2048 + 256)) + 4 * 16;
     pub const smem_p1_swi: u32 = smem_p1;
+    pub const smem_p1_ks2: u32 = 5 * 2 * (bm * 32 + bm * 4 + 2 * (2048 + 256)) + 5 * 16;
     pub const smem_p1_topk: u32 = 48640;
     /// Two-term rows, stages of `ks` steps: 2 x `bm_t` rows (36 B/row), `tiles` weights (2304 B), 2 mbarriers.
     fn shared2BM(bm_t: u32, stages: u32, ks: u32, tiles: u32) u32 {
@@ -99,6 +107,7 @@ pub const W4a4 = struct {
     /// Decode and verify tiles for 1 to 256 rows: the same bits as Pair2 and Narrow2.
     pub const smem2_d16: u32 = shared2BM(16, 4, 2, 2);
     pub const smem2_d64: u32 = shared2BM(64, 5, 1, 2);
+    pub const smem2_d96: u32 = shared2BM(96, 4, 1, 2);
     pub const smem2_d192: u32 = shared2BM(192, 5, 1, 2);
     pub const smem2_d256: u32 = shared2BM(256, 4, 1, 2);
     pub const smem2_d16n: u32 = shared2BM(16, 4, 2, 1);
@@ -108,6 +117,7 @@ pub const W4a4 = struct {
     pub const smem2_h128n192: u32 = shared2BM(128, 3, 1, 3);
     pub const smem2_h64_64: u32 = shared2BM(64, 4, 1, 1);
     pub const smem2_h128_64: u32 = shared2BM(128, 4, 1, 1);
+    pub const smem2_h96_64: u32 = shared2BM(96, 5, 1, 1);
     pub const smem2_h192_64: u32 = shared2BM(192, 5, 1, 1);
     /// Decode gate|up: 128-column tiles (64 SwiGLU features), three stages.
     pub const smem_decode: u32 = shared(3, 2);
@@ -122,11 +132,15 @@ pub const W4a4 = struct {
             .mod = mod,
             .quant = try mod.function("tf_mg4_quant"),
             .quant_row = try mod.function("tf_mg4_quant_row"),
+            .quant_row_amax = try mod.function("tf_mg4_quant_row_amax"),
             .gemm = try mod.function("tf_mg4_gemm"),
             .gemm_narrow = try mod.function("tf_mg4_gemm_narrow"),
             .gemm_swiglu = try mod.function("tf_mg4_gemm_swiglu"),
             .gemm_p1 = try mod.function("tf_mg4_gemm_p1"),
             .gemm_p1_fsk = try mod.function("tf_mg4_gemm_p1_fsk"),
+            .gemm_p1_ks2 = try mod.function("tf_mg4_gemm_p1_ks2"),
+            .gemm_p1_ks2_fsk = try mod.function("tf_mg4_gemm_p1_ks2_fsk"),
+            .gemm_swiglu_p1_ks2_amax = try mod.function("tf_mg4_gemm_swiglu_p1_ks2_amax"),
             .gemm_p1_topk16 = try mod.function("tf_mg4_gemm_p1_topk16"),
             .topk16_merge = try mod.function("tf_mg4_topk16_merge"),
             .gemm_swiglu_p1 = try mod.function("tf_mg4_gemm_swiglu_p1"),
@@ -145,6 +159,7 @@ pub const W4a4 = struct {
             .gemm2_swiglu_d64 = try mod.function("tf_mg4_gemm2_swiglu_d64"),
             .gemm2_swiglu_d64_amax = try mod.function("tf_mg4_gemm2_swiglu_d64_amax"),
             .gemm2_swiglu_d64_q2 = try mod.function("tf_mg4_gemm2_swiglu_d64_q2"),
+            .gemm2_swiglu_d96_q2 = try mod.function("tf_mg4_gemm2_swiglu_d96_q2"),
             .gemm2_swiglu_d256 = try mod.function("tf_mg4_gemm2_swiglu_d256"),
             .gemm2_d16 = try mod.function("tf_mg4_gemm2_d16"),
             .gemm2_d64 = try mod.function("tf_mg4_gemm2_d64"),
@@ -155,6 +170,7 @@ pub const W4a4 = struct {
             .gemm2_head128_n192 = try mod.function("tf_mg4_gemm2_head128_n192"),
             .gemm2_head128_64_fsk = try mod.function("tf_mg4_gemm2_head128_64_fsk"),
             .gemm2_head128_128_fsk = try mod.function("tf_mg4_gemm2_head128_128_fsk"),
+            .gemm2_head128_96_fsk = try mod.function("tf_mg4_gemm2_head128_96_fsk"),
             .gemm2_head128_192_fsk = try mod.function("tf_mg4_gemm2_head128_192_fsk"),
             .gemm2_d16_fsk = try mod.function("tf_mg4_gemm2_d16_fsk"),
             .gemm2_d64_fsk = try mod.function("tf_mg4_gemm2_d64_fsk"),
@@ -162,25 +178,29 @@ pub const W4a4 = struct {
             .gemm2_fsk = try mod.function("tf_mg4_gemm2_fsk"),
             .fixup_fsk = try mod.function("tf_mg4_fixup_fsk"),
             .gemm2_argmax_sc = try mod.function("tf_mg4_gemm2_argmax_sc"),
+            .gemm2_argmax_sc_d96 = try mod.function("tf_mg4_gemm2_argmax_sc_d96"),
             .argmax_merge = try mod.function("tf_mg4_argmax_merge"),
             .add_rms_quant2 = try mod.function("tf_mg4_add_rms_quant2"),
             .rms_add_rms_quant2 = try mod.function("tf_mg4_rms_add_rms_quant2"),
         };
         for ([_]struct { Function, u32 }{
             .{ q.gemm, smem }, .{ q.gemm_narrow, smem_narrow }, .{ q.gemm_swiglu, smem },
-            .{ q.gemm_p1, smem_p1 }, .{ q.gemm_p1_fsk, smem_p1 }, .{ q.gemm_p1_topk16, smem_p1_topk },
-            .{ q.gemm_swiglu_p1, smem_p1_swi },
+            .{ q.gemm_p1, smem_p1 }, .{ q.gemm_p1_fsk, smem_p1 }, .{ q.gemm_p1_ks2, smem_p1_ks2 },
+            .{ q.gemm_p1_ks2_fsk, smem_p1_ks2 }, .{ q.gemm_swiglu_p1_ks2_amax, smem_p1_ks2 },
+            .{ q.gemm_p1_topk16, smem_p1_topk }, .{ q.gemm_swiglu_p1, smem_p1_swi },
             .{ q.gemm2, smem2 }, .{ q.gemm2_narrow, smem2_narrow }, .{ q.gemm_swiglu_decode, smem_decode },
             .{ q.gemm2_swiglu, smem2 }, .{ q.gemm2_swiglu_amax, smem2 }, .{ q.gemm2_swiglu_q2, smem2 },
             .{ q.gemm2_swiglu_d16, smem2_d16 }, .{ q.gemm2_swiglu_d16_q2, smem2_d16 },
             .{ q.gemm2_swiglu_d64, smem2_d64 }, .{ q.gemm2_swiglu_d64_amax, smem2_d64 },
-            .{ q.gemm2_swiglu_d64_q2, smem2_d64 }, .{ q.gemm2_swiglu_d256, smem2_d256 },
+            .{ q.gemm2_swiglu_d64_q2, smem2_d64 }, .{ q.gemm2_swiglu_d96_q2, smem2_d96 },
+            .{ q.gemm2_swiglu_d256, smem2_d256 },
             .{ q.gemm2_d16, smem2_d16n }, .{ q.gemm2_d64, smem2_d64n }, .{ q.gemm2_d64w, smem2_d64 },
             .{ q.gemm2_head128_s3, smem2_h64s3 }, .{ q.gemm2_head128_s4, smem2_h64s4 },
             .{ q.gemm2_head128_n192, smem2_h128n192 }, .{ q.gemm2_head128_64_fsk, smem2_h64_64 },
-            .{ q.gemm2_head128_128_fsk, smem2_h128_64 }, .{ q.gemm2_head128_192_fsk, smem2_h192_64 },
-            .{ q.gemm2_d16_fsk, smem2_d16n }, .{ q.gemm2_d64_fsk, smem2_d64n },
-            .{ q.gemm2_d192_fsk, smem2_d192 }, .{ q.gemm2_fsk, smem2 }, .{ q.gemm2_argmax_sc, smem2 },
+            .{ q.gemm2_head128_128_fsk, smem2_h128_64 }, .{ q.gemm2_head128_96_fsk, smem2_h96_64 },
+            .{ q.gemm2_head128_192_fsk, smem2_h192_64 }, .{ q.gemm2_d16_fsk, smem2_d16n },
+            .{ q.gemm2_d64_fsk, smem2_d64n }, .{ q.gemm2_d192_fsk, smem2_d192 }, .{ q.gemm2_fsk, smem2 },
+            .{ q.gemm2_argmax_sc, smem2 }, .{ q.gemm2_argmax_sc_d96, smem2_d96 },
         }) |entry| try entry[0].allowDynamicShared(entry[1]);
         return q;
     }
@@ -226,10 +246,10 @@ pub const W4a4 = struct {
             var r0: usize = 0;
             while (r0 < rows) : (r0 += 256) {
                 const n = @min(256, rows - r0);
-                const bm_t: usize = if (n <= 64) 64 else if (n <= 128) 128 else if (n <= 192) 192 else 128;
-                const thr: usize = if (n <= 64) 128 else if (n <= 128) threads else if (n <= 192) threads192 else threads;
-                const sm: u32 = if (n <= 64) smem2_h64_64 else if (n <= 128) smem2_h128_64 else if (n <= 192) smem2_h192_64 else smem2_h128_64;
-                const f = if (n <= 64) q.gemm2_head128_64_fsk else if (n <= 128) q.gemm2_head128_128_fsk else if (n <= 192) q.gemm2_head128_192_fsk else q.gemm2_head128_128_fsk;
+                const bm_t: usize = if (n <= 64) 64 else if (n <= 128) 128 else if (n <= 192) 96 else 128;
+                const thr: usize = if (n <= 64) 128 else if (n <= 128) threads else if (n <= 192) 224 else threads;
+                const sm: u32 = if (n <= 64) smem2_h64_64 else if (n <= 128) smem2_h128_64 else if (n <= 192) smem2_h96_64 else smem2_h128_64;
+                const f = if (n <= 64) q.gemm2_head128_64_fsk else if (n <= 128) q.gemm2_head128_128_fsk else if (n <= 192) q.gemm2_head128_96_fsk else q.gemm2_head128_128_fsk;
                 const rows_t = (n + bm_t - 1) / bm_t;
                 const c_ptr = codes + r0 * w.k;
                 const s_ptr = sf + r0 * (w.k / 8);
@@ -336,11 +356,12 @@ pub const W4a4 = struct {
         try q.rows2PreSk(s, w, codes, sf, inv, w.scale, out, partials, rows);
     }
 
-    /// Fused Pair2 lm_head + softcap + argmax into Pick[rows], staging TilePick[rows, ceil(w.n/128)] in `scratch_tp`.
-    pub fn rows2ArgmaxSoftcap(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, cap: f32, scratch_tp: u64, picks: u64, rows: usize) !void {
+    /// Fused lm_head + softcap + argmax on pre-quantized two-term rows into Pick[rows].
+    pub fn rows2ArgmaxSoftcapPre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, cap: f32, scratch_tp: u64, picks: u64, rows: usize) !void {
         if (rows == 0) return;
-        try q.quantize2(s, x, w.k, w.k, rows, codes, sf, inv);
-        const rows_t = (rows + bm - 1) / bm;
+        const use_d96 = rows > 128 and rows <= 192;
+        const bm_t: usize = if (use_d96) 96 else bm;
+        const rows_t = (rows + bm_t - 1) / bm_t;
         const n_tiles = (w.n + 127) / 128;
         var a: Args = .{};
         for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
@@ -348,12 +369,21 @@ pub const W4a4 = struct {
         a.add(cap);
         a.add(scratch_tp);
         for ([_]usize{ rows, w.n, w.k, @min(rows_t, band) }) |v| a.add(int(v));
-        try goDep(q.gemm2_argmax_sc, s, .{ rows_t * n_tiles, 1, 1 }, threads2, smem2, &a, rows <= 256);
+        const f = if (use_d96) q.gemm2_argmax_sc_d96 else q.gemm2_argmax_sc;
+        const sm: u32 = if (use_d96) smem2_d96 else smem2;
+        try goDep(f, s, .{ rows_t * n_tiles, 1, 1 }, threads2, sm, &a, rows <= 256);
         var ma: Args = .{};
         ma.add(scratch_tp);
         ma.add(picks);
         ma.add(int(n_tiles));
         try goDep(q.argmax_merge, s, .{ rows, 1, 1 }, 256, 0, &ma, rows <= 256);
+    }
+
+    /// Fused lm_head + softcap + argmax into Pick[rows], staging TilePick in `scratch_tp`.
+    pub fn rows2ArgmaxSoftcap(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, cap: f32, scratch_tp: u64, picks: u64, rows: usize) !void {
+        if (rows == 0) return;
+        try q.quantize2(s, x, w.k, w.k, rows, codes, sf, inv);
+        try q.rows2ArgmaxSoftcapPre(s, w, codes, sf, inv, cap, scratch_tp, picks, rows);
     }
 
     /// out [rows, w.n] = x w^T on two-term rows: Pair2 (2 blocks/SM, 128-col tile; band 4 at K > 8192 for L2 fit).
@@ -413,7 +443,8 @@ pub const W4a4 = struct {
     pub fn gateUp2RowsQ2(q: *const W4a4, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, g_out: f32, codes_out: u64, sf_out: u64, rows: usize) !void {
         const use_d16 = rows <= 16 and gate.k % 128 == 0;
         const use_d64 = !use_d16 and rows <= 128;
-        const bm_t: usize = if (use_d16) 16 else if (use_d64) 64 else bm;
+        const use_d96 = rows > 144 and rows <= 192;
+        const bm_t: usize = if (use_d16) 16 else if (use_d64) 64 else if (use_d96) 96 else bm;
         const rows_t = (rows + bm_t - 1) / bm_t;
         var a: Args = .{};
         for ([_]u64{ codes, sf, inv, gate.codes, gate.scales }) |v| a.add(v);
@@ -425,9 +456,9 @@ pub const W4a4 = struct {
         a.add(codes_out);
         a.add(sf_out);
         for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, band) }) |v| a.add(int(v));
-        const f = if (use_d16) q.gemm2_swiglu_d16_q2 else if (use_d64) q.gemm2_swiglu_d64_q2 else q.gemm2_swiglu_q2;
+        const f = if (use_d16) q.gemm2_swiglu_d16_q2 else if (use_d64) q.gemm2_swiglu_d64_q2 else if (use_d96) q.gemm2_swiglu_d96_q2 else q.gemm2_swiglu_q2;
         const thr: usize = if (use_d16) 128 else if (use_d64) threads else threads2;
-        const sm: u32 = if (use_d16) smem2_d16 else if (use_d64) smem2_d64 else smem2;
+        const sm: u32 = if (use_d16) smem2_d16 else if (use_d64) smem2_d64 else if (use_d96) smem2_d96 else smem2;
         try goDep(f, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, thr, sm, &a, rows <= 256);
     }
 

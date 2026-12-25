@@ -19,11 +19,23 @@ pub fn quantize1(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, rows: 
     try w4a4.goDep(q.quant_row, s, .{ rows, 1, 1 }, 256, 0, &a, rows <= 256);
 }
 
-/// One-term per-token GEMM on quantized rows: Pair1 (BN=128) for smaller shapes, Narrow (BN=192) for wide/deep.
+/// One-pass one-term per-token row quant using precomputed bit-exact row_amax (uint32_t abs max).
+pub fn quantize1Amax(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, row_amax: u64, rows: usize, codes: u64, sf: u64, inv: u64) !void {
+    var a: Args = .{};
+    a.add(x);
+    a.add(int(ldx));
+    a.add(int(k));
+    for ([_]u64{ row_amax, codes, sf, inv }) |v| a.add(v);
+    try w4a4.goDep(q.quant_row_amax, s, .{ rows, 1, 1 }, 256, 0, &a, rows <= 256);
+}
+
+/// One-term GEMM on quantized rows: Pair1/Pair1Ks2 (BN=128) for smaller shapes, Narrow (BN=192) for wide/deep.
 pub fn rows1Pre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, rows: usize) !void {
     const b: usize = if (w.k > 8192) 4 else W4a4.band;
     if (w.k % 128 == 0 and (w.k > 8192 or w.n > 8192)) {
         try W4a4.productEx(s, q.gemm_narrow, W4a4.threads, W4a4.smem_narrow, 192, b, codes, sf, inv, w, alpha, null, 0, out, rows, rows <= 256);
+    } else if (rows > 128 and w.k % 128 == 0 and w.n >= 4096) {
+        try W4a4.productEx(s, q.gemm_p1_ks2, W4a4.threads2, W4a4.smem_p1_ks2, 128, b, codes, sf, inv, w, alpha, null, 0, out, rows, rows <= 256);
     } else {
         try W4a4.productEx(s, q.gemm_p1, W4a4.threads2, W4a4.smem_p1, 128, b, codes, sf, inv, w, alpha, null, 0, out, rows, rows <= 256);
     }
@@ -43,7 +55,7 @@ pub fn rows1SkPre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf
         .{ 6144, 6 }
     else if (w.n == 6656 and w.k == 4096 and rows > 128)
         .{ 6144, 4 }
-    else if (w.n == 1664 and w.k == 6656)
+    else if (w.n == 1664 and w.k == 6656 and rows <= 128)
         .{ 0, 3 }
     else if (w.n == 2048 and w.k == 6656 and rows <= 128)
         .{ 0, 3 }
@@ -69,7 +81,10 @@ pub fn rows1SkPre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf
             a.add(o_ptr);
             a.add(partials);
             for ([_]usize{ n, w.n, w.k, z_col, splits }) |v| a.add(int(v));
-            try w4a4.goDep(q.gemm_p1_fsk, s, .{ rows_t * (c0 + c1 * splits), 1, 1 }, W4a4.threads2, W4a4.smem_p1, &a, true);
+            const use_ks2 = n > 128 and w.k == 19968;
+            const f = if (use_ks2) q.gemm_p1_ks2_fsk else q.gemm_p1_fsk;
+            const sm: u32 = if (use_ks2) W4a4.smem_p1_ks2 else W4a4.smem_p1;
+            try w4a4.goDep(f, s, .{ rows_t * (c0 + c1 * splits), 1, 1 }, W4a4.threads2, sm, &a, true);
             var fa: Args = .{};
             for ([_]u64{ partials, i_ptr }) |v| fa.add(v);
             fa.add(alpha);
@@ -86,6 +101,28 @@ pub fn rows1SkPre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf
 pub fn rows1Sk(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, out: u64, partials: u64, rows: usize) !void {
     try quantize1(q, s, x, w.k, w.k, rows, codes, sf, inv);
     try rows1SkPre(q, s, w, codes, sf, inv, w.scale, out, partials, rows);
+}
+
+/// One-term FSK GEMM using precomputed bit-exact row_amax (1-pass quant of x).
+pub fn rows1AmaxSk(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, row_amax: u64, codes: u64, sf: u64, inv: u64, out: u64, partials: u64, rows: usize) !void {
+    try quantize1Amax(q, s, x, w.k, w.k, row_amax, rows, codes, sf, inv);
+    try rows1SkPre(q, s, w, codes, sf, inv, w.scale, out, partials, rows);
+}
+
+/// Pair1Ks2 SwiGLU + bit-exact per-row abs max into `row_amax` (u32[rows]) for 1-pass down quantization (rows > 128).
+pub fn gateUp1PreAmax(q: *const W4a4, d: *const cuda.Driver, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, row_amax: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
+    try d.check(d.api.cuMemsetD32Async(row_amax, 0, rows, s.handle), "cuMemsetD32Async");
+    const rows_t = (rows + 127) / 128;
+    var a: Args = .{};
+    for ([_]u64{ codes, sf, inv, gate.codes, gate.scales }) |v| a.add(v);
+    a.add(gate.scale);
+    a.add(up.codes);
+    a.add(up.scales);
+    a.add(up.scale);
+    a.add(y);
+    for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, W4a4.band) }) |v| a.add(int(v));
+    a.add(row_amax);
+    try w4a4.goDep(q.gemm_swiglu_p1_ks2_amax, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, W4a4.threads2, W4a4.smem_p1_ks2, &a, rows <= 256);
 }
 
 /// y [rows, inter] = swiglu(gate x, up x) on already-quantized one-term rows (drafter W4A4).
