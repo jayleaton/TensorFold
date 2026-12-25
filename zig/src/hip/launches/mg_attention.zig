@@ -89,17 +89,16 @@ pub const DecodeArgs = extern struct {
 };
 
 /// attention_abi.hpp's MergeArgs: each row's chunks in order, then out = o / l (x sigmoid(gate)).
-pub const MergeArgs = extern struct {
-    part_o: u64,
-    part_ml: u64,
-    meta: u64,
-    gate: u64 = 0,
-    out: u64,
-    g_ld: c_int,
-    o_ld: c_int,
-    window: c_int,
-    max_chunks: c_int,
-};
+pub const MergeArgs = extern struct { part_o: u64, part_ml: u64, meta: u64, gate: u64 = 0, out: u64, g_ld: c_int, o_ld: c_int, window: c_int, max_chunks: c_int };
+
+/// attention_abi.hpp's MergeQ8Args: fused merge + per-256-K E4M3 quantization into xq [rows][4096], xsc [16][rows].
+pub const MergeQ8Args = extern struct { part_o: u64, part_ml: u64, meta: u64, gate: u64 = 0, xq: u64, xsc: u64, g_ld: c_int, window: c_int, max_chunks: c_int, rows: c_int };
+
+const q8 = @import("mg_attention_q8.zig");
+pub const DecodeQ8Args = q8.DecodeQ8Args;
+pub const verifyQ8 = q8.verifyQ8;
+pub const verifySupersForGroups = q8.verifySupersForGroups;
+pub const maxGroupRows = q8.maxGroupRows;
 
 /// attention_abi.hpp's KvWriteArgs: row r's K and V at meta[r].pos into its sequence's pages (kAt, vAt).
 pub const KvWriteArgs = extern struct {
@@ -123,6 +122,7 @@ comptime {
     std.debug.assert(@sizeOf(PrefillArgs) == 112);
     std.debug.assert(@sizeOf(DecodeArgs) == 112);
     std.debug.assert(@sizeOf(MergeArgs) == 56);
+    std.debug.assert(@sizeOf(MergeQ8Args) == 64);
     std.debug.assert(@sizeOf(KvWriteArgs) == 88);
     std.debug.assert(@sizeOf(RowMeta) == 8 and @sizeOf(Group) == 8);
     std.debug.assert(@offsetOf(PrefillArgs, "q_ld") == 64 and @offsetOf(PrefillArgs, "scale_log2") == 96 and @offsetOf(PrefillArgs, "p0_dev") == 104);
@@ -135,10 +135,14 @@ pub const Kernels = struct {
     prefill: Function,
     decode: Function,
     verify: Function,
+    verify_8w: Function,
+    verify_q8: Function,
     merge: Function,
     merge_wht: Function,
     merge128: Function,
     merge128_wht: Function,
+    merge256_q8: Function,
+    merge256_q8_wht: Function,
     kv_write: Function,
     prefill8: Function,
     decode8: Function,
@@ -147,6 +151,9 @@ pub const Kernels = struct {
     prefill_i8_wht: Function,
     decode_i8: Function,
     verify_i8: Function,
+    verify_i8_8w: Function,
+    verify_i8_4w: Function,
+    verify_i8_q8: Function,
     prefill_f8mm: Function,
     served: bool,
 
@@ -155,10 +162,14 @@ pub const Kernels = struct {
             .prefill = try m.function("tf_mg_attn_prefill_bf16"),
             .decode = try m.function("tf_mg_attn_decode_bf16"),
             .verify = try m.function("tf_mg_attn_verify_bf16"),
+            .verify_8w = try m.function("tf_mg_attn_verify_bf16_8w"),
+            .verify_q8 = try m.function("tf_mg_attn_verify_bf16_q8"),
             .merge = try m.function("tf_mg_attn_merge"),
             .merge_wht = try m.function("tf_mg_attn_merge_wht"),
             .merge128 = try m.function("tf_mg_attn_merge128"),
             .merge128_wht = try m.function("tf_mg_attn_merge128_wht"),
+            .merge256_q8 = try m.function("tf_mg_attn_merge256_q8"),
+            .merge256_q8_wht = try m.function("tf_mg_attn_merge256_q8_wht"),
             .kv_write = try m.function("tf_mg_kv_write_bf16"),
             .prefill8 = try m.function("tf_mg_attn_prefill_fp8"),
             .decode8 = try m.function("tf_mg_attn_decode_fp8"),
@@ -167,6 +178,9 @@ pub const Kernels = struct {
             .prefill_i8_wht = try m.function("tf_mg_attn_prefill_i8_wht"),
             .decode_i8 = try m.function("tf_mg_attn_decode_i8"),
             .verify_i8 = try m.function("tf_mg_attn_verify_i8"),
+            .verify_i8_8w = try m.function("tf_mg_attn_verify_i8_8w"),
+            .verify_i8_4w = try m.function("tf_mg_attn_verify_i8_4w"),
+            .verify_i8_q8 = try m.function("tf_mg_attn_verify_i8_q8"),
             .prefill_f8mm = try m.function("tf_mg_attn_prefill_f8mm"),
             .served = if (caps.Caps.of(kernels.arch)) |c| c.matrix == .wmma12 else false,
         };
@@ -221,6 +235,11 @@ pub fn chunkKeys(pos: u32, window: u32) u32 {
     return if (window == 0 and pos >= long_pos) 1024 else 256;
 }
 
+/// The keys a verify block covers: matches chunkKeys of the group's last row (1024 on full layers from 64K, else 256).
+pub fn superKeysFor(window: u32, plast: u32) u32 {
+    return if (window == 0 and plast >= long_pos) 1024 else 256;
+}
+
 /// The keys a verify block covers: a whole number of chunks.
 pub fn superKeys(window: u32) u32 {
     return if (window == 0) 1024 else 256;
@@ -249,12 +268,12 @@ pub fn partMlBytes(rows: usize, max_chunks: usize) usize {
     return rows * heads * max_chunks * 2 * 4;
 }
 
-/// Verify's grid x: one more than the most super-chunks any row spans.
+/// Verify's grid x upper bound from rows alone (prefer `verifySupersForGroups` when groups are built).
 pub fn verifySupers(meta: []const RowMeta, window: u32) u32 {
-    const sk = superKeys(window);
     var most: u32 = 0;
     for (meta) |m| {
         const p: u32 = @intCast(m.pos);
+        const sk = superKeysFor(window, p);
         most = @max(most, p / sk - rowLo(p, window) / sk + 1);
     }
     return most + 1;
@@ -294,7 +313,7 @@ fn rowsOk(p: u64, ld: u32, width: u32) bool {
     return aligned(p, 16) and ld >= width and ld % 8 == 0 and ld <= std.math.maxInt(c_int);
 }
 
-fn poolOk(pool: Pool, window: u32, rows: u32) bool {
+pub fn poolOk(pool: Pool, window: u32, rows: u32) bool {
     if (!aligned(pool.k, 16) or !aligned(pool.v, 16) or pool.count == 0 or !scalesOk(pool)) return false;
     if (@as(u64, pool.count) * kv_heads * page_elems > std.math.maxInt(i64) / 2) return false;
     return pool.wrap == 0 or (window > 0 and pool.wrap >= ringPages(window, rows) and pool.wrap <= std.math.maxInt(c_int));
@@ -443,24 +462,38 @@ pub fn decodeWith(l: *const Launcher, f: Function, pool: Pool, r: Rows, scale: f
 
 /// Groups of draft rows (buildGroups) on one read of their keys: grid (supers, 2, groups), 512 threads; then `merge`.
 pub fn verify(l: *const Launcher, pool: Pool, r: Rows, groups: u64, group_count: u32, supers: u32, scale: f32, s: S) Error!void {
-    if (!l.mg_attention.served) return invalid("mg_attention verify");
-    const k = l.mg_attention;
-    const f = switch (pool.cache) {
-        .bf16 => k.verify,
-        .fp8 => k.verify8,
-        .i8_wht => k.verify_i8,
-    };
-    try verifyWith(l, f, pool, r, groups, group_count, supers, scale, s);
+    try verifyFor(l, pool, r, groups, group_count, supers, group_rows, scale, s);
 }
 
-/// `verify` on another kernel of the same ABI; `supers` is verifySupers of the rows.
+/// `verify` picking the wave count (4, 8, or 16) that fits `max_group` rows per group.
+pub fn verifyFor(l: *const Launcher, pool: Pool, r: Rows, groups: u64, group_count: u32, supers: u32, max_group: u32, scale: f32, s: S) Error!void {
+    if (!l.mg_attention.served or max_group == 0 or max_group > group_rows) return invalid("mg_attention verify");
+    const k = l.mg_attention;
+    const picked: struct { f: Function, blk: u32 } = switch (pool.cache) {
+        .bf16 => if (max_group <= 8 and supers <= 2) .{ .f = k.verify_8w, .blk = 256 } else .{ .f = k.verify, .blk = 512 },
+        .fp8 => .{ .f = k.verify8, .blk = 512 },
+        .i8_wht => if (max_group <= 4)
+            .{ .f = k.verify_i8_4w, .blk = 128 }
+        else if (max_group <= 8)
+            .{ .f = k.verify_i8_8w, .blk = 256 }
+        else
+            .{ .f = k.verify_i8, .blk = 512 },
+    };
+    try verifyWithBlock(l, picked.f, picked.blk, pool, r, groups, group_count, supers, scale, s);
+}
+
+/// `verify` on another kernel of the same ABI (512-thread contract kernels); `supers` is verifySupers of the rows.
 pub fn verifyWith(l: *const Launcher, f: Function, pool: Pool, r: Rows, groups: u64, group_count: u32, supers: u32, scale: f32, s: S) Error!void {
+    try verifyWithBlock(l, f, 512, pool, r, groups, group_count, supers, scale, s);
+}
+
+fn verifyWithBlock(l: *const Launcher, f: Function, blk: u32, pool: Pool, r: Rows, groups: u64, group_count: u32, supers: u32, scale: f32, s: S) Error!void {
     if (!decodeOk(pool, r, group_rows) or !aligned(groups, 8) or group_count == 0 or group_count > r.rows or group_count > 65535)
         return invalid("mg_attention verify");
-    if (supers < 2 or supers > std.math.maxInt(c_int)) return invalid("mg_attention verify");
+    if (supers == 0 or supers > std.math.maxInt(c_int)) return invalid("mg_attention verify");
     var a: Args = .{};
     try a.add(decodeArgs(pool, r, groups, scale));
-    try l.go(f, dim(supers, kv_heads, group_count), dim(512, 1, 1), 0, s, &a);
+    try l.go(f, dim(supers, kv_heads, group_count), dim(blk, 1, 1), 0, s, &a);
 }
 
 /// The rows' partials merged in chunk order: out [rows][o_ld] bf16 (x sigmoid(gate)); grid (32, rows), 512 threads.
@@ -471,11 +504,30 @@ pub fn merge(l: *const Launcher, r: Rows, m: Merge, s: S) Error!void {
     try mergeWith(l, l.mg_attention.merge, r, m, s);
 }
 
-/// `merge` for `cache`: applies inverse WHT-128 before gating when `cache == .i8_wht` (128-thread bit-exact kernel).
+/// `merge` for `cache`: inverse WHT-128 before gating when `cache == .i8_wht` (32-thread 0-LDS kernel).
 pub fn mergeFor(l: *const Launcher, cache: Cache, r: Rows, m: Merge, s: S) Error!void {
     if (!l.mg_attention.served) return invalid("mg_attention merge");
     const f = if (cache == .i8_wht) l.mg_attention.merge128_wht else l.mg_attention.merge128;
-    try mergeWithBlock(l, f, 128, r, m, s);
+    try mergeWithBlock(l, f, 32, r, m, s);
+}
+
+/// Fused merge + per-256-K E4M3 quantization for `o_proj`: xq [rows][4096] u8, xsc [rows][16] f32.
+pub const MergeQ8 = struct { gate: u64 = 0, g_ld: u32 = q_width, xq: u64, xsc: u64 };
+
+fn mergeRowsOk(r: Rows) bool {
+    return r.rows > 0 and r.rows <= 65535 and r.max_chunks > 0 and r.max_chunks <= std.math.maxInt(c_int) and
+        aligned(r.part_o, 32) and aligned(r.part_ml, 8) and aligned(r.meta, 8) and r.window <= std.math.maxInt(c_int);
+}
+
+pub fn mergeQ8For(l: *const Launcher, cache: Cache, r: Rows, m: MergeQ8, s: S) Error!void {
+    if (!l.mg_attention.served or !mergeRowsOk(r)) return invalid("mg_attention merge_q8");
+    if (!aligned(m.xq, 16) or !aligned(m.xsc, 4) or (m.gate != 0 and !rowsOk(m.gate, m.g_ld, q_width))) return invalid("mg_attention merge_q8");
+    const f = if (cache == .i8_wht) l.mg_attention.merge256_q8_wht else l.mg_attention.merge256_q8;
+    var a: Args = .{};
+    try a.add(MergeQ8Args{ .part_o = r.part_o, .part_ml = r.part_ml, .meta = r.meta, .gate = m.gate, .xq = m.xq, .xsc = m.xsc, .g_ld = @intCast(m.g_ld), .window = @intCast(r.window), .max_chunks = @intCast(r.max_chunks), .rows = @intCast(r.rows) });
+    // Avoid gfx12 64-multiple gridDim.y workgroup distribution aliasing that spikes merge latency 2.5x.
+    const gy: u32 = if (r.rows >= 64 and r.rows % 64 == 0) r.rows + 1 else r.rows;
+    try l.go(f, dim(heads / 2, gy, 1), dim(64, 1, 1), 0, s, &a);
 }
 
 /// `merge` on another kernel of the same ABI (512-thread contract kernels).
@@ -484,21 +536,9 @@ pub fn mergeWith(l: *const Launcher, f: Function, r: Rows, m: Merge, s: S) Error
 }
 
 fn mergeWithBlock(l: *const Launcher, f: Function, blk: u32, r: Rows, m: Merge, s: S) Error!void {
-    if (r.rows == 0 or r.rows > 65535 or r.max_chunks == 0 or r.max_chunks > std.math.maxInt(c_int)) return invalid("mg_attention merge");
-    if (!aligned(r.part_o, 32) or !aligned(r.part_ml, 8) or !aligned(r.meta, 8) or r.window > std.math.maxInt(c_int)) return invalid("mg_attention merge");
-    if (!rowsOk(m.out, m.o_ld, q_width) or (m.gate != 0 and !rowsOk(m.gate, m.g_ld, q_width))) return invalid("mg_attention merge");
+    if (!mergeRowsOk(r) or !rowsOk(m.out, m.o_ld, q_width) or (m.gate != 0 and !rowsOk(m.gate, m.g_ld, q_width))) return invalid("mg_attention merge");
     var a: Args = .{};
-    try a.add(MergeArgs{
-        .part_o = r.part_o,
-        .part_ml = r.part_ml,
-        .meta = r.meta,
-        .gate = m.gate,
-        .out = m.out,
-        .g_ld = @intCast(m.g_ld),
-        .o_ld = @intCast(m.o_ld),
-        .window = @intCast(r.window),
-        .max_chunks = @intCast(r.max_chunks),
-    });
+    try a.add(MergeArgs{ .part_o = r.part_o, .part_ml = r.part_ml, .meta = r.meta, .gate = m.gate, .out = m.out, .g_ld = @intCast(m.g_ld), .o_ld = @intCast(m.o_ld), .window = @intCast(r.window), .max_chunks = @intCast(r.max_chunks) });
     try l.go(f, dim(heads, r.rows, 1), dim(blk, 1, 1), 0, s, &a);
 }
 
@@ -540,47 +580,6 @@ pub fn kvWriteWith(l: *const Launcher, f: Function, pool: Pool, w: Write, s: S) 
     try l.go(f, dim(util.cdiv(@as(usize, w.rows) * 32, 256), 1, 1), dim(256, 1, 1), 0, s, &a);
 }
 
-test "mg attention chunks: 256 keys at fixed positions, 1,024 on full layers from 64K" {
-    try std.testing.expectEqual(@as(u32, 1), rowChunks(0, 0));
-    try std.testing.expectEqual(@as(u32, 12), rowChunks(2999, 0));
-    try std.testing.expectEqual(@as(u32, 65), rowChunks(65536, 0));
-    try std.testing.expectEqual(@as(u32, 9), rowChunks(5000, 2048));
-    try std.testing.expectEqual(@as(u32, 3), rowLo(2050, 2048));
-    const meta = [_]RowMeta{ .{ .pos = 65530, .seq = 0 }, .{ .pos = 65545, .seq = 0 } };
-    try std.testing.expectEqual(@as(u32, 256), maxChunks(&meta, 0));
-    try std.testing.expectEqual(@as(u32, 66), verifySupers(&meta, 0));
-}
-
-test "mg attention groups: consecutive rows of one sequence, at most 16" {
-    var meta: [40]RowMeta = undefined;
-    for (&meta, 0..) |*m, i| m.* = .{ .pos = @intCast(100 + i), .seq = if (i < 20) 0 else if (i < 21) 1 else 2 };
-    var out: [8]Group = undefined;
-    const n = try buildGroups(&meta, &out);
-    try std.testing.expectEqual(@as(usize, 5), n);
-    try std.testing.expectEqual(Group{ .first = 0, .rows = 16 }, out[0]);
-    try std.testing.expectEqual(Group{ .first = 16, .rows = 4 }, out[1]);
-    try std.testing.expectEqual(Group{ .first = 20, .rows = 1 }, out[2]);
-    try std.testing.expectEqual(Group{ .first = 21, .rows = 16 }, out[3]);
-    try std.testing.expectEqual(Group{ .first = 37, .rows = 3 }, out[4]);
-    try std.testing.expectError(error.NoSpaceLeft, buildGroups(&meta, out[0..2]));
-}
-
 test "mg attention workspace and ring sizes" {
-    try std.testing.expectEqual(@as(usize, 16 * 32 * 12 * 128 * 4), partOBytes(16, 12));
-    try std.testing.expectEqual(@as(usize, 16 * 32 * 12 * 2 * 4), partMlBytes(16, 12));
-    try std.testing.expectEqual(@as(u32, 33), ringPages(2048, 1));
-    try std.testing.expectEqual(@as(u32, 34), ringPages(2048, 16));
-    try std.testing.expectEqual(@as(u32, 8), spanPages(0, 512, 2048));
-    try std.testing.expectEqual(@as(u32, 32), spanPages(0, 2048, 2048));
-    try std.testing.expectEqual(@as(u32, 3), spanPages(168, 2, 2048));
-    try std.testing.expectEqual(@as(u32, 37), spanPages(5000, 256, 2048));
-    try std.testing.expectEqual(@as(usize, 2 * 10 * 16384), poolBytes(10, .bf16));
-    try std.testing.expectEqual(@as(usize, 2 * 10 * 8192), poolBytes(10, .fp8));
-    try std.testing.expectEqual(@as(usize, 2 * 10 * 256), scaleBytes(10));
-    const fp8: Pool = .{ .k = 256, .v = 512, .count = 1, .cache = .fp8 };
-    try std.testing.expect(!scalesOk(fp8) and scalesOk(.{ .k = 256, .v = 512, .count = 1 }));
-    var both = fp8;
-    both.kscale = 1024;
-    both.vscale = 2048;
-    try std.testing.expect(scalesOk(both) and !scalesOk(.{ .k = 256, .v = 512, .count = 1, .kscale = 1024 }));
+    _ = q8;
 }

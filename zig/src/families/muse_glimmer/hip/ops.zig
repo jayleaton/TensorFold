@@ -49,7 +49,7 @@ pub const QkKvArgs = extern struct {
     table_ld: c_int,
     wrap: c_int,
     count: u32,
-    pad: c_int = 0,
+    rows: c_int = 0,
 };
 
 /// tf_mg_qk_kv_i8_wht's launch argument (text.hip QkKvI8Args).
@@ -70,7 +70,7 @@ pub const QkKvI8Args = extern struct {
     table_ld: c_int,
     wrap: c_int,
     count: u32,
-    pad: c_int = 0,
+    rows: c_int = 0,
 };
 
 /// tf_mg_nv4_tail_r*'s second argument (text.hip TailArgs).
@@ -78,10 +78,22 @@ pub const TailArgs = extern struct { h: u64, pw: u64, nw: u64, x: u64, ticket: u
 /// The row width text.hip's tail keeps in registers (kHidden); its grid, 52 workgroups, stays resident.
 pub const tail_width: usize = 6656;
 
+/// tf_mg_snap_copy's batch argument (text.hip SnapCopyItem / SnapCopyBatch).
+pub const snap_copy_max: usize = 120;
+pub const SnapCopyItem = extern struct { dev: u64 = 0, off: u32 = 0, len: u32 = 0 };
+pub const SnapCopyBatch = extern struct {
+    count: c_int = 0,
+    way: c_int = 0,
+    items: [snap_copy_max]SnapCopyItem = @splat(.{}),
+};
+
 comptime {
     std.debug.assert(@sizeOf(QkKvArgs) == 96);
     std.debug.assert(@sizeOf(QkKvI8Args) == 112);
     std.debug.assert(@sizeOf(TailArgs) == 48);
+    std.debug.assert(@sizeOf(SnapCopyItem) == 16);
+    std.debug.assert(@sizeOf(SnapCopyBatch) == 8 + snap_copy_max * 16);
+    std.debug.assert(@sizeOf(u64) + @sizeOf(SnapCopyBatch) <= hip.launch.Args.max_bytes);
 }
 
 pub const Ops = struct {
@@ -99,6 +111,7 @@ pub const Ops = struct {
     qk_kv_i8_wht_fn: Function,
     qk_kv_i8_wht_row_fn: Function,
     softcap_fn: Function,
+    snap_copy_fn: Function,
     /// tf_mg_nv4_tail_r16 and _r32: the NVFP4 projection with tf_mg_post_add_rms inside.
     tail_fns: [2]Function,
     gfx12: bool,
@@ -124,6 +137,7 @@ pub const Ops = struct {
             .qk_kv_i8_wht_fn = try module.function("tf_mg_qk_kv_i8_wht"),
             .qk_kv_i8_wht_row_fn = try module.function("tf_mg_qk_kv_i8_wht_row"),
             .softcap_fn = try module.function("tf_mg_softcap"),
+            .snap_copy_fn = try module.function("tf_mg_snap_copy"),
             .tail_fns = .{ try module.function("tf_mg_nv4_tail_r16"), try module.function("tf_mg_nv4_tail_r32") },
             .gfx12 = std.mem.startsWith(u8, arch, "gfx12"),
         };
@@ -191,19 +205,23 @@ pub const Ops = struct {
     /// `qk` with the normed k rows and the v rows written into the bf16 KV pages (tf_mg_kv_write_bf16's layout).
     pub fn qkKv(o: *const Ops, s: Stream, a: QkKvArgs, rows: usize) !void {
         if (rows == 0 or a.count == 0 or a.table_ld <= 0 or a.meta % 8 != 0 or a.tables % 4 != 0) return error.Invalid;
+        var args = a;
+        args.rows = @intCast(rows);
         if (o.gfx12 and rows >= 64) {
-            return go(o.qk_kv_row_fn, s, .{ .x = @intCast(rows) }, threads, .{a});
+            return go(o.qk_kv_row_fn, s, .{ .x = @intCast(rows) }, threads, .{args});
         }
-        try go(o.qk_kv_fn, s, .{ .x = @intCast(rows), .y = q_heads + kv_heads }, head_dim, .{a});
+        try go(o.qk_kv_fn, s, .{ .x = @intCast((rows * (q_heads + kv_heads) + 3) / 4) }, head_dim, .{args});
     }
 
     /// `qk` with WHT-128 and symmetric INT8 K/V + per-key f32 scales written into the KV pages.
     pub fn qkKvI8Wht(o: *const Ops, s: Stream, a: QkKvI8Args, rows: usize) !void {
         if (rows == 0 or a.count == 0 or a.table_ld <= 0 or a.meta % 8 != 0 or a.tables % 4 != 0 or a.kscale == 0 or a.vscale == 0) return error.Invalid;
+        var args = a;
+        args.rows = @intCast(rows);
         if (o.gfx12 and rows >= 64) {
-            return go(o.qk_kv_i8_wht_row_fn, s, .{ .x = @intCast(rows) }, threads, .{a});
+            return go(o.qk_kv_i8_wht_row_fn, s, .{ .x = @intCast(rows) }, threads, .{args});
         }
-        try go(o.qk_kv_i8_wht_fn, s, .{ .x = @intCast(rows), .y = q_heads + kv_heads }, head_dim, .{a});
+        try go(o.qk_kv_i8_wht_fn, s, .{ .x = @intCast((rows * (q_heads + kv_heads) + 3) / 4) }, head_dim, .{args});
     }
 
     /// out = x . W^T for `part` (bf16, n = ldo = tail_width), then postAddRms on its rows, in one launch.
@@ -221,4 +239,16 @@ pub const Ops = struct {
     pub fn softcap(o: *const Ops, s: Stream, x: u64, n: usize, cap: f32) !void {
         try go(o.softcap_fn, s, .{ .x = try count(n) }, threads, .{ x, @as(i64, @intCast(n)), cap });
     }
+
+    /// Batched scatter (`b.way == 0`) or gather (`b.way == 1`) between a staging buffer and KV pool slices.
+    pub fn snapCopy(o: *const Ops, s: Stream, stage: u64, b: SnapCopyBatch) !void {
+        if (b.count <= 0 or b.count > snap_copy_max) return error.Invalid;
+        try go(o.snap_copy_fn, s, .{ .x = @intCast(b.count) }, threads, .{ stage, b });
+    }
 };
+
+test "muse_glimmer hip ops: SnapCopyBatch fits in hip.launch.Args" {
+    var a: hip.launch.Args = .{};
+    try a.add(@as(u64, 0));
+    try a.add(SnapCopyBatch{});
+}

@@ -89,8 +89,9 @@ pub const Draft = struct {
     layout: frame.Layout,
     scalars: hip.HostBuffer,
     scalars_dev: hip.DeviceBuffer,
-    /// An absorb's positions went up and the stream has not been waited on since.
+    /// An absorb's positions went up and the stream has not been waited on since; ring of upload slots.
     queued: bool = false,
+    absorb_ring: absorbs.Ring = .{},
     /// One zero tap row: what the warmups absorb.
     blank: hip.DeviceBuffer,
     /// A frame's downloads widened: top logits and selector rows.
@@ -114,6 +115,7 @@ pub const Draft = struct {
     times: Times = .{},
     shortlist_on: bool = false,
     graphs: frame.Graphs = undefined,
+    select_pool: select_pool.Pool = .{},
 
     /// Effective tree node budget for `target_nodes`, strictly validating TF_NO_TREES and TF_DRAFT_NODES.
     pub fn treeNodesFor(target_nodes: usize) !usize {
@@ -194,7 +196,7 @@ pub const Draft = struct {
             owned.ctx.clear();
             const t0 = std.Io.Clock.awake.now(io);
             try absorbs.run(d, &.{d.blankRow(&owned.ctx)});
-            try d.t.stream.synchronize();
+            try d.syncClear();
             abs_best = @min(abs_best, ms(io, t0));
         }
         d.absorb_ms = abs_best;
@@ -205,6 +207,7 @@ pub const Draft = struct {
     }
 
     pub fn deinit(d: *Draft) void {
+        d.select_pool.deinit(d.io);
         d.t.stream.synchronize() catch {};
         if (d.times.holds > 0) std.log.info(
             "dflash2 hip: holds={d} narrow={d} wide={d} widened={d} graphs captured={d} replayed={d} rounds={d}",
@@ -243,7 +246,7 @@ pub const Draft = struct {
         var o = d.t.ops(&arena);
         o.stream = hip.counting;
         const fake = arena.base;
-        try frame.absorb(o, d.net(), &.{.{ .taps = fake, .tap_rows = 1, .start = 0, .rows = null, .n = absorbs.most_rows, .put = 0, .ring = fake }}, fake);
+        try frame.absorb(o, d.net(), &.{.{ .taps = fake, .tap_rows = 1, .start = 0, .rows = null, .n = absorbs.limit(d.frame_streams, d.c.block), .put = 0, .ring = fake }}, fake);
         const most = arena.peak;
         arena.reset();
         _ = try frame.forward(o, d.net(), d.layout, fake, d.frame_streams, d.c.block, false);
@@ -373,14 +376,8 @@ pub const Draft = struct {
         const shape: context.Shape = .{ .block = block, .vocab = c.vocab, .mask = c.mask, .max_depth = @max(block - 1, d.tree_nodes) };
         try context.stage(shape, items, contexts, @alignCast(ids), @alignCast(pos), @alignCast(segs));
         const s = d.t.stream.handle;
-        try hip.raw.upload(d.scalars_dev, l.ids, st[l.ids..][0 .. 4 * B], s);
-        try hip.raw.upload(d.scalars_dev, l.pos, st[l.pos..][0 .. 4 * B], s);
-        if (c.causal) {
-            const mask = std.mem.bytesAsSlice(u32, st[l.mask..][0 .. 4 * B]);
-            try context.causalMask(block, @alignCast(mask));
-            try hip.raw.upload(d.scalars_dev, l.mask, st[l.mask..][0 .. 4 * B], s);
-        }
-        try hip.raw.upload(d.scalars_dev, l.segs, st[l.segs..][0 .. @sizeOf(context.Segment) * items.len], s);
+        if (c.causal) try context.causalMask(block, @alignCast(std.mem.bytesAsSlice(u32, st[l.mask..][0 .. 4 * B])));
+        try hip.raw.upload(d.scalars_dev, l.ids, st[l.ids .. l.segs + @sizeOf(context.Segment) * items.len], s);
         d.queued = true;
         const narrow = d.isNarrow(contexts);
         if (narrow) d.times.narrow_frames += 1 else d.times.wide_frames += 1;
@@ -396,40 +393,41 @@ pub const Draft = struct {
             .narrow = narrow,
         });
         const rows = items.len * (block - 1);
-        try d.fetch(l.top_ids, out.top_ids, 4 * rows * c.topk);
-        try d.fetch(l.top_vals, out.top_vals, 2 * rows * c.topk);
-        try d.fetch(l.hp, out.hp, 2 * rows * c.rank);
+        const ol = frame.OutLayout.of(rows, c.topk, c.rank);
+        const packed_fetch = out.packed_bytes == ol.total and l.top_ids + ol.total <= st.len;
+        const ids_off = l.top_ids;
+        const vals_off = if (packed_fetch) l.top_ids + ol.top_vals else l.top_vals;
+        const hp_off = if (packed_fetch) l.top_ids + ol.hp else l.hp;
+        if (packed_fetch) {
+            try d.fetch(l.top_ids, out.top_ids, out.packed_bytes);
+        } else {
+            try d.fetch(l.top_ids, out.top_ids, 4 * rows * c.topk);
+            try d.fetch(l.top_vals, out.top_vals, 2 * rows * c.topk);
+            try d.fetch(l.hp, out.hp, 2 * rows * c.rank);
+        }
+        try d.syncClear();
+        try d.select_pool.run(d.io, .{
+            .act = d.t.act,
+            .topk = c.topk,
+            .rank = c.rank,
+            .tree_nodes = d.tree_nodes,
+            .predecessor = d.w.predecessor,
+            .successor = d.w.successor,
+            .logits = d.logits,
+            .projected = d.projected,
+            .items = items,
+            .contexts = contexts,
+            .top_ids = std.mem.bytesAsSlice(u32, st[ids_off..][0 .. 4 * rows * c.topk]),
+            .top_vals_raw = std.mem.bytesAsSlice(u16, st[vals_off..][0 .. 2 * rows * c.topk]),
+            .hp_raw = std.mem.bytesAsSlice(u16, st[hp_off..][0 .. 2 * rows * c.rank]),
+            .per = block - 1,
+        });
+    }
+
+    fn syncClear(d: *Draft) !void {
         try d.t.stream.synchronize();
         d.queued = false;
-        const top_ids = std.mem.bytesAsSlice(u32, st[l.top_ids..][0 .. 4 * rows * c.topk]);
-        const act = d.t.act;
-        widen(act, std.mem.bytesAsSlice(u16, st[l.top_vals..][0 .. 2 * rows * c.topk]), d.logits[0 .. rows * c.topk]);
-        widen(act, std.mem.bytesAsSlice(u16, st[l.hp..][0 .. 2 * rows * c.rank]), d.projected[0 .. rows * c.rank]);
-        const per = block - 1;
-        for (items, contexts, 0..) |it, ctx, i| {
-            const cand: select.Candidates = .{
-                .apart = .{
-                    .ids = @alignCast(top_ids[i * per * c.topk ..][0 .. per * c.topk]),
-                    .logits = d.logits[i * per * c.topk ..][0 .. per * c.topk],
-                    .projected = d.projected[i * per * c.rank ..][0 .. per * c.rank],
-                },
-                .topk = c.topk,
-                .rank = c.rank,
-                .predecessor = d.w.predecessor,
-                .successor = d.w.successor,
-                .sampling = it.sampling,
-                .position = it.position,
-            };
-            if (d.tree_nodes > 0) {
-                const limit = if (it.depth == 0) 0 else d.tree_nodes;
-                ctx.grown = if (limit > 0) try select.grow(context.most_held + 1, cand, it.pending, per, limit, &ctx.held, &ctx.parents, &ctx.own) else 0;
-                ctx.held_n = ctx.grown;
-            } else {
-                try select.chainProbs(cand, it.pending, ctx.held[0..per], ctx.probs[0..per]);
-                ctx.held_n = @min(it.depth, per);
-                ctx.greedy = it.sampling == null;
-            }
-        }
+        d.absorb_ring.queued = 0;
     }
 
     /// `n` device bytes at `src` into the pinned scalars at `at`, queued on the stream.
@@ -509,7 +507,7 @@ pub const Draft = struct {
             rows[n] = .{ .ctx = &o.ctx, .taps = it.features.buffer, .tap_rows = d.t.taps.rows, .start = start, .n = if (it.rows) |rs| rs.len else it.features.rows, .rows = it.rows };
             n += 1;
             const was_widened = o.ctx.widen.widened;
-            o.ctx.widen.observeSlice(it.follow);
+            if (shortlist.specFor(d.c.vocab)) |spec| o.ctx.widen.observeSliceFor(spec, it.follow);
             if (!was_widened and o.ctx.widen.widened) d.times.widened_streams += 1;
         }
         try absorbs.run(d, rows[0..n]);
@@ -580,6 +578,7 @@ pub const Draft = struct {
     }
 };
 
+const select_pool = @import("select_pool.zig");
 const util = @import("util.zig");
 pub const absorbStart = util.absorbStart;
 const hold_counts = util.hold_counts;

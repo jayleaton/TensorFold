@@ -31,7 +31,29 @@ pub const Scratch = struct {
     pos: u64,
     slot: u64,
     meta: u64,
+    rmeta: u64,
     groups: u64,
+
+    /// Contiguous decode/verify metadata offsets (round_rows=256 -> every section 1024-byte aligned).
+    pub const round_meta_pos: usize = round_rows * 4;
+    pub const round_meta_slot: usize = round_rows * 8;
+    pub const round_meta_rows: usize = round_rows * 12;
+    pub const round_meta_groups: usize = round_rows * 20;
+    pub const round_meta_bytes: usize = round_meta_groups + round_rows * @sizeOf(attn.Group);
+
+    pub const MetaAddrs = struct { ids: u64, pos: u64, slot: u64, meta: u64, groups: u64 };
+
+    /// Active metadata device addresses: contiguous `rmeta` block for decode/verify, chunk-sized arrays for prompts.
+    pub fn metaAddrs(s: Scratch, prompt: bool) MetaAddrs {
+        if (prompt) return .{ .ids = s.ids, .pos = s.pos, .slot = s.slot, .meta = s.meta, .groups = s.groups };
+        return .{
+            .ids = s.rmeta,
+            .pos = s.rmeta + round_meta_pos,
+            .slot = s.rmeta + round_meta_slot,
+            .meta = s.rmeta + round_meta_rows,
+            .groups = s.rmeta + round_meta_groups,
+        };
+    }
 
     pub fn bytes(chunk: usize, window: usize) usize {
         return plan(chunk, window, null) catch unreachable;
@@ -45,6 +67,19 @@ pub const Scratch = struct {
     /// Rows times chunk stride the partials hold: a whole round to 128 chunks a row; past that, rounds split by rows.
     pub fn units(window: usize) usize {
         return @min(round_rows * chunks(window), @max(group_units * chunks(window), round_rows * 128));
+    }
+
+    /// Quantized E4M3 activation + scale pair in device scratch.
+    pub const Q8 = struct { xq: u64, xsc: u64 };
+
+    /// Prompt-chunk E4M3 activation + scales for hidden and o_proj, aliased into `x` (dead during o_proj).
+    pub fn promptHiddenQ8(s: Scratch, chunk: usize) Q8 {
+        return .{ .xq = s.x, .xsc = s.x + std.mem.alignForward(usize, chunk * c.hidden, 256) };
+    }
+
+    /// Prompt-chunk E4M3 activation + BLK256 scales for mlp_down, aliased into contiguous dead `q..v` buffers.
+    pub fn promptMlpQ8(s: Scratch, chunk: usize) Q8 {
+        return .{ .xq = s.q, .xsc = s.q + std.mem.alignForward(usize, chunk * c.intermediate, 256) };
     }
 
     pub fn plan(chunk: usize, window: usize, out: ?*Scratch) !usize {
@@ -69,7 +104,7 @@ pub const Scratch = struct {
             Take.f(&at, r * c.kv_width * 2),
             Take.f(&at, r * c.intermediate * 2),
             Take.f(&at, round_rows * c.intermediate),
-            Take.f(&at, round_rows * @sizeOf(f32)),
+            Take.f(&at, round_rows * (c.intermediate / 256) * @sizeOf(f32)),
             Take.f(&at, attn.partOBytes(units(window), 1)),
             Take.f(&at, attn.partMlBytes(units(window), 1)),
             Take.f(&at, round_rows * c.vocab * 2),
@@ -77,7 +112,7 @@ pub const Scratch = struct {
             Take.f(&at, r * 4),
             Take.f(&at, r * 4),
             Take.f(&at, r * @sizeOf(attn.RowMeta)),
-            Take.f(&at, round_rows * @sizeOf(attn.Group)),
+            Take.f(&at, round_meta_bytes),
         };
         if (out) |s| {
             const b = s.buffer.base();
@@ -100,7 +135,8 @@ pub const Scratch = struct {
             s.pos = b + offs[16];
             s.slot = b + offs[17];
             s.meta = b + offs[18];
-            s.groups = b + offs[19];
+            s.rmeta = b + offs[19];
+            s.groups = s.rmeta + round_meta_groups;
         }
         return at;
     }
@@ -109,9 +145,10 @@ pub const Scratch = struct {
 /// A verify or decode round's plan: its verify groups and, per layer kind (ring, full), the chunk stride and blocks.
 pub const Round = struct {
     groups: u32 = 0,
+    max_group: u32 = attn.group_rows,
     verify: bool = false,
     chunks: [2]u32 = .{ 1, 1 },
-    supers: [2]u32 = .{ 2, 2 },
+    supers: [2]u32 = .{ 1, 1 },
     /// Past the partials: the rows run as `parts[0..subs]` (not graphed); each part's groups' first rows are its own.
     split: bool = false,
     subs: usize = 0,
@@ -119,7 +156,7 @@ pub const Round = struct {
 };
 
 /// Rows [r0, r1) and verify groups [g0, g1) of a round, with their chunk strides and verify blocks per layer kind.
-pub const Part = struct { r0: u32, r1: u32, g0: u32, g1: u32, chunks: [2]u32, supers: [2]u32 };
+pub const Part = struct { r0: u32, r1: u32, g0: u32, g1: u32, max_group: u32, chunks: [2]u32, supers: [2]u32 };
 
 /// Rows a verify group holds at most: a part keeps whole groups, so the partials hold at least one at any window.
 const group_units = 32;
@@ -135,6 +172,18 @@ pub fn plans(meta: []const attn.RowMeta) struct { [2]u32, [2]u32 } {
     return .{ chunks, supers };
 }
 
+/// Exact chunk strides, verify super-blocks, and max group size for `groups` (each `first` relative to `meta`).
+pub fn plansFor(meta: []const attn.RowMeta, groups: []const attn.Group) struct { [2]u32, [2]u32, u32 } {
+    var chunks: [2]u32 = undefined;
+    var supers: [2]u32 = undefined;
+    inline for (.{ kv.Kind.ring, kv.Kind.full }, 0..) |kind, i| {
+        const w = kv.windowOf(kind);
+        chunks[i] = attn.maxChunks(meta, w);
+        supers[i] = attn.verifySupersForGroups(meta, groups, w);
+    }
+    return .{ chunks, supers, attn.maxGroupRows(groups) };
+}
+
 /// Whole groups into parts whose rows times chunk stride fit `units`; each group's first row made its part's own.
 pub fn splitRound(meta: []const attn.RowMeta, groups: []attn.Group, units: usize, out: []Part) !usize {
     var n: usize = 0;
@@ -148,11 +197,11 @@ pub fn splitRound(meta: []const attn.RowMeta, groups: []attn.Group, units: usize
             if ((r1 - r0) * @max(ch[0], ch[1]) > units) break;
         }
         const r1: usize = @intCast(groups[g1 - 1].first + groups[g1 - 1].rows);
-        const ch, const sup = plans(meta[r0..r1]);
-        if ((r1 - r0) * @max(ch[0], ch[1]) > units) return error.Invalid;
         for (groups[g0..g1]) |*g| g.first -= @intCast(r0);
+        const ch, const sup, const mg = plansFor(meta[r0..r1], groups[g0..g1]);
+        if ((r1 - r0) * @max(ch[0], ch[1]) > units) return error.Invalid;
         if (n == out.len) return error.Invalid;
-        out[n] = .{ .r0 = @intCast(r0), .r1 = @intCast(r1), .g0 = @intCast(g0), .g1 = @intCast(g1), .chunks = ch, .supers = sup };
+        out[n] = .{ .r0 = @intCast(r0), .r1 = @intCast(r1), .g0 = @intCast(g0), .g1 = @intCast(g1), .max_group = mg, .chunks = ch, .supers = sup };
         n += 1;
         g0 = g1;
     }
@@ -188,6 +237,15 @@ test "muse_glimmer hip plan: scratch planning grows with the chunk" {
     // the partials stop at a long window's rows times chunks: a round past them runs in row parts
     try std.testing.expect(Scratch.bytes(2048, 1 << 20) >= Scratch.bytes(2048, 32768));
     try std.testing.expectEqual(@as(usize, 512 << 20), attn.partOBytes(Scratch.units(1 << 20), 1));
+    // prompt FP8 Q8 scratch aliases stay strictly inside `x` and `[q, act)` for every chunk size
+    for ([_]usize{ round_rows, 1024, 2048, 4096 }) |chunk| {
+        const x_bytes = chunk * c.hidden * 2;
+        const hq_need = std.mem.alignForward(usize, chunk * c.hidden, 256) + chunk * (c.q_width / 256) * @sizeOf(f32);
+        try std.testing.expect(hq_need <= x_bytes);
+        const qv_bytes = chunk * (4 * c.q_width + 2 * c.kv_width) * 2;
+        const mq_need = std.mem.alignForward(usize, chunk * c.intermediate, 256) + chunk * (c.intermediate / 256) * @sizeOf(f32);
+        try std.testing.expect(mq_need <= qv_bytes);
+    }
 }
 
 /// Most shared global pages: page ids stay well inside the kernels' 32-bit page arithmetic.

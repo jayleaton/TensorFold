@@ -78,7 +78,12 @@ fn addPass(e: *Engine, many: *const fn (ptr: *anyopaque, ss: []const *Stream) an
 pub fn batchable(e: *const Engine, s: *const Stream) bool {
     const n = e.backend.vtable.many_rows;
     const limit = if (e.live.items.len > 0) @min(n, 512) else n;
-    return limit > 0 and s.prompt_len <= limit and s.images.len == 0 and s.reuse.saved == null;
+    if (limit == 0 or s.images.len != 0) return false;
+    if (s.reuse.saved != null) {
+        if (!e.backend.vtable.many_resumed or s.reuse.at == 0 or s.reuse.at >= s.prompt_len) return false;
+        return s.prompt_len - s.reuse.at <= limit;
+    }
+    return s.prompt_len <= limit;
 }
 
 fn addEach(e: *Engine, ss: []const *Stream, errs: []?anyerror, done: []bool) void {
@@ -198,4 +203,28 @@ pub fn fillStreamCommitted(e: *Engine, s: *Stream, first: bool, hook: ?be.Commit
     if (!done) return false;
     try openedCommitted(e, s, .rule, hook);
     return true;
+}
+
+test "batchable: resumed prompts batch only when many_resumed is true and uncached rows fit" {
+    const a = std.testing.allocator;
+    var cfg = try @import("config.zig").Config.init(a, .{ .exact_width = 8 }, 8, 0);
+    defer cfg.deinit(a);
+    var fake: @import("fake.zig").Fake = .{ .gpa = a };
+    defer fake.deinit();
+    var table = fake.batchedSteps().vtable.*;
+    table.many_rows = 4;
+    var clock: @import("fake.zig").FixedClock = .{};
+    var e = Engine.init(a, &cfg, .{ .ptr = &fake, .vtable = &table }, clock.clock());
+    defer e.deinit();
+    var s = try Stream.init(a, .{ .id = "resumed", .prompt = &.{ 1, 2, 3, 4, 5, 6 }, .max_new = 4 });
+    defer s.deinit(a);
+    var dummy: u8 = 0;
+    s.reuse = .{ .saved = &dummy, .at = 4 };
+    try std.testing.expect(!batchable(&e, &s));
+    table.many_resumed = true;
+    try std.testing.expect(batchable(&e, &s)); // 6 - 4 = 2 <= 4
+    s.reuse.at = 1;
+    try std.testing.expect(!batchable(&e, &s)); // 6 - 1 = 5 > 4
+    s.reuse.at = 6;
+    try std.testing.expect(!batchable(&e, &s)); // at == prompt_len
 }

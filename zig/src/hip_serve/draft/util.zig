@@ -41,5 +41,18 @@ pub fn fixedStepMs(block_ms: f64, nodes: usize) f64 {
 
 /// 16-bit patterns of `kind` as f32.
 pub fn widen(kind: hip.ops.Kind, in: []align(1) const u16, out: []f32) void {
-    for (in, out) |h, *o| o.* = if (kind == .f16) @floatCast(@as(f16, @bitCast(h))) else @bitCast(@as(u32, h) << 16);
+    if (kind == .f16) {
+        for (in, out) |h, *o| o.* = @floatCast(@as(f16, @bitCast(h)));
+        return;
+    }
+    const V = 16;
+    var i: usize = 0;
+    while (i + V <= in.len) : (i += V) {
+        const hv: @Vector(V, u16) = in[i..][0..V].*;
+        const uv: @Vector(V, u32) = @as(@Vector(V, u32), hv) << @splat(16);
+        out[i..][0..V].* = @bitCast(uv);
+    }
+    while (i < in.len) : (i += 1) {
+        out[i] = @bitCast(@as(u32, in[i]) << 16);
+    }
 }

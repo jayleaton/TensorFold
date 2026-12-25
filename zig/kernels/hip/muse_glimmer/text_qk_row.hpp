@@ -4,28 +4,6 @@
 #if TF_DEVICE_WMMA_GFX12
 namespace {
 
-// In-wave32 orthonormal 128-point Sylvester WHT (4 dims per lane: lane, +32, +64, +96); bit-exact with fwht128.
-__device__ __forceinline__ void fwht128_w32(float& x0, float& x1, float& x2, float& x3, int lane) {
-#pragma unroll
-    for (int step = 1; step < 32; step <<= 1) {
-        const float y0 = __shfl_xor(x0, step, 32);
-        const float y1 = __shfl_xor(x1, step, 32);
-        const float y2 = __shfl_xor(x2, step, 32);
-        const float y3 = __shfl_xor(x3, step, 32);
-        const bool hi = (lane & step) != 0;
-        x0 = hi ? (y0 - x0) : (x0 + y0);
-        x1 = hi ? (y1 - x1) : (x1 + y1);
-        x2 = hi ? (y2 - x2) : (x2 + y2);
-        x3 = hi ? (y3 - x3) : (x3 + y3);
-    }
-    const float a0 = x0 + x1, b0 = x0 - x1;
-    const float a1 = x2 + x3, b1 = x2 - x3;
-    x0 = (a0 + a1) * 0.08838834764831844f;
-    x1 = (b0 + b1) * 0.08838834764831844f;
-    x2 = (a0 - a1) * 0.08838834764831844f;
-    x3 = (b0 - b1) * 0.08838834764831844f;
-}
-
 __device__ __forceinline__ float amax_w32(float x0, float x1, float x2, float x3) {
     float m0 = fabsf(x0), m1 = fabsf(x1), m2 = fabsf(x2), m3 = fabsf(x3);
 #pragma unroll

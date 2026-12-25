@@ -132,6 +132,8 @@ pub const Backend = struct {
         many_rows: u32 = 0,
         /// Streams one prefill_many pass takes at most (0: all it is given; past its own limit it says false).
         many_streams: u32 = 0,
+        /// Whether prefill_many also batches prompts resumed from a saved prefix state (`reuse.saved != null`).
+        many_resumed: bool = false,
         /// Draw the first token from the prompt's last row at `position`; a handle to it.
         first: *const fn (ptr: *anyopaque, s: *Stream, position: u64) anyerror!u64,
         /// Feed one token and queue the draw of the next at `position` (a one-token round); a handle to it.

@@ -216,6 +216,7 @@ pub fn Backend(comptime F: type) type {
             .prefill_many = if (has_many) prefillManyFn else null,
             .many_rows = if (has_many and @hasDecl(F, "many_rows")) F.many_rows else 0,
             .many_streams = if (has_many and @hasDecl(F, "many_streams")) F.many_streams else 0,
+            .many_resumed = if (has_many and @hasDecl(F, "many_resumed")) F.many_resumed else false,
             .first = firstFn,
             .first_masked = firstMaskedFn,
             .held = heldTokensFn,

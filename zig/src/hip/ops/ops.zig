@@ -47,9 +47,16 @@ pub const Ops = struct {
     route_tap: ?RouteTap = null,
 
     pub const project = products.project;
+    pub const projectInto = products.projectInto;
     pub const projectSilu = products.projectSilu;
     pub const projectGroup = products.projectGroup;
     pub const projectSwiglu = products.projectSwiglu;
+    pub const nvfp4CanFp8 = products.nvfp4CanFp8;
+    pub const nvfp4CanGroupFp8 = products.nvfp4CanGroupFp8;
+    pub const nvfp4CanSwigluFp8 = products.nvfp4CanSwigluFp8;
+    pub const projectQ = products.projectQ;
+    pub const projectGroupQ = products.projectGroupQ;
+    pub const projectSwigluQ = products.projectSwigluQ;
     pub const projectRoutedAct = products.projectRoutedAct;
     pub const projectRouted = products.projectRouted;
     pub const projectRelu2 = products.projectRelu2;

@@ -4,26 +4,37 @@ const hip = @import("hip");
 const context = @import("context.zig");
 const frame = @import("frame.zig");
 
-/// Rows an absorb runs a launch at most: the most a gather takes by value.
+/// Rows an absorb runs a launch at most: non-contiguous gather cap (`most_rows`) and contiguous batch cap.
 pub const most_rows = hip.draft_ops.most_rows;
+pub const most_contig: usize = 256;
+
+/// Ring state for asynchronous absorb position uploads across `frame.absorb_slots` pinned/device slices.
+pub const Ring = struct { slot: usize = 0, queued: usize = 0 };
+
+/// Maximum contiguous rows packed into one absorb launch using existing frame arena capacity.
+pub fn limit(streams: usize, block: usize) usize {
+    return @max(most_rows, @min(most_contig, streams * block));
+}
 
 /// A stream's target rows: `n` from position `start` of a tap ring of `tap_rows` rows (`rows`: start + rows[i]).
 pub const Item = struct { ctx: *context.Ctx, taps: u64, tap_rows: usize, start: u64, n: usize, rows: ?[]const u32 = null };
 
-/// Cuts items' spans, in order, into launches of at most `most_rows` rows.
+/// Cuts items' spans in order into launches of at most `limit` rows (non-contiguous items still cap at `most_rows`).
 const Cut = struct {
     items: []const Item,
     spans: []const context.Span,
+    limit: usize = most_rows,
     item: usize = 0,
     done: usize = 0,
 
     fn next(c: *Cut, parts: *[most_rows]frame.Part) []const frame.Part {
         var n: usize = 0;
         var rows: usize = 0;
-        while (c.item < c.items.len and rows < most_rows) {
+        while (c.item < c.items.len and rows < c.limit and n < parts.len) {
             const it = c.items[c.item];
             const span = c.spans[c.item];
-            const k = @min(span.n - c.done, most_rows - rows);
+            const item_cap = if (it.rows != null) most_rows else c.limit;
+            const k = @min(span.n - c.done, @min(c.limit - rows, item_cap));
             if (k > 0) {
                 const skip: usize = @intCast(span.start - it.start);
                 parts[n] = .{
@@ -79,23 +90,36 @@ fn repeats(prior: []const Item, it: Item) bool {
 
 fn group(d: anytype, items: []const Item, spans: []const context.Span, total: usize) !void {
     const l = d.layout;
-    // an earlier absorb's positions may still be going up from the pinned buffer
-    if (d.queued) try d.t.stream.synchronize();
-    const pos: []i32 = @alignCast(std.mem.bytesAsSlice(i32, d.scalars.bytes[l.absorb..][0 .. 4 * total]));
+    // ring-buffer absorb position uploads across absorb_slots so back-to-back absorbs need not drain the stream
+    if (d.absorb_ring.queued >= frame.absorb_slots) {
+        try d.t.stream.synchronize();
+        d.queued = false;
+        d.absorb_ring.queued = 0;
+    }
+    const slot = d.absorb_ring.slot;
+    d.absorb_ring.slot = (slot + 1) % frame.absorb_slots;
+    d.absorb_ring.queued += 1;
+    const abs_off = l.absorb + slot * 4 * d.c.window;
+    const pos: []i32 = @alignCast(std.mem.bytesAsSlice(i32, d.scalars.bytes[abs_off..][0 .. 4 * total]));
     var at: usize = 0;
     for (spans) |s| {
         try context.absorbPositions(s.start, pos[at..][0..s.n]);
         at += s.n;
     }
-    try hip.raw.upload(d.scalars_dev, l.absorb, d.scalars.bytes[l.absorb..][0 .. 4 * total], d.t.stream.handle);
+    try hip.raw.upload(d.scalars_dev, abs_off, d.scalars.bytes[abs_off..][0 .. 4 * total], d.t.stream.handle);
     d.queued = true;
-    var cut: Cut = .{ .items = items, .spans = spans };
+    var all_contig = true;
+    for (items) |it| if (it.rows != null) {
+        all_contig = false;
+        break;
+    };
+    var cut: Cut = .{ .items = items, .spans = spans, .limit = if (all_contig) limit(d.frame_streams, d.c.block) else most_rows };
     var parts: [most_rows]frame.Part = undefined;
     var done: usize = 0;
     while (done < total) {
         const some = cut.next(&parts);
         d.arena.reset();
-        try frame.absorb(d.t.ops(&d.arena), d.net(), some, d.scalars_dev.base() + l.absorb + 4 * done);
+        try frame.absorb(d.t.ops(&d.arena), d.net(), some, d.scalars_dev.base() + abs_off + 4 * done);
         done += frame.partRows(some);
     }
 }
@@ -124,5 +148,20 @@ test "streams share launches in order; a long span is cut, kept rows follow thei
     try std.testing.expectEqual(@as(usize, 1), b.len);
     try std.testing.expectEqual(@as(u64, 20 + 57), b[0].put);
     try std.testing.expectEqual(@as(usize, 80 - 57), b[0].n);
+    try std.testing.expectEqual(@as(usize, 0), cut.next(&parts).len);
+}
+
+test "contiguous absorbs pack past most_rows up to the contiguous launch limit" {
+    var ctx = [_]context.Ctx{ .{ .ring = 1 }, .{ .ring = 2 } };
+    const items = [_]Item{
+        .{ .ctx = &ctx[0], .taps = 10, .tap_rows = 100, .start = 0, .n = 50 },
+        .{ .ctx = &ctx[1], .taps = 20, .tap_rows = 100, .start = 5, .n = 46 },
+    };
+    const spans = [_]context.Span{ .{ .start = 0, .n = 50 }, .{ .start = 5, .n = 46 } };
+    var cut: Cut = .{ .items = &items, .spans = &spans, .limit = most_contig };
+    var parts: [most_rows]frame.Part = undefined;
+    const a = cut.next(&parts);
+    try std.testing.expectEqual(@as(usize, 2), a.len);
+    try std.testing.expectEqual(@as(usize, 96), frame.partRows(a));
     try std.testing.expectEqual(@as(usize, 0), cut.next(&parts).len);
 }

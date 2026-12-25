@@ -71,6 +71,34 @@ struct MergeArgs {
     int g_ld, o_ld, window, max_chunks;
 };
 
+struct MergeQ8Args {
+    const float* part_o;
+    const float* part_ml;
+    const RowMeta* meta;
+    const __bf16* gate;  // optional [rows][g_ld]
+    uint8_t* xq;         // [rows][4096] e4m3
+    float* xsc;          // [16][rows] f32 block-256 scales
+    int g_ld, window, max_chunks, rows;
+};
+
+struct DecodeQ8Args {
+    const __bf16* q;  // [rows][q_ld]
+    const __bf16* kpool;
+    const __bf16* vpool;
+    const float* kscale;
+    const float* vscale;
+    const unsigned* tables;  // [seqs][table_ld]
+    const RowMeta* meta;     // [rows]
+    const int2* groups;      // verify: (first row, rows) of consecutive rows of one sequence, at most 16
+    const __bf16* gate;      // optional [rows][g_ld]
+    uint8_t* xq;             // [rows][4096] e4m3
+    float* xsc;              // [16][rows] f32 block-256 scales
+    int q_ld, g_ld, table_ld, wrap;
+    unsigned count;
+    int window, rows;
+    float scale_log2;
+};
+
 struct KvWriteArgs {
     const __bf16* k;  // [rows][ld], KV head h at h * 128
     const __bf16* v;
@@ -91,7 +119,8 @@ constexpr int kVerifyWaves = 16;  // rows a verify group at most
 // A row's split: chunks of chunk_keys keys at absolute positions (1024 on full layers from 64K, else 256).
 constexpr int kLongPos = 65536;
 __host__ __device__ __forceinline__ int chunk_keys(int pos, int window) { return window == 0 && pos >= kLongPos ? 1024 : 256; }
-// Keys a verify block covers: a whole number of chunks.
+// Keys a verify block covers: matches chunk_keys of the group's last row (1024 on full layers from 64K, else 256).
+__host__ __device__ __forceinline__ int super_keys_for(int window, int plast) { return window == 0 && plast >= kLongPos ? 1024 : 256; }
 __host__ __device__ __forceinline__ int super_keys(int window) { return window == 0 ? 1024 : 256; }
 __host__ __device__ __forceinline__ int row_lo(int pos, int window) {
     return window > 0 && pos - window + 1 > 0 ? pos - window + 1 : 0;

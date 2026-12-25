@@ -3,6 +3,8 @@
 #include "muse_glimmer/attention.hpp"
 #include "muse_glimmer/attention_f8mm.hpp"
 #include "muse_glimmer/attention_i8mm.hpp"
+#include "muse_glimmer/attention_merge_q8.hpp"
+#include "muse_glimmer/attention_q8.hpp"
 
 using namespace mg_attn;
 
@@ -24,13 +26,37 @@ extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_bf16(DecodeA
 #endif
 }
 
+extern "C" __global__ __launch_bounds__(256) void tf_mg_attn_verify_bf16_8w(DecodeArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    verify<Exact, CacheFmt::Bf16, 8>(a);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_bf16_q8(DecodeQ8Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    verify_q8<Exact, CacheFmt::Bf16>(a);
+#endif
+}
+
 extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_merge(MergeArgs a) { merge<Exact, false>(a); }
 
 extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_merge_wht(MergeArgs a) { merge<Exact, true>(a); }
 
-extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_merge128(MergeArgs a) { merge128<Exact, false>(a); }
+extern "C" __global__ __launch_bounds__(32) void tf_mg_attn_merge128(MergeArgs a) { merge128<Exact, false>(a); }
 
-extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_merge128_wht(MergeArgs a) { merge128<Exact, true>(a); }
+extern "C" __global__ __launch_bounds__(32) void tf_mg_attn_merge128_wht(MergeArgs a) { merge128<Exact, true>(a); }
+
+extern "C" __global__ __launch_bounds__(64) void tf_mg_attn_merge256_q8(MergeQ8Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    merge256_q8<Exact, false>(a);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(64) void tf_mg_attn_merge256_q8_wht(MergeQ8Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    merge256_q8<Exact, true>(a);
+#endif
+}
 
 extern "C" __global__ __launch_bounds__(256) void tf_mg_kv_write_bf16(KvWriteArgs a) { kv_write<Exact>(a); }
 
@@ -75,6 +101,24 @@ extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_decode_i8(DecodeArg
 extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_i8(DecodeArgs a) {
 #if TF_DEVICE_WMMA_GFX12
     verify<Exact, CacheFmt::I8>(a);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(256) void tf_mg_attn_verify_i8_8w(DecodeArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    verify<Exact, CacheFmt::I8, 8>(a);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_verify_i8_4w(DecodeArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    verify<Exact, CacheFmt::I8, 4>(a);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_i8_q8(DecodeQ8Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    verify_q8<Exact, CacheFmt::I8>(a);
 #endif
 }
 

@@ -72,18 +72,9 @@ pub const Taps = struct {
         var ck = try core.Checkpoint.openModelPrefixes(gpa, io, dir, &.{embed_key});
         defer ck.close();
         t.embed = try widened(&up, &ck, embed_key, e.w.embed.codes);
-        // the head is the engine's own WMMA records, read in place (with FP8 column folds for drafter-only W4A8)
+        // the head is the engine's own WMMA records and FP8 column folds, read in place
         const h = e.w.head;
-        var head_fold: u64 = 0;
-        if (e.launcher.nvfp4_fp8.wmma12 and hip.nvfp4_fp8.fits(h.n, h.k)) {
-            var cf = try hip.DeviceBuffer.alloc(&e.driver, h.n * @sizeOf(f32));
-            errdefer cf.free();
-            try e.launcher.nvfp4_fp8.colFold(&e.driver, h.pack, h.n, h.k, cf.base(), e.stream.handle);
-            try e.stream.synchronize();
-            try t.buffers.append(gpa, cf);
-            head_fold = cf.base();
-        }
-        t.head = .{ .n = @intCast(h.n), .k = @intCast(h.k), .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = h.global, .records = h.pack, .col_fold = head_fold } };
+        t.head = .{ .n = @intCast(h.n), .k = @intCast(h.k), .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = h.global, .records = h.pack, .col_fold = h.cfold } };
         t.rings = try gpa.alloc(hip.DeviceBuffer, e.streams());
         var made: usize = 0;
         errdefer {
@@ -207,8 +198,9 @@ const Rig = struct {
     const Run = struct { e: *eng.Engine, segments: []const eng.Segment, rows: usize };
 
     fn once(x: Run) anyerror!void {
-        _ = try x.e.forward(x.segments, false, x.rows);
+        _ = try x.e.forwardWithArgmax(x.segments, false, x.rows, true);
         try x.e.stream.synchronize();
+        x.e.meta_used = .{ false, false };
     }
 
     pub fn time(r: *Rig, widths: []const usize) !f64 {
@@ -232,8 +224,8 @@ const Rig = struct {
 
 /// Milliseconds of verify rounds run before the first timing.
 const warm_ms = 1500;
-/// Shared-round totals timed across up to `streams` lanes so the DTVB1 cost curve is measured through 256 rows.
-const shared_anchors = [_]u32{ 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256 };
+/// Shared-round totals timed across up to `streams` lanes, including 64-row WMMA tile-step edges through 256 rows.
+const shared_anchors = [_]u32{ 2, 4, 8, 12, 16, 24, 32, 48, 64, 65, 96, 97, 128, 129, 192, 193, 256 };
 
 /// Time lone verify windows to `widest` and shared anchor totals up to `eng.round_rows` over `streams` lanes.
 pub fn measureShared(r: anytype, widest: usize, streams: usize, out: *serve.costs.Costs) !void {

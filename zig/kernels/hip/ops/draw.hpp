@@ -54,33 +54,71 @@ extern "C" __global__ void __launch_bounds__(kPartThreads)
     tf_argmax_part(const uint16_t* logits, int kind, int n, int per, float* part_v, int* part_i) {
     const uint16_t* row = logits + static_cast<long long>(blockIdx.y) * n;
     const int from = blockIdx.x * per, to = from + per < n ? from + per : n;
+    const int len = to > from ? (to - from) : 0;
     float top = 0.0f;
     int at = -1;
-    for (int i = from + threadIdx.x; i < to; i += kPartThreads) {
-        float v = widen(row[i], kind);
-        if (at < 0 || better(v, i, top, at)) {
-            top = v;
-            at = i;
-        }
-    }
-    __shared__ float sv[kPartThreads];
-    __shared__ int si[kPartThreads];
-    sv[threadIdx.x] = top;
-    si[threadIdx.x] = at;
-    __syncthreads();
-    for (int stride = kPartThreads / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            int j = threadIdx.x + stride;
-            if (si[j] >= 0 && (si[threadIdx.x] < 0 || better(sv[j], si[j], sv[threadIdx.x], si[threadIdx.x]))) {
-                sv[threadIdx.x] = sv[j];
-                si[threadIdx.x] = si[j];
+    if (len >= 8 && (reinterpret_cast<uintptr_t>(row + from) & 15u) == 0u) {
+        const int n4 = len >> 3;
+        const uint4* r4 = reinterpret_cast<const uint4*>(row + from);
+        for (int idx = threadIdx.x; idx < n4; idx += kPartThreads) {
+            const uint4 v4 = r4[idx];
+            const uint16_t* h = reinterpret_cast<const uint16_t*>(&v4);
+            const int base_i = from + (idx << 3);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float v = widen(h[j], kind);
+                const int i = base_i + j;
+                if (at < 0 || better(v, i, top, at)) {
+                    top = v;
+                    at = i;
+                }
             }
         }
-        __syncthreads();
+        for (int i = from + (n4 << 3) + threadIdx.x; i < to; i += kPartThreads) {
+            const float v = widen(row[i], kind);
+            if (at < 0 || better(v, i, top, at)) {
+                top = v;
+                at = i;
+            }
+        }
+    } else {
+        for (int i = from + threadIdx.x; i < to; i += kPartThreads) {
+            const float v = widen(row[i], kind);
+            if (at < 0 || better(v, i, top, at)) {
+                top = v;
+                at = i;
+            }
+        }
     }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor(top, off, 32);
+        const int oi = __shfl_xor(at, off, 32);
+        if (oi >= 0 && (at < 0 || better(ov, oi, top, at))) {
+            top = ov;
+            at = oi;
+        }
+    }
+    __shared__ float sv[kPartThreads / 32];
+    __shared__ int si[kPartThreads / 32];
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    if (lane == 0) {
+        sv[wave] = top;
+        si[wave] = at;
+    }
+    __syncthreads();
     if (threadIdx.x == 0) {
-        part_v[blockIdx.y * gridDim.x + blockIdx.x] = sv[0];
-        part_i[blockIdx.y * gridDim.x + blockIdx.x] = si[0];
+        float bt = sv[0];
+        int bi = si[0];
+#pragma unroll
+        for (int w = 1; w < kPartThreads / 32; ++w) {
+            if (si[w] >= 0 && (bi < 0 || better(sv[w], si[w], bt, bi))) {
+                bt = sv[w];
+                bi = si[w];
+            }
+        }
+        part_v[blockIdx.y * gridDim.x + blockIdx.x] = bt;
+        part_i[blockIdx.y * gridDim.x + blockIdx.x] = bi;
     }
 }
 
@@ -97,22 +135,35 @@ extern "C" __global__ void __launch_bounds__(kPartThreads)
             at = i;
         }
     }
-    __shared__ float sv[kPartThreads];
-    __shared__ int si[kPartThreads];
-    sv[threadIdx.x] = top;
-    si[threadIdx.x] = at;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor(top, off, 32);
+        const int oi = __shfl_xor(at, off, 32);
+        if (oi >= 0 && (at < 0 || better(ov, oi, top, at))) {
+            top = ov;
+            at = oi;
+        }
+    }
+    __shared__ float sv[kPartThreads / 32];
+    __shared__ int si[kPartThreads / 32];
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    if (lane == 0) {
+        sv[wave] = top;
+        si[wave] = at;
+    }
     __syncthreads();
-    for (int stride = kPartThreads / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            int j = threadIdx.x + stride;
-            if (si[j] >= 0 && (si[threadIdx.x] < 0 || better(sv[j], si[j], sv[threadIdx.x], si[threadIdx.x]))) {
-                sv[threadIdx.x] = sv[j];
-                si[threadIdx.x] = si[j];
+    if (threadIdx.x == 0) {
+        float bt = sv[0];
+        int bi = si[0];
+#pragma unroll
+        for (int w = 1; w < kPartThreads / 32; ++w) {
+            if (si[w] >= 0 && (bi < 0 || better(sv[w], si[w], bt, bi))) {
+                bt = sv[w];
+                bi = si[w];
             }
         }
-        __syncthreads();
+        out[blockIdx.x] = bi;
     }
-    if (threadIdx.x == 0) out[blockIdx.x] = si[0];
 }
 
 // A monotone 16-bit key of a value's bits (-0 and +0 share one), so equal keys are equal values.
