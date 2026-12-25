@@ -46,6 +46,12 @@ extern "C" __global__ __launch_bounds__(THREADS) TF_MG_PRE_WAVES void tf_mg_pre_
 #endif
 }
 
+extern "C" __global__ __launch_bounds__(32 * TALL) TF_MG_PRE_WAVES void tf_mg_pre_swiglu_fp8_tall(Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    swiglu_fp8_tall(a);
+#endif
+}
+
 extern "C" __global__ __launch_bounds__(256) void tf_mg_pre_quant_rows(const uint16_t* x, int ldx, int k, uint8_t* q, float* sc) {
 #if TF_DEVICE_WMMA_GFX12
     quant_rows(x, ldx, k, q, sc);

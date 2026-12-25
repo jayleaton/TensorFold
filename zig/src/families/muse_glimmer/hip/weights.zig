@@ -96,16 +96,16 @@ const Loader = struct {
         return .{ .codes = codes.bytes, .scales = scales.bytes, .global = global };
     }
 
-    const ScaleKind = enum { none, col, g128 };
+    const ScaleKind = enum { none, col, g128, fp8_col };
 
     /// The projection repacked into records on the device; the stored copy lives only while one projection packs.
-    /// Uploads per-column `[n]` (`.col`) or per-G=128 `[k/128, n]` (`.g128`) f32 weight scales (`max |e2m1 * e4m3| / 127`) for W4A8 INT8 prefill.
+    /// Uploads per-column `[n]` (`.col` INT8, `.fp8_col` power-of-two FP8 fold) or per-G=128 `[k/128, n]` (`.g128`) f32 weight scales.
     fn proj(x: Loader, name: []const u8, n: usize, k: usize, scale_kind: ScaleKind) !Proj {
         if (!wmma.fits(n, k)) return error.UnexpectedMuseGlimmerShape;
         const t = try x.stored(name, n, k);
         const col_scale: u64 = switch (scale_kind) {
             .none => 0,
-            .col => blk: {
+            .col, .fp8_col => blk: {
                 var e4_lut: [256]f32 = undefined;
                 for (&e4_lut, 0..) |*v, b| v.* = @abs(@as(f32, @floatCast(core.quant.fp8.e4m3(@intCast(b)))));
                 var e2_lut: [8]f32 = undefined;
@@ -125,7 +125,13 @@ const Loader = struct {
                         for (cw[g * 8 ..][0..8]) |b| m4 = @max(m4, @max(b & 7, (b >> 4) & 7));
                         if (m4 != 0) amax = @max(amax, e2_lut[m4] * s);
                     }
-                    cs[col] = if (amax > 0) amax / 127.0 else 1.0;
+                    cs[col] = if (amax > 0)
+                        (if (scale_kind == .fp8_col)
+                            @as(f32, @floatCast(std.math.pow(f64, 2.0, @ceil(std.math.log2(@as(f64, amax) / 448.0)))))
+                        else
+                            amax / 127.0)
+                    else
+                        1.0;
                 }
                 break :blk try x.w.upload(x.r, std.mem.sliceAsBytes(cs));
             },
@@ -221,8 +227,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, r: *const hip.Runtime, dir: []co
             .v = try x.proj(try n(&b2, lp, "self_attn.v_proj"), c.kv_width, c.hidden, .none),
             .gate = try x.proj(try n(&b2, lp, "self_attn.gate_proj"), c.q_width, c.hidden, .col),
             .o = try x.proj(try n(&b2, lp, "self_attn.o_proj"), c.hidden, c.q_width, .none),
-            .mlp_gate = try x.proj(try n(&b2, lp, "mlp.gate_proj"), c.intermediate, c.hidden, .col),
-            .mlp_up = try x.proj(try n(&b2, lp, "mlp.up_proj"), c.intermediate, c.hidden, .col),
+            .mlp_gate = try x.proj(try n(&b2, lp, "mlp.gate_proj"), c.intermediate, c.hidden, if (i >= 4 and i + 1 < c.layers) .fp8_col else .col),
+            .mlp_up = try x.proj(try n(&b2, lp, "mlp.up_proj"), c.intermediate, c.hidden, if (i >= 4 and i + 1 < c.layers) .fp8_col else .col),
             .mlp_down = try x.proj(try n(&b2, lp, "mlp.down_proj"), c.hidden, c.intermediate, if (i >= 4 and i + 1 < c.layers) .col else if (i >= 2 and i < 4) .g128 else .none),
         };
         ck.release();

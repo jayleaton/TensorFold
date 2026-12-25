@@ -25,6 +25,9 @@ const Set = struct {
     post_q: post_quant.PostAddQuant = undefined,
     post_q_dual: post_quant.PostAddQuant = undefined,
     post_q_ctl: post_quant.PostAddQuant = undefined,
+    post_q_fp8: post_quant.PostAddQuant = undefined,
+    post_q_fp8_dual: post_quant.PostAddQuant = undefined,
+    post_q_fp8_ctl: post_quant.PostAddQuant = undefined,
 
     fn init(t: *Set, a: std.mem.Allocator, r: *const hip.Runtime, s: hip.Stream, ops: *const Ops, l: *const hip.Launcher, pre_k: *const hip.mg_prefill.Kernels, profile: Profile) void {
         for (&t.norms, std.enums.values(norm.Which)) |*x, w| x.* = .init(a, r, s, ops, w, profile);
@@ -47,6 +50,14 @@ const Set = struct {
         t.post_q_dual.write_x = true;
         t.post_q_ctl = .init(a, r, s, ops, pre_k, profile);
         t.post_q_ctl.control = true;
+        t.post_q_fp8 = .init(a, r, s, ops, pre_k, profile);
+        t.post_q_fp8.fp8 = true;
+        t.post_q_fp8_dual = .init(a, r, s, ops, pre_k, profile);
+        t.post_q_fp8_dual.fp8 = true;
+        t.post_q_fp8_dual.write_x = true;
+        t.post_q_fp8_ctl = .init(a, r, s, ops, pre_k, profile);
+        t.post_q_fp8_ctl.fp8 = true;
+        t.post_q_fp8_ctl.control = true;
     }
 
     fn deinit(t: *Set) void {
@@ -61,6 +72,9 @@ const Set = struct {
         t.post_q.deinit();
         t.post_q_dual.deinit();
         t.post_q_ctl.deinit();
+        t.post_q_fp8.deinit();
+        t.post_q_fp8_dual.deinit();
+        t.post_q_fp8_ctl.deinit();
     }
 
     fn list(t: *Set, a: std.mem.Allocator, out: *std.ArrayList(g.Kernel)) !void {
@@ -74,6 +88,9 @@ const Set = struct {
             try out.append(a, t.post_q.kernel());
             try out.append(a, t.post_q_dual.kernel());
             try out.append(a, t.post_q_ctl.kernel());
+            try out.append(a, t.post_q_fp8.kernel());
+            try out.append(a, t.post_q_fp8_dual.kernel());
+            try out.append(a, t.post_q_fp8_ctl.kernel());
         } else std.debug.print("N/A  hip Muse Glimmer nv4 tail: not served off gfx12\n", .{});
         try out.append(a, t.short.kernel());
         try out.append(a, t.short_kv.kernel());

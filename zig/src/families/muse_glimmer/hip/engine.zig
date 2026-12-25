@@ -320,6 +320,26 @@ pub const Engine = struct {
         try e.ops.postAddRmsQuantI8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, 0, s.q, s.xsc, rows);
     }
 
+    /// o = x . p then fused h += rms(o)*pw and per-row FP8 e4m3 quantization of rms(h)*nw into dead `d.q` scratch.
+    fn projectAddQuantFp8(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64) !void {
+        const d = e.scratch;
+        const cfg = &e.w.config;
+        const s = e.i8Scratch(c.hidden, rows);
+        try e.project(x, &.{p.part(d.o)}, k, rows, .bf16, true);
+        try e.ops.postAddRmsQuantFp8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, 0, s.q, s.xsc, rows);
+    }
+
+    /// W4A8 FP8 tall SwiGLU over pre-quantized `(q, xsc)` in dead `d.q` scratch.
+    fn projectFp8SwigluQuantized(e: *Engine, projs: []const ops.Proj, out: u64, k: usize, rows: usize) !void {
+        const s = e.i8Scratch(k, rows);
+        var parts: [2]hip.nvfp4_wmma.Part = undefined;
+        for (projs, 0..) |p, i| parts[i] = p.part(out);
+        var a = try gemmArgs(s.q, parts[0..projs.len], k, rows, .swiglu);
+        a.xsc = s.xsc;
+        for (projs, 0..) |p, i| a.seg[i].c = p.col_scale;
+        try e.pre.swigluFp8Tall(&e.driver, a, e.stream.handle);
+    }
+
     /// The rows' ids, positions, table rows and verify groups to the device; the round's plan per layer kind.
     fn uploadMeta(e: *Engine, segments: []const Segment, rows: usize, prompt: bool) !void {
         // Double-buffered pinned host staging: wait only on this slot's previous HtoD copy event, never draining GPU compute.
@@ -523,10 +543,15 @@ pub const Engine = struct {
             const inv = if (l.sliding) e.w.inv else 0;
             try e.qkKv(li, inv, rows, if (prompt) slot else null);
             try e.attend(li, slot, rows, prompt);
-            // All 52 prompt layers fuse post-attn norm + G=128 int8 quant for per-column W4A8 INT8 SwiGLU.
+            // Edge layers (0..3, 51) keep per-column W4A8 INT8 SwiGLU; interior layers (4..50) use fused FP8 tall SwiGLU.
             if (prompt) {
-                try e.projectAddQuantI8(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm);
-                try e.projectI8Quantized(&.{ l.mlp_gate, l.mlp_up }, d.act, hidden, rows, .swiglu, false);
+                if (li >= 4 and li + 1 < c.layers) {
+                    try e.projectAddQuantFp8(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm);
+                    try e.projectFp8SwigluQuantized(&.{ l.mlp_gate, l.mlp_up }, d.act, hidden, rows);
+                } else {
+                    try e.projectAddQuantI8(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm);
+                    try e.projectI8Quantized(&.{ l.mlp_gate, l.mlp_up }, d.act, hidden, rows, .swiglu, false);
+                }
             } else {
                 try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, false);
                 try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu, false);

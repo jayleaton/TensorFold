@@ -41,6 +41,9 @@ pub const registrations = [_]Reg{
     .{ .name = base ++ "opt-in FP8 tf_mg_pre_quant_rows + tf_mg_pre_gemm_fp8 (checkpoint layout, fp32 out)", .arm = .fp8, .f32_out = true },
     .{ .name = base ++ "opt-in FP8 tf_mg_pre_quant_rows + tf_mg_pre_gemm_fp8 (records, bf16 out)", .arm = .fp8, .layout = .records },
     .{ .name = base ++ "opt-in FP8 tf_mg_pre_quant_rows + tf_mg_pre_swiglu_fp8", .arm = .fp8, .pair = true },
+    .{ .name = base ++ "opt-in FP8 tf_mg_pre_quant_rows + tf_mg_pre_swiglu_fp8_tall (checkpoint layout)", .arm = .fp8, .pair = true, .tall = true },
+    .{ .name = base ++ "opt-in FP8 tf_mg_pre_quant_rows + tf_mg_pre_swiglu_fp8_tall (records)", .arm = .fp8, .pair = true, .tall = true, .layout = .records },
+    .{ .name = base ++ "tf_mg_pre_swiglu_fp8_tall == swiglu_fp8 bytes (records)", .arm = .fp8, .pair = true, .tall = true, .layout = .records, .check = .short },
     .{ .name = base ++ "default-off FP8: tf_mg_pre_gemm_bf16 (fp32 out) bytes untouched by an FP8 run", .f32_out = true, .check = .untouched },
     .{ .name = base ++ "default-off FP8: tf_mg_pre_gemm_bf16 (bf16 out) bytes untouched by an FP8 run", .check = .untouched },
     .{ .name = base ++ "default-off FP8: tf_mg_pre_swiglu_bf16 bytes untouched by an FP8 run", .pair = true, .check = .untouched },
@@ -64,6 +67,7 @@ pub const registrations = [_]Reg{
     .{ .name = "control: mg_prefill records gemm without its last K step", .check = .layouts, .control = .{ .symbol = "tf_ctl_mg_pre_short_tail", .gate = .shapes } },
     .{ .name = "control: mg_prefill tall gemm without its last K step", .tall = true, .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_tall_short_tail", .gate = .shapes } },
     .{ .name = "control: mg_prefill tall swiglu without its last K step", .tall = true, .pair = true, .layout = .records, .control = .{ .symbol = "tf_ctl_mg_pre_tall_swiglu_short_tail", .gate = .shapes } },
+    .{ .name = "control: mg_prefill tall FP8 swiglu without its last K step", .arm = .fp8, .tall = true, .pair = true, .layout = .records, .control = .{ .symbol = "tf_ctl_mg_pre_tall_swiglu_fp8_short_tail", .gate = .shapes } },
     .{ .name = "control: mg_prefill 256-row baseline without its last K step", .tall = true, .layout = .records, .check = .short, .control = .{ .symbol = "tf_ctl_mg_pre_short_tail", .gate = .shapes } },
     .{ .name = base ++ "W4A8 INT8 tf_mg_pre_quant_i8_128 + tf_mg_pre_gemm_i8 (checkpoint layout, fp32 out)", .arm = .i8, .f32_out = true },
     .{ .name = base ++ "W4A8 INT8 tf_mg_pre_quant_i8_128 + tf_mg_pre_gemm_i8 (records, bf16 out)", .arm = .i8, .layout = .records },
@@ -321,7 +325,9 @@ pub const Case = struct {
                 a.rec = 1;
                 for (a.seg[0..nseg], t.rec_w[0..nseg]) |*sg, w| sg.* = .{ .w = w, .s2 = sg.s2, .y = 0, .ldy = sg.ldy, .n0 = sg.n0, .n = sg.n };
             },
-            .short => {},
+            .short => {
+                if (t.reg.arm == .fp8) try fns.quantRows(t.rig.r, t.x, a.ldx, a.m, a.k, t.q, t.sc, h);
+            },
         }
         var base_mode = t.mode();
         if (check == .short) base_mode.tall = false;

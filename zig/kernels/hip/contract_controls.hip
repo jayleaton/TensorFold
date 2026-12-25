@@ -577,6 +577,13 @@ TF_CTL_MG_PRE(tf_ctl_mg_pre_swiglu_short_tail, true, false, mg_pre_ctl::ShortTai
 TF_CTL_MG_PRE(tf_ctl_mg_pre_fp8_short_tail, false, true, mg_pre_ctl::ShortTail, 8)
 TF_CTL_MG_PRE(tf_ctl_mg_pre_tall_short_tail, false, false, mg_pre_ctl::ShortTail, 16)
 TF_CTL_MG_PRE(tf_ctl_mg_pre_tall_swiglu_short_tail, true, false, mg_pre_ctl::ShortTail, 16)
+extern "C" __global__ __launch_bounds__(32 * mg_pre::TALL) void tf_ctl_mg_pre_tall_swiglu_fp8_short_tail(mg_pre::Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    mg_pre::swiglu_fp8_tall<mg_pre_ctl::ShortTail>(a);
+#else
+    (void)a;
+#endif
+}
 // Gate 4: the accumulators rounded to bf16 after every K step.
 TF_CTL_MG_PRE(tf_ctl_mg_pre_bf16_sums, false, false, mg_pre_ctl::Bf16Sums, 8)
 // Gate 1: a NaN product stored as 0.

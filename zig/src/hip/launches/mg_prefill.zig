@@ -82,7 +82,10 @@ pub fn symbol(mode: Mode) [:0]const u8 {
         if (mode.w128) return if (mode.pair) "tf_mg_pre_swiglu_i8_w128" else "tf_mg_pre_gemm_i8_w128";
         return if (mode.pair) "tf_mg_pre_swiglu_i8" else "tf_mg_pre_gemm_i8";
     }
-    if (mode.fp8) return if (mode.pair) "tf_mg_pre_swiglu_fp8" else "tf_mg_pre_gemm_fp8";
+    if (mode.fp8) {
+        if (mode.tall) return "tf_mg_pre_swiglu_fp8_tall";
+        return if (mode.pair) "tf_mg_pre_swiglu_fp8" else "tf_mg_pre_gemm_fp8";
+    }
     if (mode.tall) return if (mode.pair) "tf_mg_pre_swiglu_bf16_tall" else "tf_mg_pre_gemm_bf16_tall";
     return if (mode.pair) "tf_mg_pre_swiglu_bf16" else "tf_mg_pre_gemm_bf16";
 }
@@ -111,7 +114,7 @@ pub const Refusal = error{
 
 /// Every rule of the kernel's shapes, before a launch.
 pub fn validate(a: Args, mode: Mode) Refusal!void {
-    if (mode.fp8 and mode.tall) return error.Fp8Tall;
+    if (mode.fp8 and mode.tall and !mode.pair) return error.Fp8Tall;
     if (mode.i8 and (mode.fp8 or mode.tall)) return error.I8Conflict;
     if (mode.w128 and !mode.i8) return error.I8Conflict;
     if (a.m < 1) return error.RowsBelowOne;
@@ -129,7 +132,7 @@ pub fn validate(a: Args, mode: Mode) Refusal!void {
         const gate = a.seg[0];
         const up = a.seg[1];
         if (a.nseg != 2 or gate.n != half or up.n != half or gate.n0 != 0 or up.n0 != 0) return error.PairNotGateAndUp;
-        if (gate.y == 0 or gate.ldy < half or (mode.i8 and @rem(gate.ldy, 8) != 0)) return error.SegmentOutput;
+        if (gate.y == 0 or gate.ldy < half or ((mode.i8 or (mode.fp8 and mode.tall)) and @rem(gate.ldy, 8) != 0)) return error.SegmentOutput;
         if (a.y_f32 != 0) return error.PairOutputNotBf16;
         if (mode.fp8 and (gate.c == 0 or up.c == 0)) return error.Fp8Scales;
         if (mode.i8 and (gate.c == 0 or up.c == 0)) return error.I8Scales;
@@ -160,6 +163,7 @@ pub const Kernels = struct {
     swiglu_tall: Function,
     gemm_fp8: Function,
     swiglu_fp8: Function,
+    swiglu_fp8_tall: Function,
     quant_rows: Function,
     gemm_i8: Function,
     swiglu_i8: Function,
@@ -179,6 +183,7 @@ pub const Kernels = struct {
             .swiglu_tall = try mod.function(symbol(.{ .pair = true, .tall = true })),
             .gemm_fp8 = try mod.function(symbol(.{ .fp8 = true })),
             .swiglu_fp8 = try mod.function(symbol(.{ .pair = true, .fp8 = true })),
+            .swiglu_fp8_tall = try mod.function(symbol(.{ .pair = true, .fp8 = true, .tall = true })),
             .quant_rows = try mod.function("tf_mg_pre_quant_rows"),
             .gemm_i8 = try mod.function(symbol(.{ .i8 = true })),
             .swiglu_i8 = try mod.function(symbol(.{ .pair = true, .i8 = true })),
@@ -195,7 +200,10 @@ pub const Kernels = struct {
             if (mode.w128) return if (mode.pair) k.swiglu_i8_w128 else k.gemm_i8_w128;
             return if (mode.pair) k.swiglu_i8 else k.gemm_i8;
         }
-        if (mode.fp8) return if (mode.pair) k.swiglu_fp8 else k.gemm_fp8;
+        if (mode.fp8) {
+            if (mode.tall) return k.swiglu_fp8_tall;
+            return if (mode.pair) k.swiglu_fp8 else k.gemm_fp8;
+        }
         if (mode.tall) return if (mode.pair) k.swiglu_tall else k.gemm_tall;
         return if (mode.pair) k.swiglu_bf16 else k.gemm_bf16;
     }
@@ -220,6 +228,11 @@ pub const Kernels = struct {
     /// Opt-in, lossy: `swiglu` on the FP8 arm's operands.
     pub fn swigluFp8(k: *const Kernels, r: *const runtime.Runtime, a: Args, s: abi.Stream) (Refusal || Error)!void {
         return k.with(r, k.swiglu_fp8, a, .{ .pair = true, .fp8 = true }, s);
+    }
+
+    /// Opt-in, lossy: 512-row tall `swiglu` on the FP8 arm's operands (16 waves, bit-exact with `swigluFp8`).
+    pub fn swigluFp8Tall(k: *const Kernels, r: *const runtime.Runtime, a: Args, s: abi.Stream) (Refusal || Error)!void {
+        return k.with(r, k.swiglu_fp8_tall, a, .{ .pair = true, .fp8 = true, .tall = true }, s);
     }
 
     /// W4A8 INT8 arm: `gemm` on `quantI8_128`'s G=128 int8 activations (`x`, `xsc`, ldx = k) and column scales (`Seg.c`).
@@ -374,6 +387,7 @@ test "mg_prefill's default path reaches only the exact symbols; FP8 takes an exp
     k.swiglu_bf16.handle = @ptrFromInt(2);
     k.gemm_fp8.handle = @ptrFromInt(3);
     k.swiglu_fp8.handle = @ptrFromInt(4);
+    k.swiglu_fp8_tall.handle = @ptrFromInt(11);
     k.gemm_tall.handle = @ptrFromInt(5);
     k.swiglu_tall.handle = @ptrFromInt(6);
     k.gemm_i8.handle = @ptrFromInt(7);
@@ -386,6 +400,7 @@ test "mg_prefill's default path reaches only the exact symbols; FP8 takes an exp
     try std.testing.expectEqual(k.swiglu_bf16.handle, k.function(swiglu_mode).handle);
     try std.testing.expectEqual(k.gemm_fp8.handle, k.function(.{ .fp8 = true }).handle);
     try std.testing.expectEqual(k.swiglu_fp8.handle, k.function(.{ .pair = true, .fp8 = true }).handle);
+    try std.testing.expectEqual(k.swiglu_fp8_tall.handle, k.function(.{ .pair = true, .fp8 = true, .tall = true }).handle);
     try std.testing.expectEqual(k.gemm_i8.handle, k.function(.{ .i8 = true }).handle);
     try std.testing.expectEqual(k.swiglu_i8.handle, k.function(.{ .pair = true, .i8 = true }).handle);
     try std.testing.expectEqual(k.gemm_i8_w128.handle, k.function(.{ .i8 = true, .w128 = true }).handle);

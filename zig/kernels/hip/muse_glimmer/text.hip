@@ -32,6 +32,15 @@ __device__ __forceinline__ float e4m3(uint8_t b) { return tf::rocm::e4m3_to_f32_
 
 __device__ __forceinline__ float bf(uint32_t bits16) { return __uint_as_float(bits16 << 16); }
 
+using u32x4_mg = unsigned __attribute__((ext_vector_type(4)));
+
+// Bit-exact match to hip_bfloat16::float_to_bfloat16 (RNE for finite, quiet NaN preserving sign/payload, Inf unchanged).
+__device__ __forceinline__ uint16_t f2bf_mg(float f) {
+    const uint32_t u = __float_as_uint(f);
+    if ((~u) & 0x7f800000u) return static_cast<uint16_t>((u + (((u >> 16) & 1u) + 0x7fffu)) >> 16);
+    return static_cast<uint16_t>((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
+}
+
 // The block's sum of `v` (256 threads, wave32), returned to every thread.
 __device__ __forceinline__ float block_sum(float v, float* red) {
 #pragma unroll
@@ -137,85 +146,98 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms(const 
     for (int i = threadIdx.x; i < n; i += kThreads) x[base + i] = B(float(h[base + i]) * inv2 * nw[i]);
 }
 
-// Fused tf_mg_post_add_rms + tf_mg_pre_quant_i8_128 for kHidden (6656): exact same sum order as post_add_held<26>,
-// producing bit-identical h, optional bf16 x (when x != nullptr), xq (m, 6656) int8, and xsc_t (52, m) fp32.
+// Fused tf_mg_post_add_rms + tf_mg_pre_quant_i8_128 for kHidden (6656): coalesced u32x4 staging through LDS with the exact
+// sum order of post_add_held<26>, producing bit-identical h, optional bf16 x, xq (m, 6656) int8, and xsc_t (52, m) fp32.
 extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms_quant_i8_128(
     const B* __restrict__ o, B* __restrict__ h, const float* __restrict__ pw, float peps, const float* __restrict__ nw,
     float neps, B* __restrict__ x, int8_t* __restrict__ xq, float* __restrict__ xsc_t, int m) {
 #if TF_DEVICE_WMMA_GFX12
     constexpr int P = kHidden / kThreads;
-    constexpr int G = kHidden / 128;
+    constexpr int V8 = kHidden / 8;
+    __shared__ uint16_t so[kHidden];
+    __shared__ uint16_t sh[kHidden];
     __shared__ float red[kThreads / 32];
-    __shared__ float gmax[G][4];
-    __shared__ uint32_t gbad[G][4];
     const int r = blockIdx.x;
     const long long base = static_cast<long long>(r) * kHidden;
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int wave = tid >> 5;
-    const int half = wave >> 2;
-    const int w4 = wave & 3;
+    const int tid = threadIdx.x, lane = tid & 31;
 
-    float ov[P], hv[P], pv[P], nv[P];
-#pragma unroll
-    for (int j = 0; j < P; ++j) {
-        const int i = tid + j * kThreads;
-        ov[j] = float(o[base + i]);
-        hv[j] = float(h[base + i]);
-        pv[j] = pw[i];
-        nv[j] = nw[i];
+    const u32x4_mg* ov4 = reinterpret_cast<const u32x4_mg*>(o + base);
+    const u32x4_mg* hv4 = reinterpret_cast<const u32x4_mg*>(h + base);
+    u32x4_mg* so4 = reinterpret_cast<u32x4_mg*>(so);
+    u32x4_mg* sh4 = reinterpret_cast<u32x4_mg*>(sh);
+    for (int i = tid; i < V8; i += kThreads) {
+        so4[i] = ov4[i];
+        sh4[i] = hv4[i];
     }
+    __syncthreads();
+
     float sq = 0.f;
 #pragma unroll
-    for (int j = 0; j < P; ++j) sq += ov[j] * ov[j];
+    for (int j = 0; j < P; ++j) {
+        const float v = bf(so[tid + j * kThreads]);
+        sq += v * v;
+    }
     const float inv = rsqrtf(block_sum(sq, red) / static_cast<float>(kHidden) + peps);
+
     float sq2 = 0.f;
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-        const float rv = float(B(ov[j] * inv * pv[j]));
-        const float v = float(B(hv[j] + rv));
-        h[base + tid + j * kThreads] = B(v);
-        hv[j] = v;
+        const int idx = tid + j * kThreads;
+        const float rv = bf(f2bf_mg(bf(so[idx]) * inv * pw[idx]));
+        const uint16_t hb = f2bf_mg(bf(sh[idx]) + rv);
+        sh[idx] = hb;
+        const float v = bf(hb);
         sq2 += v * v;
     }
     const float inv2 = rsqrtf(block_sum(sq2, red) / static_cast<float>(kHidden) + neps);
 
-    float xv[P];
+    u32x4_mg* h_out4 = reinterpret_cast<u32x4_mg*>(h + base);
+    u32x4_mg* x_out4 = x ? reinterpret_cast<u32x4_mg*>(x + base) : nullptr;
+    uint2* q_out = reinterpret_cast<uint2*>(xq + base);
+    for (int i = tid; i < V8; i += kThreads) {
+        const u32x4_mg hpack = sh4[i];
+        h_out4[i] = hpack;
+        const int elem0 = i * 8;
+        const float4 nw0 = *reinterpret_cast<const float4*>(nw + elem0);
+        const float4 nw1 = *reinterpret_cast<const float4*>(nw + elem0 + 4);
+        const float nws[8] = {nw0.x, nw0.y, nw0.z, nw0.w, nw1.x, nw1.y, nw1.z, nw1.w};
+        u32x4_mg xpack;
+        float f[8];
+        float am = 0.f;
+        uint32_t bad = 0;
 #pragma unroll
-    for (int j = 0; j < P; ++j) {
-        const B bv = B(hv[j] * inv2 * nv[j]);
-        if (x) x[base + tid + j * kThreads] = bv;
-        const float v = float(bv);
-        xv[j] = v;
-        float wm = fabsf(v);
-        uint32_t wb = static_cast<uint32_t>(v != v);
-#pragma unroll
-        for (int s = 16; s > 0; s >>= 1) {
-            wm = fmaxf(wm, __shfl_xor(wm, s, 32));
-            wb |= __shfl_xor(wb, s, 32);
+        for (int j = 0; j < 4; ++j) {
+            const uint16_t b0 = f2bf_mg(bf(hpack[j] & 0xffffu) * inv2 * nws[2 * j]);
+            const uint16_t b1 = f2bf_mg(bf(hpack[j] >> 16) * inv2 * nws[2 * j + 1]);
+            xpack[j] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+            const float a0 = bf(b0), a1 = bf(b1);
+            f[2 * j] = a0;
+            f[2 * j + 1] = a1;
+            bad |= static_cast<uint32_t>(a0 != a0) | static_cast<uint32_t>(a1 != a1);
+            am = fmaxf(am, fmaxf(fabsf(a0), fabsf(a1)));
         }
-        if (lane == 0) {
-            gmax[2 * j + half][w4] = wm;
-            gbad[2 * j + half][w4] = wb;
-        }
-    }
-    __syncthreads();
-
+        if (x_out4) x_out4[i] = xpack;
 #pragma unroll
-    for (int j = 0; j < P; ++j) {
-        const int g = 2 * j + half;
-        const float am = fmaxf(fmaxf(gmax[g][0], gmax[g][1]), fmaxf(gmax[g][2], gmax[g][3]));
-        const uint32_t bad = gbad[g][0] | gbad[g][1] | gbad[g][2] | gbad[g][3];
+        for (int s = 8; s > 0; s >>= 1) {
+            am = fmaxf(am, __shfl_xor(am, s, 16));
+            bad |= __shfl_xor(bad, s, 16);
+        }
+        const int gidx = i >> 4;
         const bool fin = (bad == 0) && isfinite(am);
         const float sc = bad ? __uint_as_float(0x7fc00000u) : (am > 0.f ? am * (1.f / 127.f) : 1.f);
         const float qinv = (fin && am > 0.f) ? (127.f / am) : 0.f;
-        if ((tid & 127) == 0) xsc_t[static_cast<long long>(g) * m + r] = sc;
-        int qi = 0;
+        if ((lane & 15) == 0) xsc_t[static_cast<long long>(gidx) * m + r] = sc;
+        uint32_t b0 = 0, b1 = 0;
         if (fin && am > 0.f) {
-            qi = __float2int_rn(xv[j] * qinv);
-            qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int v0 = max(-127, min(127, __float2int_rn(f[j] * qinv)));
+                const int v1 = max(-127, min(127, __float2int_rn(f[j + 4] * qinv)));
+                b0 |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v0))) << (8 * j));
+                b1 |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v1))) << (8 * j));
+            }
         }
-        xq[base + tid + j * kThreads] = static_cast<int8_t>(qi);
+        q_out[i] = uint2{b0, b1};
     }
 #else
     (void)o;
@@ -228,6 +250,115 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms_quant_
     (void)xq;
     (void)xsc_t;
     (void)m;
+    __builtin_trap();
+#endif
+}
+
+// Fused tf_mg_post_add_rms + tf_mg_pre_quant_rows (FP8 e4m3) for kHidden (6656): bit-identical to the two launches.
+extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms_quant_fp8(
+    const B* __restrict__ o, B* __restrict__ h, const float* __restrict__ pw, float peps, const float* __restrict__ nw,
+    float neps, B* __restrict__ x, uint8_t* __restrict__ xq, float* __restrict__ xsc) {
+#if TF_DEVICE_WMMA_GFX12
+    constexpr int P = kHidden / kThreads;
+    constexpr int V8 = kHidden / 8;
+    __shared__ uint16_t so[kHidden];
+    __shared__ uint16_t sh[kHidden];
+    __shared__ float red[kThreads / 32];
+    const int r = blockIdx.x;
+    const long long base = static_cast<long long>(r) * kHidden;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+
+    const u32x4_mg* ov4 = reinterpret_cast<const u32x4_mg*>(o + base);
+    const u32x4_mg* hv4 = reinterpret_cast<const u32x4_mg*>(h + base);
+    u32x4_mg* so4 = reinterpret_cast<u32x4_mg*>(so);
+    u32x4_mg* sh4 = reinterpret_cast<u32x4_mg*>(sh);
+    for (int i = tid; i < V8; i += kThreads) {
+        so4[i] = ov4[i];
+        sh4[i] = hv4[i];
+    }
+    __syncthreads();
+
+    float sq = 0.f;
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+        const float v = bf(so[tid + j * kThreads]);
+        sq += v * v;
+    }
+    const float inv = rsqrtf(block_sum(sq, red) / static_cast<float>(kHidden) + peps);
+
+    float sq2 = 0.f;
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+        const int idx = tid + j * kThreads;
+        const float rv = bf(f2bf_mg(bf(so[idx]) * inv * pw[idx]));
+        const uint16_t hb = f2bf_mg(bf(sh[idx]) + rv);
+        sh[idx] = hb;
+        const float v = bf(hb);
+        sq2 += v * v;
+    }
+    const float inv2 = rsqrtf(block_sum(sq2, red) / static_cast<float>(kHidden) + neps);
+
+    u32x4_mg* hout4 = reinterpret_cast<u32x4_mg*>(h + base);
+    u32x4_mg* xout4 = x ? reinterpret_cast<u32x4_mg*>(x + base) : nullptr;
+    const float4* nw4 = reinterpret_cast<const float4*>(nw);
+    u32x4_mg xreg[4];
+    float am = 0.f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = tid + k * kThreads;
+        if (i < V8) {
+            const u32x4_mg hv = sh4[i];
+            hout4[i] = hv;
+            const float4 w0 = nw4[2 * i];
+            const float4 w1 = nw4[2 * i + 1];
+            const float ws[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+            u32x4_mg xv;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint16_t b0 = f2bf_mg(bf(hv[j] & 0xffffu) * inv2 * ws[2 * j]);
+                const uint16_t b1 = f2bf_mg(bf(hv[j] >> 16) * inv2 * ws[2 * j + 1]);
+                xv[j] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+                am = fmaxf(am, fmaxf(fabsf(bf(b0)), fabsf(bf(b1))));
+            }
+            if (xout4) xout4[i] = xv;
+            xreg[k] = xv;
+        }
+    }
+#pragma unroll
+    for (int s = 16; s > 0; s >>= 1) am = fmaxf(am, __shfl_xor(am, s, 32));
+    __syncthreads();
+    if (lane == 0) red[wave] = am;
+    __syncthreads();
+    am = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) am = fmaxf(am, red[w]);
+    const float sc = am > 0.f ? am / 448.f : 1.f;
+    const float qinv = 1.f / sc;
+    if (tid == 0) xsc[r] = sc;
+
+    uint2* qv = reinterpret_cast<uint2*>(xq + base);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = tid + k * kThreads;
+        if (i < V8) {
+            const u32x4_mg xv = xreg[k];
+            unsigned lo = __builtin_amdgcn_cvt_pk_fp8_f32(bf(xv[0] & 0xffffu) * qinv, bf(xv[0] >> 16) * qinv, 0, false);
+            lo = __builtin_amdgcn_cvt_pk_fp8_f32(bf(xv[1] & 0xffffu) * qinv, bf(xv[1] >> 16) * qinv, lo, true);
+            unsigned hi = __builtin_amdgcn_cvt_pk_fp8_f32(bf(xv[2] & 0xffffu) * qinv, bf(xv[2] >> 16) * qinv, 0, false);
+            hi = __builtin_amdgcn_cvt_pk_fp8_f32(bf(xv[3] & 0xffffu) * qinv, bf(xv[3] >> 16) * qinv, hi, true);
+            qv[i] = make_uint2(lo, hi);
+        }
+    }
+#else
+    (void)o;
+    (void)h;
+    (void)pw;
+    (void)peps;
+    (void)nw;
+    (void)neps;
+    (void)x;
+    (void)xq;
+    (void)xsc;
     __builtin_trap();
 #endif
 }

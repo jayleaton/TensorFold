@@ -40,6 +40,7 @@ const mg_prefill_traps = [_]Row{
     affineTrap("tf_mg_pre_swiglu_bf16", 256),
     affineTrap("tf_mg_pre_gemm_fp8", 256),
     affineTrap("tf_mg_pre_swiglu_fp8", 256),
+    affineTrap("tf_mg_pre_swiglu_fp8_tall", 512),
     affineTrap("tf_mg_pre_quant_rows", 256),
     affineTrap("tf_mg_pre_gemm_bf16_tall", 512),
     affineTrap("tf_mg_pre_swiglu_bf16_tall", 512),
@@ -103,6 +104,7 @@ const mg_text_rows = [_]Row{
     affineTrap("tf_mg_qk_kv_row", 256),
     affineTrap("tf_mg_qk_kv_i8_wht_row", 256),
     affineTrap("tf_mg_post_add_rms_quant_i8_128", 256),
+    affineTrap("tf_mg_post_add_rms_quant_fp8", 256),
 };
 
 pub fn find(symbol: []const u8) ?*const Row {
@@ -155,6 +157,7 @@ pub const unserved = [_][]const u8{
     mg_prefill_traps[9].symbol,
     mg_prefill_traps[10].symbol,
     mg_prefill_traps[11].symbol,
+    mg_prefill_traps[12].symbol,
     "tf_tfq6_moe_prep_gu_a8",
     "tf_tfq6_moe_gu_a8_wmma_fused",
     "tf_tfq6_moe_down_a8_wmma_fused",
@@ -194,6 +197,7 @@ pub const unserved = [_][]const u8{
     mg_text_rows[8].symbol,
     mg_text_rows[9].symbol,
     mg_text_rows[10].symbol,
+    mg_text_rows[11].symbol,
 };
 
 pub const Architecture = struct { name: []const u8, wave: u32, vector_total: u32, lds: u32, threads: u32 };

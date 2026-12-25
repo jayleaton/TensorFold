@@ -1,4 +1,4 @@
-//! tf_mg_post_add_rms_quant_i8_128 under the gates: bit-equal to tf_mg_post_add_rms then tf_mg_pre_quant_i8_128.
+//! tf_mg_post_add_rms_quant_{i8_128,fp8} under the gates: bit-equal to tf_mg_post_add_rms then quantizer.
 const std = @import("std");
 const hip = @import("hip");
 const core = @import("core");
@@ -24,17 +24,22 @@ const full = smoke ++ [_]c.Shape{
     .{ .rows = 2048, .n = m.hidden, .k = m.hidden },
 };
 
-fn spec(profile: Profile, write_x: bool, control: bool) c.Spec {
+fn spec(profile: Profile, write_x: bool, fp8: bool, control: bool) c.Spec {
     return .{
-        .name = if (control)
+        .name = if (fp8) (if (control)
+            "control: tf_mg_post_add_rms_quant_fp8 with the next norm's eps 1.0"
+        else if (write_x)
+            "hip Muse Glimmer post-add rms + bf16 x + quant_fp8"
+        else
+            "hip Muse Glimmer post-add rms + quant_fp8") else (if (control)
             "control: tf_mg_post_add_rms_quant_i8_128 with the next norm's eps 1.0"
         else if (write_x)
             "hip Muse Glimmer post-add rms + bf16 x + quant_i8_128"
         else
-            "hip Muse Glimmer post-add rms + quant_i8_128",
-        .replaces = "tf_mg_post_add_rms then tf_mg_pre_quant_i8_128",
+            "hip Muse Glimmer post-add rms + quant_i8_128"),
+        .replaces = if (fp8) "tf_mg_post_add_rms then tf_mg_pre_quant_rows" else "tf_mg_post_add_rms then tf_mg_pre_quant_i8_128",
         .nan = .{ .stated = "byte-identical to the two launches it merges, a NaN row beside finite rows" },
-        // Replacement contract: post-add norm and quant_i8_128 carry their own gates.
+        // Replacement contract: post-add norm and quantizers carry their own gates.
         .accum = .none,
         .depth = depth,
         .out = .bf16,
@@ -50,6 +55,7 @@ pub const PostAddQuant = struct {
     pre_k: *const pre.Kernels,
     profile: Profile,
     write_x: bool = false,
+    fp8: bool = false,
     control: bool = false,
     arena: std.heap.ArenaAllocator,
     shape: c.Shape = undefined,
@@ -66,7 +72,7 @@ pub const PostAddQuant = struct {
     }
 
     pub fn kernel(p: *PostAddQuant) g.Kernel {
-        return .{ .spec = spec(p.profile, p.write_x, p.control), .ctx = p, .vt = &vt, .control = if (p.control) .shapes else null };
+        return .{ .spec = spec(p.profile, p.write_x, p.fp8, p.control), .ctx = p, .vt = &vt, .control = if (p.control) .shapes else null };
     }
 
     pub fn count(p: *PostAddQuant) usize {
@@ -98,7 +104,7 @@ pub const PostAddQuant = struct {
         p.dev.nw = try p.rig.input(std.mem.sliceAsBytes(nw));
         const h_bytes = s.rows * s.n * 2;
         const q_bytes = s.rows * s.n;
-        const sc_bytes = (s.n / @as(usize, @intCast(pre.k_i8_group))) * s.rows * 4;
+        const sc_bytes = if (p.fp8) s.rows * 4 else (s.n / @as(usize, @intCast(pre.k_i8_group))) * s.rows * 4;
         p.dev.h = try p.rig.output(h_bytes);
         p.dev.x = if (p.write_x) try p.rig.output(h_bytes) else 0;
         p.dev.xq = try p.rig.output(q_bytes);
@@ -117,7 +123,11 @@ pub const PostAddQuant = struct {
         const hb: hip.DeviceBuffer = .{ .r = p.rig.r, .ptr = @ptrFromInt(h), .len = h_bytes };
         try hb.copyFromAsync(0, p.dev.h0, h_bytes, st);
         try p.ops.postAddRms(st, p.dev.o, h, p.dev.pw, m.post_eps, p.dev.nw, m.rms_eps, x, s.rows, s.n);
-        try p.pre_k.quantI8_128(p.rig.r, x, @intCast(s.n), @intCast(s.rows), @intCast(s.n), xq, xsc, st.handle);
+        if (p.fp8) {
+            try p.pre_k.quantRows(p.rig.r, x, @intCast(s.n), @intCast(s.rows), @intCast(s.n), xq, xsc, st.handle);
+        } else {
+            try p.pre_k.quantI8_128(p.rig.r, x, @intCast(s.n), @intCast(s.rows), @intCast(s.n), xq, xsc, st.handle);
+        }
         var all: std.ArrayList(u8) = .empty;
         try all.appendSlice(a, try p.rig.bytes(h, h_bytes));
         if (p.write_x) try all.appendSlice(a, try p.rig.bytes(x, h_bytes));
@@ -133,7 +143,11 @@ pub const PostAddQuant = struct {
         const hb: hip.DeviceBuffer = .{ .r = p.rig.r, .ptr = @ptrFromInt(p.dev.h), .len = h_bytes };
         try hb.copyFromAsync(0, p.dev.h0, h_bytes, st);
         const neps: f32 = if (p.control) 1.0 else m.rms_eps;
-        try p.ops.postAddRmsQuantI8(st, p.dev.o, p.dev.h, p.dev.pw, m.post_eps, p.dev.nw, neps, p.dev.x, p.dev.xq, p.dev.xsc, s.rows);
+        if (p.fp8) {
+            try p.ops.postAddRmsQuantFp8(st, p.dev.o, p.dev.h, p.dev.pw, m.post_eps, p.dev.nw, neps, p.dev.x, p.dev.xq, p.dev.xsc, s.rows);
+        } else {
+            try p.ops.postAddRmsQuantI8(st, p.dev.o, p.dev.h, p.dev.pw, m.post_eps, p.dev.nw, neps, p.dev.x, p.dev.xq, p.dev.xsc, s.rows);
+        }
         try st.synchronize();
     }
 
@@ -143,9 +157,22 @@ pub const PostAddQuant = struct {
 
     pub fn check(p: *PostAddQuant, at: g.Gate) !?[]const u8 {
         const got = try p.rig.outputBytes();
-        if (!std.mem.eql(u8, got, p.want)) return "fused post_add_rms_quant_i8_128 bytes differ from post_add_rms then quant_i8_128";
+        if (!std.mem.eql(u8, got, p.want)) return if (p.fp8)
+            "fused post_add_rms_quant_fp8 bytes differ from post_add_rms then quant_rows"
+        else
+            "fused post_add_rms_quant_i8_128 bytes differ from post_add_rms then quant_i8_128";
         if (at != .nonfinite) return null;
         const h_bytes = p.shape.rows * p.shape.n * 2;
+        if (p.fp8) {
+            const h_count = h_bytes / 2;
+            var bad: usize = 0;
+            for (0..h_count) |i| {
+                const bits = std.mem.readInt(u16, got[2 * i ..][0..2], .little);
+                if ((bits & 0x7f80) == 0x7f80) bad += 1;
+            }
+            if (bad == 0 or bad == h_count) return "expected a mix of finite and non-finite h values";
+            return null;
+        }
         const x_bytes = if (p.write_x) h_bytes else 0;
         const q_bytes = p.shape.rows * p.shape.n;
         const sc_off = h_bytes + x_bytes + q_bytes;
