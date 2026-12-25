@@ -163,7 +163,8 @@ pub fn chooseForK(m: usize, epi: Epi, tiles: u32, kdim: usize) Kind {
         if (tiles <= 448) {
             if (m <= 64) return .f64_w32;
             if (kdim <= 8192) {
-                if (m <= 128) return .f224_b112_14w;
+                if (m <= 224) return .f224_b112_14w;
+                if (m <= 256) return .f256_b112_16w;
                 return .f256_w128_16w;
             }
             if (m <= 96) return .f256_w128_16w;
@@ -513,8 +514,8 @@ test "nvfp4_fp8 chooses pipelined A-in-LDS and LUT DTVB across all row counts" {
     try std.testing.expectEqual(Kind.f224_b112_14w, chooseForK(224, .bf16, 416, 19968));
     try std.testing.expectEqual(Kind.f256_b112_16w, chooseForK(256, .bf16, 416, 19968));
     try std.testing.expectEqual(Kind.f224_b112_14w, chooseForK(128, .bf16, 416, 4096));
-    try std.testing.expectEqual(Kind.f256_w128_16w, chooseForK(192, .bf16, 416, 4096));
-    try std.testing.expectEqual(Kind.f256_w128_16w, chooseForK(256, .bf16, 416, 4096));
+    try std.testing.expectEqual(Kind.f224_b112_14w, chooseForK(192, .bf16, 416, 4096));
+    try std.testing.expectEqual(Kind.f256_b112_16w, chooseForK(256, .bf16, 416, 4096));
     try std.testing.expectEqual(Kind.f16, chooseForK(16, .bf16, 384, 6656));
     try std.testing.expectEqual(Kind.f32, chooseForK(32, .bf16, 416, 19968));
     try std.testing.expectEqual(Kind.f16, chooseFor(16, .bf16, 544));

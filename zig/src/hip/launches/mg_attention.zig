@@ -95,6 +95,7 @@ pub const MergeQ8Args = extern struct { part_o: u64, part_ml: u64, meta: u64, ga
 
 const q8 = @import("mg_attention_q8.zig");
 pub const DecodeQ8Args = q8.DecodeQ8Args;
+pub const decodeQ8 = q8.decodeQ8;
 pub const verifyQ8 = q8.verifyQ8;
 pub const verifySupersForGroups = q8.verifySupersForGroups;
 pub const maxGroupRows = q8.maxGroupRows;
@@ -133,6 +134,7 @@ comptime {
 pub const Kernels = struct {
     prefill: Function,
     decode: Function,
+    decode_q8: Function,
     verify: Function,
     verify_8w: Function,
     verify_q8: Function,
@@ -160,6 +162,7 @@ pub const Kernels = struct {
         return .{
             .prefill = try m.function("tf_mg_attn_prefill_bf16"),
             .decode = try m.function("tf_mg_attn_decode_bf16"),
+            .decode_q8 = try m.function("tf_mg_attn_decode_bf16_q8"),
             .verify = try m.function("tf_mg_attn_verify_bf16"),
             .verify_8w = try m.function("tf_mg_attn_verify_bf16_8w"),
             .verify_q8 = try m.function("tf_mg_attn_verify_bf16_q8"),

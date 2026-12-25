@@ -114,6 +114,163 @@ __device__ __forceinline__ void store_q8_1chunk(const DecodeQ8Args& a, int row, 
     }
 }
 
+// Low-register-pressure 64-key tile for global-K decode: issues V in two 4-fragment halves after KQ (freeing ~32 VGPRs
+// and avoiding K/V global contention), bit-exact with tile_step.
+template <bool PART, class F, int KM, CacheFmt C, class KF, class VF, class SF>
+__device__ __forceinline__ void tile_step_lr(const bf16x8 (&qf)[8], f32x8 (&o)[8], float& m, float& l, int k0, int lo, int P,
+                                             float sl, KF kf, VF vf, SF sf) {
+    const int hi = (threadIdx.x & 31) >> 4;
+    f32x8 s[4];
+#pragma unroll
+    for (int b = 0; b < 4; ++b) s[b] = f32x8{};
+#pragma unroll
+    for (int st = 0; st < 8; ++st)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) s[b] = mma(kf(b, st), qf[st], s[b]);
+#pragma unroll
+    for (int st = 0; st < 8; ++st) {
+        __builtin_amdgcn_sched_group_barrier(KM, 4, 0);
+        __builtin_amdgcn_sched_group_barrier(0x008, 4, 0);
+    }
+    if constexpr (SF::on) {
+#pragma unroll
+        for (int b = 0; b < 4; ++b) s[b] *= sf.k(b);
+    }
+    if constexpr (PART) {
+#pragma unroll
+        for (int b = 0; b < 4; ++b)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int key = k0 + 16 * b + 8 * hi + i;
+                if (key < lo || key > P) s[b][i] = -INFINITY;
+            }
+    }
+    float tm = -INFINITY;
+#pragma unroll
+    for (int b = 0; b < 4; ++b)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) tm = fmaxf(tm, s[b][i]);
+    tm = fmaxf(tm, swap16(tm));
+    const float mn = fmaxf(m, tm);
+    const float msub = mn == -INFINITY ? 0.f : mn * sl;
+    const float alpha = __builtin_amdgcn_exp2f(m * sl - msub);
+    float ls = 0.f;
+#pragma unroll
+    for (int b = 0; b < 4; ++b)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            s[b][i] = __builtin_amdgcn_exp2f(fmaf(s[b][i], sl, -msub));
+            ls += s[b][i];
+        }
+    l = fmaf(l, alpha, ls);
+    m = mn;
+    if (__builtin_amdgcn_ballot_w32(alpha != 1.f)) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) o[j] *= alpha;
+    }
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        bf16x8 pf;
+        if constexpr (SF::on) {
+            f32x8 pv = s[b] * sf.v(b);
+            if constexpr (PART) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int key = k0 + 16 * b + 8 * hi + i;
+                    if (key < lo || key > P) pv[i] = 0.f;
+                }
+            }
+            pf = pack8(pv);
+        } else {
+            pf = pack8(s[b]);
+        }
+        decltype(vf(0, 0)) vc[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) vc[j] = vf(b, j);
+#pragma unroll
+        for (int base = 0; base < 8; base += 4) {
+            decltype(vf(0, 0)) vn[4];
+            if (base + 4 < 8) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) vn[j] = vf(b, base + 4 + j);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                bf16x8 v = as_bf16<C>(vc[j]);
+                if constexpr (PART) v = keep_keys<F>(v, k0 + 16 * b + 8 * hi, lo, P);
+                o[base + j] = mma(v, pf, o[base + j]);
+            }
+            if (base + 4 < 8) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) vc[j] = vn[j];
+            }
+        }
+    }
+}
+
+template <class F, int KM, CacheFmt C, class KF, class VF, class SF = NoScale>
+__device__ __forceinline__ void tile_lr(const bf16x8 (&qf)[8], f32x8 (&o)[8], float& m, float& l, int k0, int lo, int P, float sl,
+                                        KF kf, VF vf, SF sf = {}) {
+    if (k0 >= lo && k0 + 63 <= P) tile_step_lr<false, F, KM, C>(qf, o, m, l, k0, lo, P, sl, kf, vf, sf);
+    else tile_step_lr<true, F, KM, C>(qf, o, m, l, k0, lo, P, sl, kf, vf, sf);
+}
+
+// grid (ceil(max_chunks / 4), 2, rows), 128 threads: decode with split-V tile_step_lr, bit-exact with decode.
+template <class F, CacheFmt C>
+__device__ __forceinline__ void decode_lr(const DecodeArgs& a) {
+    const int row = blockIdx.z, kvh = blockIdx.y, wave = threadIdx.x >> 5;
+    const RowMeta mt = a.meta[row];
+    const int P = mt.pos, lo = row_lo(P, a.window), Ck = chunk_keys(P, a.window);
+    const int j = blockIdx.x * 4 + wave;
+    const int c = lo / Ck + j;
+    if (c > P / Ck) return;
+    const unsigned* table = a.tables + static_cast<long long>(mt.seq) * a.table_ld;
+    bf16x8 qf[8];
+    load_q(a.q, a.q_ld, row, kvh, qf);
+    f32x8 o[8];
+#pragma unroll
+    for (int jj = 0; jj < 8; ++jj) o[jj] = f32x8{};
+    float m = -INFINITY, l = 0.f;
+    const int t0 = max(c * Ck, lo) >> 6, t1 = min(min(c * Ck + Ck - 1, P) >> 6, last_tile<F>(P));
+#pragma unroll 1
+    for (int t = t0; t <= t1; ++t) {
+        const int k0 = t * 64;
+        const long long base = page_base(page_of(table, a.wrap, k0), a.count, kvh);
+        const auto kf = [&](int b, int s) { return as_bf16<C>(page_frag<C>(a.kpool, base, 8 * b + s)); };
+        const auto vf = [&](int b, int jj) { return page_frag<C>(a.vpool, base, 4 * jj + b); };
+        if constexpr (C != CacheFmt::Bf16) tile_lr<F, kVm, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, PoolScale{a.kscale + base / kD, a.vscale + base / kD});
+        else tile_lr<F, kVm, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf);
+    }
+    store_partial(a, row, kvh, j, m, l, o);
+}
+
+// grid (1, 2, rows), 32 threads: single-chunk decode directly to E4M3 (xq, xsc), skipping part_o/part_ml and merge256_q8.
+template <class F, CacheFmt C>
+__device__ __forceinline__ void decode_q8(const DecodeQ8Args& a) {
+    const int row = blockIdx.z, kvh = blockIdx.y;
+    const RowMeta mt = a.meta[row];
+    const int P = mt.pos, lo = row_lo(P, a.window);
+    const unsigned* table = a.tables + static_cast<long long>(mt.seq) * a.table_ld;
+    bf16x8 qf[8];
+    load_q(a.q, a.q_ld, row, kvh, qf);
+    f32x8 o[8];
+#pragma unroll
+    for (int jj = 0; jj < 8; ++jj) o[jj] = f32x8{};
+    float m = -INFINITY, l = 0.f;
+    const int t0 = lo >> 6, t1 = min(P >> 6, last_tile<F>(P));
+#pragma unroll 1
+    for (int t = t0; t <= t1; ++t) {
+        const int k0 = t * 64;
+        const long long base = page_base(page_of(table, a.wrap, k0), a.count, kvh);
+        const auto kf = [&](int b, int s) { return as_bf16<C>(page_frag<C>(a.kpool, base, 8 * b + s)); };
+        const auto vf = [&](int b, int jj) { return page_frag<C>(a.vpool, base, 4 * jj + b); };
+        if constexpr (C != CacheFmt::Bf16) tile_lr<F, kVm, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, PoolScale{a.kscale + base / kD, a.vscale + base / kD});
+        else tile_lr<F, kVm, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf);
+    }
+    store_q8_1chunk<C == CacheFmt::I8>(a, row, kvh, o, m, l);
+}
+
 // grid (1, 2, groups), 512 threads: single-chunk verify directly to E4M3 (xq, xsc), skipping part_o/part_ml and merge256_q8.
 template <class F, CacheFmt C>
 __device__ __forceinline__ void verify_q8(const DecodeQ8Args& a) {

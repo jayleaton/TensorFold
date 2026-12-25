@@ -98,6 +98,15 @@ pub fn maxGroupRows(groups: []const mg.Group) u32 {
     return most;
 }
 
+/// Single-chunk BF16 decode directly to E4M3 `(xq, xsc)` (32 threads/block; skips part_o/part_ml and merge256_q8).
+pub fn decodeQ8(l: *const Launcher, pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8, scale: f32, s: S) Error!void {
+    if (!l.mg_attention.served or pool.cache != .bf16 or !decodeQ8Ok(pool, r, m, 1))
+        return invalid("mg_attention decode_q8");
+    var a: Args = .{};
+    try a.add(decodeQ8Args(pool, r, m, 0, scale));
+    try l.go(l.mg_attention.decode_q8, dim(1, mg.kv_heads, r.rows), dim(32, 1, 1), 0, s, &a);
+}
+
 /// Single-chunk verify directly to E4M3 `(xq, xsc)` (BF16 and i8_wht caches; skips part_o/part_ml and merge256_q8).
 pub fn verifyQ8(l: *const Launcher, pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8, groups: u64, group_count: u32, scale: f32, s: S) Error!void {
     if (!l.mg_attention.served or !decodeQ8Ok(pool, r, m, mg.group_rows) or !aligned(groups, 8) or group_count == 0 or group_count > r.rows or group_count > 65535)
