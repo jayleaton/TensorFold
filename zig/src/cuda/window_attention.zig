@@ -66,6 +66,14 @@ pub const gqa_heads = 4;
 pub const gqa_rows = 16;
 pub const gqa_threads = 128;
 pub const gqa_smem: u32 = 2 * 64 * 128 * 2;
+pub const gqa_max_segs = 16;
+
+/// window_attention_gqa.cuh WgqaSegs: per-stream p0 device ptr, row offset, and row count (1..16).
+pub const WgqaSegs = extern struct {
+    meta: [gqa_max_segs]u64,
+    row0: [gqa_max_segs]c_int,
+    rows: [gqa_max_segs]c_int,
+};
 /// tf_window_decode_tc: four warps' K and V slots of 32 keys (64 KiB), reused for the warps' partials.
 const tc_smem: u32 = 4 * 2 * 32 * 16 * 16;
 
@@ -78,6 +86,8 @@ pub const WindowAttention = struct {
     prompt_pg_fns: [2]Function, // the same over a stream's pages (tf_window_prompt_h4_pg, _h8_pg)
     gqa_fn: Function, // tf_wattn_gqa_128 (Window.gqa)
     gqa_gate_fn: Function, // tf_wattn_gqa_128_gate (fused sigmoid gate)
+    gqa_segs_fn: Function, // tf_wattn_gqa_128_segs (batched multi-row chain decode/verify)
+    gqa_tree_segs_fn: Function, // tf_wattn_gqa_128_tree_segs (exact logical-tile tree verify)
     rows: Module, // window_rows.cu
     pages: ?Module = null, // window_pages.cu (loadPages): window_rows.cuh over paged caches
     put_fn: ?Function = null, // tf_wrows_put: rows into paged caches
@@ -113,7 +123,11 @@ pub const WindowAttention = struct {
         try gqa_fn.allowDynamicShared(gqa_smem);
         const gqa_gate_fn = try mod.function("tf_wattn_gqa_128_gate");
         try gqa_gate_fn.allowDynamicShared(gqa_smem);
-        return .{ .mod = mod, .gqa_fn = gqa_fn, .gqa_gate_fn = gqa_gate_fn, .part_fn = try mod.function("tf_window_part"), .merge_fn = try mod.function("tf_window_merge"), .tc_fn = tc: {
+        const gqa_segs_fn = try mod.function("tf_wattn_gqa_128_segs");
+        try gqa_segs_fn.allowDynamicShared(gqa_smem);
+        const gqa_tree_segs_fn = try mod.function("tf_wattn_gqa_128_tree_segs");
+        try gqa_tree_segs_fn.allowDynamicShared(gqa_smem);
+        return .{ .mod = mod, .gqa_fn = gqa_fn, .gqa_gate_fn = gqa_gate_fn, .gqa_segs_fn = gqa_segs_fn, .gqa_tree_segs_fn = gqa_tree_segs_fn, .part_fn = try mod.function("tf_window_part"), .merge_fn = try mod.function("tf_window_merge"), .tc_fn = tc: {
             const f = try mod.function("tf_window_decode_tc");
             try f.allowDynamicShared(tc_smem);
             break :tc f;
@@ -319,6 +333,27 @@ pub const WindowAttention = struct {
         a.add(@as(i32, @intCast(w.ring)));
         const cfg: launch_.Config = .{ .grid = .{ .x = @intCast((n + gqa_rows - 1) / gqa_rows), .y = @intCast(w.hk * (grp / gqa_heads)), .z = 1 }, .block = .{ .x = gqa_threads }, .shared = gqa_smem };
         try launch_.launch(f, cfg, s, &a);
+    }
+
+    /// Batched multi-row decode/verify GQA SWA (`tf_wattn_gqa_128_segs` / `_tree_segs`): 1..16 rows/stream.
+    pub fn decodeGqaSegs(g: *const WindowAttention, s: Stream, sg: WgqaSegs, n_segs: usize, q: u64, kc: u64, vc: u64, slot: u64, anc_mask: u64, depth: u64, out: u64, w: Window) !void {
+        const grp = w.h / w.hk;
+        if (w.d != 128 or w.pg != null or grp % gqa_heads != 0) return error.WindowShape;
+        if (n_segs == 0) return;
+        var a: launch_.Args = .{};
+        a.add(sg);
+        for ([_]u64{ q, kc, vc, slot }) |v| a.add(v);
+        if (anc_mask != 0) {
+            a.add(anc_mask);
+            a.add(depth);
+        }
+        a.add(out);
+        for ([_]usize{ w.h, w.hk, grp }) |v| a.add(@as(i32, @intCast(v)));
+        a.add(w.scale);
+        a.add(@as(i32, @intCast(w.win)));
+        a.add(@as(i32, @intCast(w.ring)));
+        const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(n_segs), .y = @intCast(w.hk * (grp / gqa_heads)), .z = 1 }, .block = .{ .x = gqa_threads }, .shared = gqa_smem };
+        try launch_.launch(if (anc_mask != 0) g.gqa_tree_segs_fn else g.gqa_segs_fn, cfg, s, &a);
     }
 
     /// Head dim 128 prompt rows on tf_wattn_gqa_128 (or the contract's control `f`): a block 16 rows of 4 heads.

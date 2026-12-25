@@ -9,6 +9,7 @@ const kern = @import("kernels.zig");
 const mdl = @import("model.zig");
 const dc = @import("dflash2_config.zig");
 const run = @import("dflash2_run.zig");
+const cal = @import("dflash2_calibrate.zig");
 
 const dr = lanes.drafter;
 const Stream = lanes.Stream;
@@ -57,11 +58,14 @@ pub const Drafter = struct {
     norm_bf16: u64, // bf16 [hidden] (for candidate_selector)
     norm_head_f32: u64, // f32 [hidden] = norm * output_multiplier (for lm_head)
     sel_proj: wts.Proj, // bf16 [256, 6656]
+    sel_proj_raw: u64 = 0, // row-major bf16 [256, 6656] for bf16_mm_sk
     layers: [num_layers]DLayer,
     w_bufs: std.ArrayList(DeviceBuffer) = .empty,
     w_bytes: usize = 0,
-    pred_cb: []u16, // host bf16 [vocab, 256]
-    succ_cb: []u16, // host bf16 [vocab, 256]
+    pred_cb: []u16, // host bf16 [vocab, 256] (only when tree_nodes == 0)
+    succ_cb: []u16, // host bf16 [vocab, 256] (only when tree_nodes == 0)
+    pred_cb_d: u64 = 0, // device bf16 [vocab, 256] (when tree_nodes > 0)
+    succ_cb_d: u64 = 0, // device bf16 [vocab, 256] (when tree_nodes > 0)
 
     // Scratch buffers (fixed for max_batch streams and absorb_rows)
     inv: u64 = 0, // f32 [64]
@@ -94,7 +98,9 @@ pub const Drafter = struct {
     topk_i: u64 = 0, // i32, the same shape
     topk_bad: u64 = 0, // i32 [max_batch * draft_depth, topk_chunks]: a nonfinite logit in the chunk
     hid: u64 = 0, // bf16 [max_batch * draft_depth, 256]
+    sel_edges: u64 = 0, // f32 [max_batch * draft_depth, 16, 16]
     tap_in: u64 = 0, // bf16 [absorb_rows, num_taps * hidden]
+    tap_gather_idx: u64 = 0, // u32 [absorb_rows] source row indices in tap_buf
     fcx: u64 = 0, // bf16 [absorb_rows, hidden]
     hctx: u64 = 0, // bf16 [absorb_rows, hidden]
     k_abs: u64 = 0, // bf16 [absorb_rows, 1024]
@@ -107,18 +113,23 @@ pub const Drafter = struct {
     h_vals_buf: ?cuda.HostBuffer = null,
     h_ids_buf: ?cuda.HostBuffer = null,
     h_hid_buf: ?cuda.HostBuffer = null,
+    h_edges_buf: ?cuda.HostBuffer = null,
     h_vals: []f32 = &.{},
     h_ids: []u32 = &.{},
     h_hid: []u16 = &.{},
+    h_edges: []f32 = &.{},
 
     // Runtime state
     lanes: std.AutoHashMapUnmanaged(*const Stream, *Lane) = .empty,
     pool: std.ArrayList(*Lane) = .empty,
     by_id: std.ArrayList(*Lane) = .empty,
     pieces: std.ArrayList(Piece) = .empty,
+    abs_src: [absorb_rows]u32 = undefined,
     abs_rows: usize = 0,
     made: usize = 0,
     step_ms: f64 = 0,
+    landing: lanes.draft_tree.Landing = .{},
+    tree_nodes: usize = 0,
     costs: [windows]lanes.config.Cost = undefined,
     n_costs: usize = 0,
     shared: [dc.shared_widths.len]lanes.config.Cost = undefined, // verify ms past 16 rows, timed at load
@@ -203,6 +214,9 @@ pub const Drafter = struct {
         const kv_heads_loc = cfg.kv_heads;
         const inter_loc = cfg.inter;
 
+        const no_trees = try @import("sys").environment.read(bool, "TF_NO_TREES", false);
+        const tree_nodes = if (m.kv_fmt != .bf16) try lanes.draft_tree.nodes(dc.block, no_trees) else 0;
+
         const self = try gpa.create(Drafter);
         errdefer gpa.destroy(self);
         self.* = .{
@@ -225,6 +239,7 @@ pub const Drafter = struct {
             .layers = undefined,
             .pred_cb = &.{},
             .succ_cb = &.{},
+            .tree_nodes = tree_nodes,
         };
         errdefer self.deinit();
 
@@ -246,13 +261,22 @@ pub const Drafter = struct {
             self.norm_head_f32 = try self.uploadW(std.mem.sliceAsBytes(f));
         }
         self.sel_proj = try wts.loadProj(gpa, d, s, tk, &ck, &stage, "candidate_selector.hidden_projection", cfg.sel_rank, cfg.hidden, &self.w_bufs, &self.w_bytes);
+        if (self.sel_proj == .bf16 and cfg.sel_rank % 64 == 0 and cfg.hidden % 64 == 0) {
+            const sp_t = try ck.expect("candidate_selector.hidden_projection.weight", .bf16, &.{ cfg.sel_rank, cfg.hidden });
+            self.sel_proj_raw = try self.uploadW(sp_t.bytes);
+        }
 
         const pc = try ck.expect("candidate_selector.predecessor_codebook", .bf16, &.{ cfg.vocab, cfg.sel_rank });
         const sc = try ck.expect("candidate_selector.successor_codebook", .bf16, &.{ cfg.vocab, cfg.sel_rank });
-        self.pred_cb = try gpa.alloc(u16, cfg.vocab * cfg.sel_rank);
-        self.succ_cb = try gpa.alloc(u16, cfg.vocab * cfg.sel_rank);
-        @memcpy(std.mem.sliceAsBytes(self.pred_cb), pc.bytes);
-        @memcpy(std.mem.sliceAsBytes(self.succ_cb), sc.bytes);
+        if (self.tree_nodes > 0) {
+            self.pred_cb_d = try self.uploadW(pc.bytes);
+            self.succ_cb_d = try self.uploadW(sc.bytes);
+        } else {
+            self.pred_cb = try gpa.alloc(u16, cfg.vocab * cfg.sel_rank);
+            self.succ_cb = try gpa.alloc(u16, cfg.vocab * cfg.sel_rank);
+            @memcpy(std.mem.sliceAsBytes(self.pred_cb), pc.bytes);
+            @memcpy(std.mem.sliceAsBytes(self.succ_cb), sc.bytes);
+        }
 
         const q_w_full = cfg.heads * cfg.head_dim;
         const kv_w_full = cfg.kv_heads * cfg.head_dim;
@@ -339,14 +363,18 @@ pub const Drafter = struct {
         self.topk_i = try self.allocS(max_n1 * dc.topk_chunks * 16 * 4);
         self.topk_bad = try self.allocS(max_n1 * dc.topk_chunks * 4);
         self.hid = try self.allocS(max_n1 * cfg.sel_rank * 2);
+        self.sel_edges = try self.allocS(max_n1 * cfg.sel_top_k * cfg.sel_top_k * 4);
         self.tap_in = try self.allocS(absorb_rows * num_taps * cfg.hidden * 2);
+        self.tap_gather_idx = try self.allocS(absorb_rows * 4);
         self.fcx = try self.allocS(absorb_rows * cfg.hidden * 2);
         self.h_vals_buf = try cuda.HostBuffer.alloc(d, max_n1 * cfg.sel_top_k * @sizeOf(f32));
         self.h_ids_buf = try cuda.HostBuffer.alloc(d, max_n1 * cfg.sel_top_k * @sizeOf(u32));
         self.h_hid_buf = try cuda.HostBuffer.alloc(d, max_n1 * cfg.sel_rank * @sizeOf(u16));
+        self.h_edges_buf = try cuda.HostBuffer.alloc(d, max_n1 * cfg.sel_top_k * cfg.sel_top_k * @sizeOf(f32));
         self.h_vals = self.h_vals_buf.?.slice(f32);
         self.h_ids = self.h_ids_buf.?.slice(u32);
         self.h_hid = self.h_hid_buf.?.slice(u16);
+        self.h_edges = self.h_edges_buf.?.slice(f32);
         self.hctx = try self.allocS(absorb_rows * cfg.hidden * 2);
         self.k_abs = try self.allocS(absorb_rows * kv_w * 2);
         self.v_abs = try self.allocS(absorb_rows * kv_w * 2);
@@ -369,6 +397,7 @@ pub const Drafter = struct {
                 max_part = @max(max_part, partOf(tk, rows, self.fc));
             }
         }
+        max_part = @max(max_part, 3 * max_n1 * cfg.sel_rank * 4);
         self.part = try self.allocS(max_part);
         try self.pieces.ensureTotalCapacity(gpa, max_pieces);
         try s.synchronize();
@@ -405,6 +434,7 @@ pub const Drafter = struct {
         if (self.h_vals_buf) |*b| b.free();
         if (self.h_ids_buf) |*b| b.free();
         if (self.h_hid_buf) |*b| b.free();
+        if (self.h_edges_buf) |*b| b.free();
         self.dk.unload();
         self.gpa.destroy(self);
     }
@@ -446,6 +476,7 @@ pub const Drafter = struct {
                 .absorb = run.absorbFn,
                 .hold = run.holdFn,
                 .held = heldFn,
+                .tree = treeFn,
                 .chances = chancesFn,
                 .release = releaseFn,
             },
@@ -468,7 +499,9 @@ pub const Drafter = struct {
             .fixed_block = true,
             .plain_guard = true,
             .batched = true,
-            .chances = true,
+            .trees = self.tree_nodes > 0,
+            .tree_nodes = @intCast(self.tree_nodes),
+            .chances = self.tree_nodes == 0,
             .slack = draft_depth, // the block drafts them all: every hold offers its whole depth
             .stream_bytes = streamBytesFor(self.cfg, self.kv_heads),
             .window_costs = cs,
@@ -505,9 +538,27 @@ pub const Drafter = struct {
         }
     }
 
-    /// Each held draft's chance of landing: the product of its chain's shares up to it.
+    fn treeFn(ptr: *anyopaque, st: *Stream, gpa: std.mem.Allocator) anyerror!?lanes.stream.Held {
+        const self = cast(ptr);
+        const l = self.lanes.get(st) orelse return error.DraftStreamUnknown;
+        if (l.grown == 0) return null;
+        const tokens = try gpa.dupe(u32, l.held[0..l.grown]);
+        errdefer gpa.free(tokens);
+        return .{ .count = @intCast(l.grown), .tokens = tokens, .parents = try gpa.dupe(i32, l.parents[0..l.grown]) };
+    }
+
+    /// Each held draft's chance of landing: grown tree nodes via landing tracker, or chain product.
     fn chancesFn(ptr: *anyopaque, st: *Stream, out: []f64) anyerror!bool {
-        const l = cast(ptr).lanes.get(st) orelse return false;
+        const self = cast(ptr);
+        const l = self.lanes.get(st) orelse return false;
+        if (l.grown > 0) {
+            if (out.len > l.grown) return false;
+            const sampled = st.sampling != null;
+            for (out, l.parents[0..out.len], l.own[0..out.len]) |*o, parent, own| {
+                o.* = self.landing.chance(sampled, own) * (if (parent >= 0) out[@intCast(parent)] else 1);
+            }
+            return true;
+        }
         if (!l.greedy or l.held_len == 0 or out.len > l.held_len) return false;
         var reach: f64 = 1;
         for (out, l.probs[0..out.len]) |*o, p| {
@@ -518,7 +569,7 @@ pub const Drafter = struct {
     }
 
     pub fn calibrate(self: *Drafter) !dr.Facts {
-        return run.calibrate(self);
+        return cal.calibrate(self);
     }
 };
 

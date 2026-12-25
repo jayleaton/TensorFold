@@ -2,6 +2,8 @@
 
 #include "muse_glimmer_kv8_fp8.cuh"
 #include "muse_glimmer_wattn_fp8.cuh"
+#include "muse_glimmer_kv8_segs.cuh"
+#include "muse_glimmer_kv8_fp8_segs.cuh"
 
 // Fused NoPE QK-norm + WHT-128 + paged INT8 K/V cache write (4 warps/block, 1 warp/head, 0 smem).
 extern "C" __global__ void __launch_bounds__(128) tf_mg_qk_kv_i8_wht(const tf_qk::QkSrc in, const tf_qk::QkW nw,
@@ -81,6 +83,52 @@ tf_mg_pattn_gqa_128_i8_wht_gate(const __nv_bfloat16* __restrict__ q, const int8_
                                 __nv_bfloat16* __restrict__ out, int p0, int W, int H, int HK, int G, float scale,
                                 const int* __restrict__ PT, long long PS) {
     tf_mg_kv8::gqa_rows_i8_wht<true>(q, kc, vc, ks, vs, out, p0, W, H, HK, G, scale, PT, PS, gate, gate_ld);
+}
+
+// Batched decode/verify GQA attention over paged i8_wht KV caches (1..16 chain rows/stream).
+extern "C" __global__ void __launch_bounds__(128, 2)
+tf_mg_attn_gqa_128_i8_wht_segs(const tf_mg_kv8::GqaSegsI8 sg, const __nv_bfloat16* __restrict__ q,
+                               const int8_t* __restrict__ kc, const int8_t* __restrict__ vc,
+                               const float* __restrict__ ks, const float* __restrict__ vs,
+                               __nv_bfloat16* __restrict__ out, int H, int HK, int G, float scale, long long PS) {
+    tf_mg_kv8::gqa_segs_i8_wht(sg, q, kc, vc, ks, vs, out, H, HK, G, scale, PS);
+}
+
+// Exact logical-tile tree verify GQA attention over paged i8_wht KV caches (1..16 tree rows/stream).
+extern "C" __global__ void __launch_bounds__(128, 2)
+tf_mg_attn_gqa_128_i8_wht_tree_segs(const tf_mg_kv8::GqaSegsI8 sg, const __nv_bfloat16* __restrict__ q,
+                                    const int8_t* __restrict__ kc, const int8_t* __restrict__ vc,
+                                    const float* __restrict__ ks, const float* __restrict__ vs,
+                                    const uint16_t* __restrict__ anc_mask, __nv_bfloat16* __restrict__ out, int H,
+                                    int HK, int G, float scale, long long PS) {
+    tf_mg_kv8::gqa_tree_segs_i8_wht(sg, q, kc, vc, ks, vs, anc_mask, out, H, HK, G, scale, PS);
+}
+
+// Batched decode/verify GQA attention over paged fp8_wht KV caches (1..16 chain rows/stream, sm_89+).
+extern "C" __global__ void __launch_bounds__(128, 2)
+tf_mg_attn_gqa_128_fp8_wht_segs(const tf_mg_kv8::GqaSegsI8 sg, const __nv_bfloat16* __restrict__ q,
+                                const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
+                                __nv_bfloat16* __restrict__ out, int H, int HK, int G, float scale, long long PS) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    tf_mg_kv8::gqa_segs_fp8_wht(sg, q, kc, vc, out, H, HK, G, scale, PS);
+#else
+    (void)sg; (void)q; (void)kc; (void)vc; (void)out; (void)H; (void)HK; (void)G; (void)scale; (void)PS;
+    __trap();
+#endif
+}
+
+// Exact logical-tile tree verify GQA attention over paged fp8_wht KV caches (1..16 tree rows/stream, sm_89+).
+extern "C" __global__ void __launch_bounds__(128, 2)
+tf_mg_attn_gqa_128_fp8_wht_tree_segs(const tf_mg_kv8::GqaSegsI8 sg, const __nv_bfloat16* __restrict__ q,
+                                     const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
+                                     const uint16_t* __restrict__ anc_mask, __nv_bfloat16* __restrict__ out, int H,
+                                     int HK, int G, float scale, long long PS) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    tf_mg_kv8::gqa_tree_segs_fp8_wht(sg, q, kc, vc, anc_mask, out, H, HK, G, scale, PS);
+#else
+    (void)sg; (void)q; (void)kc; (void)vc; (void)anc_mask; (void)out; (void)H; (void)HK; (void)G; (void)scale; (void)PS;
+    __trap();
+#endif
 }
 
 // Decode/verify split-K attention chunk kernel over paged i8_wht KV caches (28.75 KiB smem).

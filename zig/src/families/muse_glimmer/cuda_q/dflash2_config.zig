@@ -19,6 +19,8 @@ pub const num_layers: usize = 5;
 pub const num_taps: usize = 5;
 pub const attn_chunk: usize = 128;
 pub const attn_shared: u32 = attn_chunk * head_dim * 2 + 4 * block * (head_dim * 2 + 8); // K then V, 4 heads' Q then weights
+pub const attn_1pass_shared: u32 = 2 * 64 * head_dim * 2 + 4 * block * (64 * 2 + 16); // 41984 B: 2x64 K/V + P + 2xtops
+pub const bf16_mm_shared: u32 = 3 * (64 * 64 + 64 * 64) * 2; // 49152 B: 3 stages of 64x64 A and B bf16 tiles
 pub const max_batch: usize = 16; // streams drafted in one GPU batch (16 * 16 = 256 rows)
 pub const absorb_rows: usize = 512;
 pub const max_pieces: usize = 64;
@@ -166,9 +168,13 @@ pub const DKernels = struct {
     conv: Function,
     conv_vec8: Function,
     attn_part: Function,
+    attn_1pass: Function,
     attn_merge: Function,
     topk_part: Function, // tf_fn_df2_topk16 in two launches: 16 vocab chunks a row, then their merge
     topk_merge: Function,
+    sel_edges: Function, // GPU selector edge table [S, depth, 16, 16] f32
+    bf16_mm_sk: Function, // 3-stage cp.async BF16 mma Split-K GEMM (sel_proj)
+    bf16_sk_fixup: Function,
 
     pub fn load(d: *const cuda.Driver) !DKernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -182,6 +188,10 @@ pub const DKernels = struct {
         errdefer mod_m.unload();
         const attn_part = try mod_m.function("tf_mg_draft_attn_part");
         try attn_part.allowDynamicShared(attn_shared);
+        const attn_1pass = try mod_m.function("tf_mg_draft_attn_1pass");
+        try attn_1pass.allowDynamicShared(attn_1pass_shared);
+        const bf16_mm_sk = try mod_m.function("tf_mg_draft_bf16_mm_sk");
+        try bf16_mm_sk.allowDynamicShared(bf16_mm_shared);
         return .{
             .mod_d = mod_d,
             .mod_a = mod_a,
@@ -192,9 +202,13 @@ pub const DKernels = struct {
             .conv = try mod_d.function("tf_rcd_conv"),
             .conv_vec8 = try mod_m.function("tf_mg_draft_conv_vec8"),
             .attn_part = attn_part,
+            .attn_1pass = attn_1pass,
             .attn_merge = try mod_a.function("tf_rcd_attn_merge"),
             .topk_part = try mod_m.function("tf_mg_draft_topk_part"),
             .topk_merge = try mod_t.function("tf_fn_df2_topk16_merge"),
+            .sel_edges = try mod_m.function("tf_mg_draft_sel_edges"),
+            .bf16_mm_sk = bf16_mm_sk,
+            .bf16_sk_fixup = try mod_m.function("tf_mg_draft_bf16_sk_fixup"),
         };
     }
 
@@ -203,6 +217,25 @@ pub const DKernels = struct {
         k.mod_t.unload();
         k.mod_a.unload();
         k.mod_d.unload();
+    }
+
+    /// Launch BF16 MMA Split-K GEMM + deterministic ascending-split fixup (selector hidden projection).
+    pub fn launchBf16MmSk(k: *const DKernels, s: cuda.Stream, x: u64, w: u64, part: u64, out: u64, m: usize, n: usize, k_dim: usize, splits: usize) !void {
+        var sa: cuda.Args = .{};
+        for ([_]u64{ x, w, part, out }) |v| sa.add(v);
+        for ([_]usize{ m, n, k_dim, splits }) |v| sa.add(int(v));
+        try cuda.launch.launch(k.bf16_mm_sk, .{
+            .grid = .{ .x = ceil(m, 64), .y = ceil(n, 64), .z = @intCast(splits) },
+            .block = .{ .x = 128 },
+            .shared = bf16_mm_shared,
+        }, s, &sa);
+        var fa: cuda.Args = .{};
+        for ([_]u64{ part, out }) |v| fa.add(v);
+        for ([_]usize{ m, n, splits }) |v| fa.add(int(v));
+        try cuda.launch.launch(k.bf16_sk_fixup, .{
+            .grid = .{ .x = ceil((m * n) / 2, 256) },
+            .block = .{ .x = 256 },
+        }, s, &fa);
     }
 };
 
@@ -213,6 +246,9 @@ pub const Lane = struct {
     end: u64 = 0,
     held: [draft_depth]u32 = @splat(0),
     held_len: usize = 0,
+    parents: [draft_depth]i32 = @splat(-1),
+    own: [draft_depth]f64 = @splat(0),
+    grown: usize = 0,
     probs: [draft_depth]f32 = @splat(0), // each held draft's share of its row's candidate scores
     greedy: bool = false, // held for a greedy stream: a sampled one's drafts have no chances
 };

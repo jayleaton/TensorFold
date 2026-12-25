@@ -145,8 +145,8 @@ pub const Q2Fuse = struct {
             a.add(self.alpha[0]);
             for ([_]u64{ self.dev[5], self.dev[6] }) |v| a.add(v);
             a.add(self.alpha[1]);
-            for ([_]u64{ self.out_dev[0], self.out_dev[1] }) |v| a.add(v);
             a.add(self.g_out);
+            for ([_]u64{ self.out_dev[0], self.out_dev[1] }) |v| a.add(v);
             for ([_]usize{ rows, x.n, x.k, @min(rows_t, 8) }) |v| a.add(@as(c_int, @intCast(v)));
             try cuda.launch.launch(self.frag_q2, .{ .grid = .{ .x = @intCast(rows_t * ((x.n + 63) / 64)) }, .block = .{ .x = threads2 }, .shared = smem2 }, self.rig.s, &a);
         }

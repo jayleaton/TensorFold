@@ -255,3 +255,106 @@ test "draft_tree: short output buffers bound grow and lanesOf instead of writing
     const ragged: shape.Shape = .{ .parents = @constCast(&[_]i32{ -1, -1 }), .depths = @constCast(&[_]u8{0}), .ranks = @constCast(&[_]u8{ 0, 1 }), .expected = 0 };
     try t.expectError(error.BadLanes, dt.lanesOf(c, 0, 1, &ragged, &out));
 }
+
+test "draft_tree: precomputed selector edges match codebook walks and refuse nonfinite edges" {
+    const t = std.testing;
+    const rank = 2;
+    var ids_apart: [8]u32 = undefined;
+    var logits_apart: [8]f32 = undefined;
+    const unary = [2][4]f32{ .{ 3, 2.5, 0, -1 }, .{ 2, 1.5, -5, 1 } };
+    for (0..2) |r| for (0..4) |j| {
+        ids_apart[r * 4 + j] = @intCast(4 * r + j);
+        logits_apart[r * 4 + j] = unary[r][j];
+    };
+    const hp_apart = [_]f32{ 1.0, -1.5, 2.0, 0.5 };
+    var books: [8 * rank]u16 = undefined;
+    for (&books, 0..) |*b, i| b.* = @truncate(@as(u32, @bitCast(@as(f32, @floatFromInt(i % 5)) * 0.5 - 1)) >> 16);
+    var edges_buf: [2 * 4 * 4]f32 = @splat(0);
+    for (0..2) |r| for (0..4) |s_idx| {
+        const pred_tok: u32 = if (r == 0) 6 else ids_apart[(r - 1) * 4 + s_idx];
+        for (0..4) |c_idx| {
+            const cand_tok = ids_apart[r * 4 + c_idx];
+            var e: f32 = 0;
+            for (0..rank) |k| {
+                const p_v: f32 = @bitCast(@as(u32, books[pred_tok * rank + k]) << 16);
+                const c_v: f32 = @bitCast(@as(u32, books[cand_tok * rank + k]) << 16);
+                e += p_v * hp_apart[r * rank + k] * c_v;
+            }
+            edges_buf[(r * 4 + s_idx) * 4 + c_idx] = e;
+        }
+    };
+    const ls: shape.Shape = .{ .parents = @constCast(&[_]i32{ -1, -1, 0 }), .depths = @constCast(&[_]u8{ 0, 0, 1 }), .ranks = @constCast(&[_]u8{ 0, 1, 0 }), .expected = 0 };
+    for ([_]?Sampling{ null, .{ .seed = 3, .temperature = 0.8 } }) |sampling| {
+        const ref_c: dt.Candidates = .{
+            .topk = 4,
+            .rank = rank,
+            .predecessor = &books,
+            .successor = &books,
+            .sampling = sampling,
+            .position = 9,
+            .apart = .{ .ids = &ids_apart, .logits = &logits_apart, .projected = &hp_apart },
+        };
+        const edge_c: dt.Candidates = .{
+            .topk = 4,
+            .rank = rank,
+            .predecessor = &.{},
+            .successor = &.{},
+            .sampling = sampling,
+            .position = 9,
+            .apart = .{ .ids = &ids_apart, .logits = &logits_apart, .projected = &.{} },
+            .edges = &edges_buf,
+        };
+        var x: [3]u32 = undefined;
+        var y: [3]u32 = undefined;
+        try dt.chain(ref_c, 6, x[0..2]);
+        try dt.chain(edge_c, 6, y[0..2]);
+        try t.expectEqualSlices(u32, x[0..2], y[0..2]);
+        try dt.lanesOf(ref_c, 6, 2, &ls, &x);
+        try dt.lanesOf(edge_c, 6, 2, &ls, &y);
+        try t.expectEqualSlices(u32, &x, &y);
+        var tok0: [6]u32 = undefined;
+        var tok1: [6]u32 = undefined;
+        var par0: [6]i32 = undefined;
+        var par1: [6]i32 = undefined;
+        var own0: [6]f64 = undefined;
+        var own1: [6]f64 = undefined;
+        const n0 = try dt.grow(64, ref_c, 6, 2, 6, &tok0, &par0, &own0);
+        const n1 = try dt.grow(64, edge_c, 6, 2, 6, &tok1, &par1, &own1);
+        try t.expectEqual(n0, n1);
+        try t.expectEqualSlices(u32, tok0[0..n0], tok1[0..n1]);
+        try t.expectEqualSlices(i32, par0[0..n0], par1[0..n1]);
+        for (own0[0..n0], own1[0..n1]) |o0, o1| try t.expectApproxEqAbs(o0, o1, 1e-6);
+    }
+    edges_buf[0] = std.math.nan(f32);
+    try expectNonfiniteAllPaths(.{
+        .topk = 4,
+        .rank = rank,
+        .predecessor = &.{},
+        .successor = &.{},
+        .apart = .{ .ids = &ids_apart, .logits = &logits_apart, .projected = &.{} },
+        .edges = &edges_buf,
+    }, 6, 2);
+}
+
+test "DSpine table: each row's pick follows its sender's row; unary logits alone (no second pass) pick otherwise" {
+    var words: [2 * lp_words * 4]u8 = @splat(0);
+    const w = std.mem.bytesAsSlice(u32, &words);
+    for (0..2) |r| for (0..2) |j| {
+        w[r * lp_words + 2 + j] = @intCast(10 * (r + 1) + j);
+        w[r * lp_words + 2 + dt.lp_top + j] = @bitCast(@as(f32, if (j == 0) 1 else 0));
+    };
+    const table = [2][2][2]f32{ .{ .{ 1, 0 }, .{ 1, 0 } }, .{ .{ 0, 2 }, .{ 3, 0 } } };
+    const none: [1]u16 = .{0};
+    var c: dt.Candidates = .{ .words = &words, .projected = std.mem.asBytes(&table), .topk = 2, .rank = 1, .predecessor = &none, .successor = &none, .table = true };
+    var out: [2]u32 = undefined;
+    try dt.chain(c, 7, &out);
+    try std.testing.expectEqualSlices(u32, &.{ 10, 21 }, &out);
+    const lanes_shape: shape.Shape = .{ .parents = @constCast(&[_]i32{ -1, 0 }), .depths = @constCast(&[_]u8{ 0, 1 }), .ranks = @constCast(&[_]u8{ 1, 0 }), .expected = 0 };
+    try dt.lanesOf(c, 7, 2, &lanes_shape, &out);
+    try std.testing.expectEqualSlices(u32, &.{ 11, 20 }, &out);
+    c.table = false;
+    c.projected = std.mem.sliceAsBytes(none[0..1]);
+    c.rank = 0;
+    try dt.chain(c, 7, &out);
+    try std.testing.expectEqualSlices(u32, &.{ 10, 20 }, &out);
+}

@@ -32,6 +32,8 @@ pub const Chain = struct {
     slot: usize,
     p0: usize,
     tokens: []const u32,
+    /// Tree parent index per row (row 0: -1); null for a sequential chain.
+    parents: ?[]const i32 = null,
     /// A prompt chunk's image rows: the tower's bf16 rows [*, hidden] at `rows`, copied over the embeddings.
     images: ?Images = null,
 };
@@ -41,6 +43,9 @@ pub const Images = struct { rows: u64, copies: []const vision.splice.Copy };
 pub const Scratch = struct {
     ids: u64, // i32 [prompt_rows]
     pos: u64, // i32 [prompt_rows]
+    rope_pos: u64, // i32 [round_rows] tree depth positions for sliding RoPE
+    anc_mask: u64, // u16 [round_rows] tree ancestor bitmasks
+    depth: u64, // u8 [round_rows] tree depth per row
     slot: u64, // i32 [prompt_rows]
     meta: u64, // i32 [round_rows]
     h: u64, // bf16 [prompt_rows, hidden]
@@ -65,6 +70,7 @@ pub const Scratch = struct {
     q4_inv: u64, // fp32 [prompt_rows] per-token 1 / global scale
     q4_row_state: u64, // u32 [256] self-resetting row-tile arrival/reset counters for fused gemm2+norm
     rope_cs: u64, // fp32 [2, prompt_rows, head_dim / 2] precomputed prompt RoPE cos and sin tables
+    q4_sk: u64, // fp32 [round_rows * 2 * 2560] Fixed-Zone Split-K partials scratch (5.24 MB)
 };
 
 pub const Model = struct {
@@ -89,6 +95,7 @@ pub const Model = struct {
     n_taps: usize = 0,
     tap_buf: ?DeviceBuffer = null,
     graphs: [17]?cuda.graph.Exec = @splat(null),
+    tree_graphs: [17]?cuda.graph.Exec = @splat(null),
     graph_taps: usize = 0, // tap count the cached graphs were captured with
 
     pub fn pageElems(m: *const Model) usize {
@@ -326,6 +333,9 @@ pub const Model = struct {
         m.s = .{
             .ids = try m.alloc(r * 4),
             .pos = try m.alloc(r * 4),
+            .rope_pos = try m.alloc(round_rows * 4),
+            .anc_mask = try m.alloc(round_rows * 2),
+            .depth = try m.alloc(round_rows),
             .slot = try m.alloc(r * 4),
             .meta = try m.alloc(round_rows * 4),
             .h = try m.alloc(r * h * 2),
@@ -350,6 +360,7 @@ pub const Model = struct {
             .q4_inv = try m.alloc(r * 4),
             .q4_row_state = try m.alloc(256 * 4),
             .rope_cs = try m.alloc(r * c.head_dim * 4),
+            .q4_sk = try m.alloc(round_rows * 2 * 2560 * 4),
         };
         if (m.planned != null) return;
         const inv = inverseFrequencies(m.w.config.rope_theta);
@@ -360,6 +371,10 @@ pub const Model = struct {
 
     pub fn clearGraphs(m: *Model) void {
         for (&m.graphs) |*g| {
+            if (g.*) |*ex| ex.deinit();
+            g.* = null;
+        }
+        for (&m.tree_graphs) |*g| {
             if (g.*) |*ex| ex.deinit();
             g.* = null;
         }

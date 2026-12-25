@@ -81,6 +81,7 @@ pub const RopeCs = struct {
         for ([_]u64{ self.dev[0], self.dev[1], self.dev[2] }) |v| a.add(v);
         a.add(@as(c_int, @intCast(p0)));
         a.add(@as(c_int, @intCast(self.shape.rows)));
+        a.add(@as(u64, 0));
         try cuda.launch.launch(self.fn_k, .{ .grid = .{ .x = @intCast((self.shape.rows * 64 + 255) / 256) }, .block = .{ .x = 256 } }, self.rig.s, &a);
         try self.rig.s.synchronize();
     }
@@ -297,6 +298,8 @@ pub const QkvgSliding = struct {
             a.add(qk_eps);
             a.add(@as(c_int, @intCast(@min(rows_t, 12))));
             a.add(@as(c_int, 0));
+            a.add(@as(u64, 0));
+            a.add(@as(u64, 0));
             try cuda.launch.launch(self.frag_fn, .{ .grid = .{ .x = @intCast(rows_t * (2 * x.n + 2 * kv_heads)) }, .block = .{ .x = threads2 }, .shared = smem2 }, self.rig.s, &a);
         }
         try self.rig.s.synchronize();
@@ -458,6 +461,9 @@ pub const QkvgFull = struct {
             for ([_]usize{ self.p0, rows, x.n, kv_heads, x.k }) |v| a.add(@as(c_int, @intCast(v)));
             a.add(qk_eps);
             a.add(@as(c_int, @intCast(@min(rows_t, 8))));
+            a.add(@as(c_int, 0));
+            a.add(@as(u64, 0));
+            a.add(@as(u64, 0));
             a.add(@as(c_int, 0));
             try cuda.launch.launch(self.frag_fn, .{ .grid = .{ .x = @intCast(rows_t * (2 * x.n + 2 * kv_heads)) }, .block = .{ .x = threads2 }, .shared = smem2 }, self.rig.s, &a);
         }

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -27,24 +28,21 @@ __device__ __forceinline__ void unpack8(uint4 v, float (&f)[8]) {
 // The larger, or a NaN when either is: a row or block holding a NaN keeps it.
 __device__ __forceinline__ float max_nan(float a, float b) { return (a > b || a != a) ? a : b; }
 
-// Hardware E2M1x2 conversion on sm_12xa with -0 nibble cleared to +0: bit-exact to nvfp4q::e2m1 on all inputs.
+// Hardware E2M1x2 encode/decode on sm_12xa: bit-exact to nvfp4q::e2m1 and nvfp4q::e2m1_mag.
 __device__ __forceinline__ uint32_t cvt_e2m1x2(float a, float b) {
     uint32_t r;
     asm("{ .reg .b8 d; cvt.rn.satfinite.e2m1x2.f32 d, %2, %1; cvt.u32.u8 %0, d; }\n" : "=r"(r) : "f"(a), "f"(b));
     return r;
 }
-
+__device__ __forceinline__ float2 cvt_e2m1x2_f32(uint32_t b8) {
+    uint32_t h2;
+    asm volatile("{ .reg .b8 s; cvt.u8.u32 s, %1; cvt.rn.f16x2.e2m1x2 %0, s; }\n" : "=r"(h2) : "r"(b8));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+}
 __device__ __forceinline__ uint32_t clear_neg_zero(uint32_t w) {
     const uint32_t nz = (w | (w >> 1) | (w >> 2)) & 0x11111111u;
     return w & ~((~nz & 0x11111111u) << 3);
 }
-
-__device__ __forceinline__ float2 cvt_f32x2_e2m1x2(uint32_t byte_u32) {
-    uint32_t h2;
-    asm("{ .reg .b8 s; cvt.u8.u32 s, %1; cvt.rn.f16x2.e2m1x2 %0, s; }\n" : "=r"(h2) : "r"(byte_u32));
-    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
-}
-
 // One 16-input block of floats as e2m1 codes under global scale g; f becomes the residual f - decoded when RES.
 template <bool RES>
 __device__ __forceinline__ uint32_t block4f(float (&f)[16], float g, uint2& w) {
@@ -65,8 +63,8 @@ __device__ __forceinline__ uint32_t block4f(float (&f)[16], float g, uint2& w) {
         const float deq = sc.mul != 0.0f ? __fdiv_rn(1.0f, sc.mul) : 0.0f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const float2 d0 = cvt_f32x2_e2m1x2((c[0] >> (8 * j)) & 0xffu);
-            const float2 d1 = cvt_f32x2_e2m1x2((c[1] >> (8 * j)) & 0xffu);
+            const float2 d0 = cvt_e2m1x2_f32((c[0] >> (8 * j)) & 0xffu);
+            const float2 d1 = cvt_e2m1x2_f32((c[1] >> (8 * j)) & 0xffu);
             f[2 * j] = __fsub_rn(f[2 * j], __fmul_rn(d0.x, deq));
             f[2 * j + 1] = __fsub_rn(f[2 * j + 1], __fmul_rn(d0.y, deq));
             f[8 + 2 * j] = __fsub_rn(f[8 + 2 * j], __fmul_rn(d1.x, deq));
@@ -75,7 +73,6 @@ __device__ __forceinline__ uint32_t block4f(float (&f)[16], float g, uint2& w) {
     }
     return sc.sf8;
 }
-
 // One 16-input bf16 block as e2m1 codes under global scale g: its e4m3 scale byte and two code words.
 __device__ __forceinline__ uint32_t block4(const uint4* src, float g, uint2& w) {
     float f[16];
@@ -83,7 +80,6 @@ __device__ __forceinline__ uint32_t block4(const uint4* src, float g, uint2& w) 
     unpack8(src[1], *reinterpret_cast<float(*)[8]>(f + 8));
     return block4f<false>(f, g, w);
 }
-
 __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t s) {
     uint32_t r;
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(s));
@@ -170,22 +166,36 @@ __device__ __forceinline__ void bulk(uint32_t dst, const void* src, int bytes, u
         "l"(src), "r"(bytes), "r"(bar), "l"(pol)
         : "memory");
 }
+__device__ __forceinline__ uint64_t l2_evict_normal() {
+    uint64_t policy = 0;
+    asm volatile("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;\n" : "=l"(policy));
+    return policy;
+}
+
+// Stage layout: standard [AH][KS*PAIR][A_BM] for BM != 192; 6-piece split (128 + 64 rows) for BM == 192.
+template <int BM, int NB, int KS, int PAIR>
+struct StageMem {
+    static constexpr int AH = BM == 256 ? 2 : 1, A_BM = BM / AH;
+    uint4 a[AH][KS * PAIR][A_BM][2];  // PAIR 2: a 64-input step's hi then lo rows
+    uint32_t sa[AH][KS * PAIR][A_BM];
+    uint2 b[NB][KS][256];
+    uint32_t sb[NB][KS][64];
+};
+template <int NB>
+struct StageMem<192, NB, 1, 2> {
+    uint4 a0[2][128][2]; uint32_t sa0[2][128]; uint4 a1[2][64][2]; uint32_t sa1[2][64];
+    uint2 b[NB][1][256]; uint32_t sb[NB][1][64];
+};
 
 // Tile geometry: BMxBN, WMxWN compute warps (+1 copy warp when COPY), STAGES of KS 64-input steps, PAIR A planes.
 template <int BM_, int BN_, int WM_, int WN_, int STAGES_, int KS_ = 2, int PAIR_ = 1, bool COPY_ = false,
-          bool DB_A_ = false>
+          bool DB_A_ = false, bool EVICT_B_ = true>
 struct Geo {
     static constexpr int BM = BM_, BN = BN_, WM = WM_, WN = WN_, STAGES = STAGES_, KS = KS_, PAIR = PAIR_;
-    static constexpr bool COPY = COPY_, DB_A = DB_A_;
+    static constexpr bool COPY = COPY_, DB_A = DB_A_, EVICT_B = EVICT_B_;
     static constexpr int WARPS = WM * WN, THREADS = (WARPS + (COPY ? 1 : 0)) * 32;
     static constexpr int MT = BM / WM / 16, NT = BN / WN / 8, NB = BN / 64;
-    static constexpr int AH = BM == 256 ? 2 : 1, A_BM = BM / AH;  // BM 256: two 128-row tiles
-    struct Stage {
-        uint4 a[AH][KS * PAIR][A_BM][2];  // PAIR 2: a 64-input step's hi then lo rows
-        uint32_t sa[AH][KS * PAIR][A_BM];
-        uint2 b[NB][KS][256];
-        uint32_t sb[NB][KS][64];
-    };
+    using Stage = StageMem<BM, NB, KS, PAIR>;
     static constexpr int BYTES = sizeof(Stage), BAR = STAGES * BYTES;
     // Warp wn j-th 8-col fragment; SwiGLU pairs NT/2 gate and up fragments in place.
     template <int OUT>
@@ -194,29 +204,42 @@ struct Geo {
     }
     static constexpr int SMEM = BAR + 2 * STAGES * 8;
     static_assert(BYTES == KS * (PAIR * BM * 36 + NB * 2304), "a stage is exactly its bulk copies");
-    static_assert(((BM <= 128 && 128 % BM == 0) || BM == 256) && BM >= 16 && STAGES >= 3 &&
-                      (BM == 128 || PAIR == 2) && (BM != 256 || KS == 1) && (BM == 128 || (!COPY && !DB_A)),
-                  "tf_mg4_quant 128-row blocks: BM < 128 slices one, BM 256 pairs two; a stage refilled before use");
+    static_assert(((BM <= 128 && 128 % BM == 0) || BM == 192 || BM == 256) && BM >= 16 && STAGES >= 3 &&
+                      (BM == 128 || PAIR == 2) && (BM <= 128 || KS == 1) && (BM == 128 || BM == 192 || (!DB_A && !COPY)),
+                  "tf_mg4_quant 128-row blocks: BM < 128 slices one, BM 192/256 spans two; a stage refilled before use");
 };
 
 using Wide = Geo<128, 256, 1, 8, 3, 2>;
 using Narrow = Geo<128, 192, 1, 8, 4, 2>;
 using Decode = Geo<128, 128, 1, 8, 3, 2>;
-using Pair1 = Geo<128, 128, 1, 8, 4, 1, 1, true, true>;
-using Pair1Swi = Geo<128, 128, 1, 8, 3, 2, 1, true, true>;
 using Narrow2 = Geo<128, 192, 1, 8, 5, 1, 2>;
-using Pair2 = Geo<128, 128, 1, 8, 3, 1, 2, true, true>;
+#if TF_QMM_FRAG
+using Pair1 = Geo<128, 128, 2, 4, 5, 1, 1, true, true, false>;
+using Pair1Swi = Geo<128, 128, 2, 4, 4, 1, 1, true, true, false>;
+using Pair2 = Geo<128, 128, 2, 4, 3, 1, 2, true, true, false>;
+using Dec2Swi64 = Geo<64, 128, 2, 4, 5, 1, 2, false, false, false>;
+using Dec2Out64W = Geo<64, 128, 2, 4, 5, 1, 2, false, false, false>;
+#else
+using Pair1 = Geo<128, 128, 1, 8, 5, 1, 1, true, true, false>;
+using Pair1Swi = Geo<128, 128, 1, 8, 4, 1, 1, true, true, false>;
+using Pair2 = Geo<128, 128, 1, 8, 3, 1, 2, true, true, false>;
+using Dec2Swi64 = Geo<64, 128, 1, 8, 5, 1, 2, false, false, false>;
+using Dec2Out64W = Geo<64, 128, 1, 8, 5, 1, 2, false, false, false>;
+#endif
+using Pair1Ks2 = Geo<128, 128, 2, 4, 5, 2, 1, true, true, false>;
+using Pair2Snake = Geo<128, 128, 1, 8, 3, 1, 2, true, true, false>;
 // Decode and verify two-term tiles for 1 to 256 rows: the same sums in the same order as Narrow2 and Pair2.
 using Dec2Swi16 = Geo<16, 128, 1, 4, 4, 2, 2>;
-using Dec2Swi64 = Geo<64, 128, 1, 8, 4, 1, 2>;
 using Dec2Swi256 = Geo<256, 128, 2, 4, 4, 1, 2>;
 using Dec2Out16 = Geo<16, 64, 1, 4, 4, 2, 2>;
-using Dec2Out64 = Geo<64, 64, 2, 2, 4, 1, 2>;
-using Dec2Out64W = Geo<64, 128, 1, 8, 4, 1, 2>;
-static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Decode::SMEM == 55344 && Pair1::SMEM == 36928 &&
-              Pair1Swi::SMEM == 55344 && Narrow2::SMEM == 80720 && Pair2::SMEM == 41520 && Pair2::THREADS == 288);
-static_assert(Dec2Swi16::SMEM == 46144 && Dec2Swi64::SMEM == 36928 && Dec2Swi256::SMEM == 92224 &&
-              Dec2Out16::SMEM == 27712 && Dec2Out64::SMEM == 27712 && Dec2Out64W::SMEM == 36928);
+using Dec2Out64 = Geo<64, 64, 2, 2, 4, 1, 2, false, false, false>;
+using Dec2Out192 = Geo<192, 128, 3, 4, 5, 1, 2, true, true, true>;
+static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Decode::SMEM == 55344 && Pair1::SMEM == 46160 &&
+              Pair1Swi::SMEM == 36928 && Pair1Ks2::SMEM == 92240 && Narrow2::SMEM == 80720 && Pair2::SMEM == 41520 &&
+              Pair2::THREADS == 288 && Pair2Snake::SMEM == 41520 && Pair2Snake::THREADS == 288);
+static_assert(Dec2Swi16::SMEM == 46144 && Dec2Swi64::SMEM == 46160 &&
+              Dec2Swi256::SMEM == 92224 && Dec2Out16::SMEM == 27712 && Dec2Out64::SMEM == 27712 &&
+              Dec2Out64W::SMEM == 46160 && Dec2Out192::SMEM == 92240 && Dec2Out192::THREADS == 416);
 
 struct Operands {
     const uint8_t* codes;
@@ -265,18 +288,21 @@ struct Mainloop {
         }
         __syncthreads();
         tf_common::pdl_wait();
-        // A pieces: BM 128 codes and scales; BM 256 both for two row tiles; BM < 128 a slice of each step's plane
         constexpr int A_PIECES = BM == 128 ? 2 : (BM == 256 ? 4 : 2 * KS * PAIR);
         constexpr int PROD = G::COPY ? G::WARPS : 0, PIECES = A_PIECES + 2 * NB;
-        static_assert(PIECES <= 32, "a lane a piece");
+        constexpr bool CAN_HALF = (BM == 128 && WM == 2 && G::COPY && KS == 1 && !B1);
+        const bool do_half = CAN_HALF ? (m0 + 64 >= o.M) : false;
+        const int active_pieces = (CAN_HALF && PAIR == 2) ? (do_half ? PIECES + 2 : PIECES) : PIECES;
+        const int expect_bytes = CAN_HALF ? (do_half ? BYTES - PAIR * 2304 : BYTES) : BYTES;
+        static_assert(PIECES + (CAN_HALF && PAIR == 2 ? 2 : 0) <= 32, "a lane a piece");
         const uint8_t* src = nullptr;
         uint32_t dst = 0, stride = 0, xfer = 0;
         uint64_t pol = 0;
-        if (warp == PROD && lane < PIECES) {
+        if (warp == PROD && lane < active_pieces) {
             if (lane < A_PIECES) {
                 if constexpr (BM == 128) {
                     stride = (lane == 0 ? 4096 : 512) * PAIR;
-                    xfer = KS * stride;
+                    xfer = CAN_HALF ? (do_half ? (lane == 0 ? 2048 : 256) : KS * stride) : KS * stride;
                     src = (lane == 0 ? codes : xs) + static_cast<size_t>(rt) * KG * stride;
                     dst = lane == 0 ? offsetof(Stage, a) : offsetof(Stage, sa);
                 } else if constexpr (BM == 256) {
@@ -296,7 +322,7 @@ struct Mainloop {
                     dst = (is_sa ? offsetof(Stage, sa) : offsetof(Stage, a)) + uh * xfer;
                 }
                 pol = tf_common::l2_evict_last_policy();
-            } else {
+            } else if (lane < PIECES) {
                 const int bt = (lane - A_PIECES) % NB, sc = (lane - A_PIECES) / NB;
                 const bool second = OUT != BF16 && bt >= NB / 2;
                 const int tile = min(n0 / 64 + (OUT != BF16 ? bt % (NB / 2) : bt), NBt - 1);
@@ -305,14 +331,22 @@ struct Mainloop {
                 src = (sc ? (second ? ws2 : ws) : reinterpret_cast<const uint8_t*>(second ? w2 : w)) +
                       static_cast<size_t>(tile) * KG * stride;
                 dst = sc ? offsetof(Stage, sb) + bt * KS * 256 : offsetof(Stage, b) + bt * KS * 2048;
-                pol = tf_common::l2_evict_first_policy();
+                pol = G::EVICT_B ? tf_common::l2_evict_first_policy() : l2_evict_normal();
+            } else if constexpr (CAN_HALF && PAIR == 2) {
+                const bool is_sa = (lane == PIECES + 1);
+                stride = is_sa ? 1024 : 8192;
+                xfer = is_sa ? 256 : 2048;
+                src = (is_sa ? xs : codes) + static_cast<size_t>(rt) * KG * stride + (is_sa ? 512 : 4096);
+                dst = (is_sa ? offsetof(Stage, sa) + 512 : offsetof(Stage, a) + 4096);
+                pol = tf_common::l2_evict_last_policy();
             }
         }
         auto issue = [&](int s, int step) {
             const uint32_t bar = full + s * 8;
-            if (lane == 0) mbar_expect(bar, BYTES);
+            if (lane == 0) mbar_expect(bar, expect_bytes);
             __syncwarp();
-            if (lane < PIECES) bulk(base + s * BYTES + dst, src + static_cast<size_t>(step) * KS * stride, xfer, bar, pol);
+            if (lane < active_pieces)
+                bulk(base + s * BYTES + dst, src + static_cast<size_t>(step) * KS * stride, xfer, bar, pol);
         };
         if constexpr (G::COPY) {
             if (warp == PROD) {
@@ -332,6 +366,17 @@ struct Mainloop {
 #pragma unroll
             for (int s = 0; s < STAGES - 1; ++s)
                 if (s < steps) issue(s, s);
+        }
+        if constexpr (CAN_HALF) {
+            if (do_half && wm == 1) {
+                for (int step = 0; step < steps; ++step) {
+                    const int s = step % STAGES;
+                    mbar_wait(full + s * 8, (step / STAGES) & 1);
+                    __syncwarp();
+                    if (lane == 0) mbar_arrive(empty + s * 8);
+                }
+                return true;
+            }
         }
 #pragma unroll
         for (int i = 0; i < MT; ++i)
@@ -509,15 +554,88 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
                                      const uint8_t* __restrict__ ws, float alpha, const uint32_t* __restrict__ w2,
                                      const uint8_t* __restrict__ ws2, float alpha2, __nv_bfloat16* __restrict__ out,
                                      int M, int N, int K, int group, uint32_t* __restrict__ row_amax = nullptr) {
-    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, MT = G::MT, NT = G::NT;
+    constexpr int BM = G::BM, BN = G::BN, MT = G::MT, NT = G::NT;
     static_assert(OUT != SWIGLU || NT % 2 == 0, "SwiGLU pairs half a warp's fragments with the other half");
-    static_assert(!AMAX || (WM == 1 && OUT == SWIGLU), "AMAX assumes 1xWN SwiGLU tile");
+    static_assert(!AMAX || OUT == SWIGLU, "AMAX assumes SwiGLU tile");
     constexpr int TN = OUT == SWIGLU ? BN / 2 : BN;
     const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, BM, TN, group);
     float acc[MT][NT][4];
     if (!Mainloop<G, OUT, B1>::run(Operands{codes, xs, w, ws, w2, ws2, M, N, K}, at.x, at.y, acc)) return;
     const int2 at2 = qmm_frag::tile_of(static_cast<int>(fresh_ctaid()), M, N, BM, TN, group);
     gemm_epilogue<G, OUT, AMAX>(acc, inv, alpha, alpha2, out, M, N, at2.x, at2.y, row_amax);
+}
+
+// Fused gate|up + SwiGLU + two-term NVFP4 quant via SMEM staging into down's 128-row tiles; bit-exact across M.
+template <class G, bool B1 = false>
+__device__ __forceinline__ void gemm_swiglu_q2(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                               const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                               const uint8_t* __restrict__ ws, float alpha,
+                                               const uint32_t* __restrict__ w2, const uint8_t* __restrict__ ws2,
+                                               float alpha2, float g_out, uint8_t* __restrict__ codes_out,
+                                               uint8_t* __restrict__ scales_out, int M, int N, int K, int group) {
+    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, WN = G::WN, MT = G::MT, NT = G::NT, NB = G::NB;
+    constexpr int LD = 72, C_THR = G::WARPS * 32;
+    static_assert(BN == 128 && BM * LD * 2 <= G::SMEM, "64-col SwiGLU tile fits in mainloop SMEM");
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const int wm = warp / WN, wn = warp % WN;
+    const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, BM, 64, group);
+    const int m0 = at.x, n0 = at.y;
+    float acc[MT][NT][4];
+    if (!Mainloop<G, SWIGLU, B1>::run(Operands{codes, xs, w, ws, w2, ws2, M, N, K}, m0, n0, acc)) return;
+    extern __shared__ __align__(128) unsigned char smem_raw[];
+    if constexpr (G::COPY) {
+        static_assert(C_THR == 256, "named barrier matches compute thread count");
+        asm volatile("bar.sync 1, 256;\n" ::: "memory");
+    } else {
+        __syncthreads();
+    }
+    __nv_bfloat16* s_y = reinterpret_cast<__nv_bfloat16*>(smem_raw);
+#pragma unroll
+    for (int i = 0; i < MT; ++i)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int r_loc = wm * (BM / WM) + i * 16 + g + h * 8;
+            const int row = m0 + r_loc;
+            if (row < M) {
+                const float iv = inv ? inv[row] : 1.0f;
+#pragma unroll
+                for (int j = 0; j < NT / 2; ++j) {
+                    const int col_loc = (G::template frag<SWIGLU>(wn, j) % (NB * 4)) * 8 + t * 2;
+                    if (n0 + col_loc >= N) continue;
+                    float v[2];
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const float gt = __bfloat162float(__float2bfloat16_rn(acc[i][j][2 * h + e] * alpha * iv));
+                        const float u =
+                            __bfloat162float(__float2bfloat16_rn(acc[i][j + NT / 2][2 * h + e] * alpha2 * iv));
+                        v[e] = __fmul_rn(__fmul_rn(gt, tf_common::sigmoid_rn(gt)), u);
+                    }
+                    *reinterpret_cast<__nv_bfloat162*>(s_y + r_loc * LD + col_loc) = __floats2bfloat162_rn(v[0], v[1]);
+                }
+            }
+        }
+    if constexpr (G::COPY) {
+        asm volatile("bar.sync 1, 256;\n" ::: "memory");
+    } else {
+        __syncthreads();
+    }
+    for (int b = threadIdx.x; b < BM * 4; b += C_THR) {
+        const int r_loc = b >> 2, q = b & 3;
+        const int row = m0 + r_loc, blk = (n0 >> 4) + q;
+        if (row < M && blk * 16 < N) {
+            const uint4* src = reinterpret_cast<const uint4*>(s_y + r_loc * LD + q * 16);
+            float f[16];
+            unpack8(src[0], *reinterpret_cast<float(*)[8]>(f));
+            unpack8(src[1], *reinterpret_cast<float(*)[8]>(f + 8));
+            uint2 hi, lo;
+            const uint32_t sf_hi = block4f<true>(f, g_out, hi);
+            const uint32_t sf_lo = block4f<false>(f, g_out, lo);
+            const int at2 = (blk >> 2) * 8 + (blk & 3);
+            put(codes_out, scales_out, row, at2, 2 * N, hi, sf_hi);
+            put(codes_out, scales_out, row, at2 + 4, 2 * N, lo, sf_lo);
+        }
+    }
+    tf_common::pdl_launch();
 }
 
 __device__ __forceinline__ void load8w(const float* __restrict__ w, float (&v)[8]) {

@@ -149,7 +149,7 @@ wattn_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kv_bu
                    int p0, int W_, int H_, int HK_, int G_, float scale, int win, int k0_base, int n_tiles,
                    const __nv_bfloat16* __restrict__ gate = nullptr, int gate_ld = 0,
                    uint8_t* __restrict__ codes_out = nullptr, uint8_t* __restrict__ scales_out = nullptr,
-                   float g_out = 0.0f) {
+                   float g_out = 0.0f, int out_row0 = 0) {
     using namespace tf_prefill_attention;
     if (W_ <= 0) return;
     extern __shared__ uint4 smem[];
@@ -459,7 +459,7 @@ wattn_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kv_bu
         }
     if constexpr (Q2) {
         __syncthreads();
-        store_q2_smem<16>(smem_y, row0, head - hw, W_, H_, g_out, codes_out, scales_out);
+        store_q2_smem<16>(smem_y, row0, head - hw, W_, H_, g_out, codes_out, scales_out, out_row0);
     }
 }
 

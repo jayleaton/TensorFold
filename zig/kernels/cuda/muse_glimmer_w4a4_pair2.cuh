@@ -254,13 +254,13 @@ __device__ __forceinline__ void gemm_pair2(const uint8_t* __restrict__ codes, co
 
 // SwiGLU epilogue quantized directly into Pair2 (rt, kg) two-term NVFP4 tiles (hi + lo) under static scale g_out.
 template <class G, bool B1 = false>
-__device__ __forceinline__ void gemm_swiglu_q2(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
-                                               const float* __restrict__ inv, const uint32_t* __restrict__ w,
-                                               const uint8_t* __restrict__ ws, float alpha,
-                                               const uint32_t* __restrict__ w2, const uint8_t* __restrict__ ws2,
-                                               float alpha2, uint8_t* __restrict__ codes_out,
-                                               uint8_t* __restrict__ scales_out, float g_out, int M, int N, int K,
-                                               int group) {
+__device__ __forceinline__ void gemm_pair2_swiglu_q2(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                                     const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                                     const uint8_t* __restrict__ ws, float alpha,
+                                                     const uint32_t* __restrict__ w2, const uint8_t* __restrict__ ws2,
+                                                     float alpha2, float g_out, uint8_t* __restrict__ codes_out,
+                                                     uint8_t* __restrict__ scales_out, int M, int N, int K,
+                                                     int group) {
     constexpr int BM = G::BM, BN = G::BN, WM = G::WM, WN = G::WN, MT = G::MT, NT = G::NT, NB = G::NB;
     static_assert(BM == 128 && BN == 128 && WM == 1 && WN == 8 && NT == 2 && NB == 2, "SWIGLU_Q2 targets Pair2");
     constexpr int TN = BN / 2;

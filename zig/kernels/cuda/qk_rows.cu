@@ -139,6 +139,89 @@ extern "C" __global__ void __launch_bounds__(128) tf_qk_rows_w(const QkSrc in, c
     }
 }
 
+// tf_qk_rows_w (dim 128) with separate rope_pos (tree depth position) and kv_pos (ring write position).
+extern "C" __global__ void __launch_bounds__(128) tf_qk_rows_w_tree(
+    const QkSrc in, const QkW nw, const float* inv,
+    const int* __restrict__ rope_pos, const int* __restrict__ kv_pos, const int* __restrict__ slot,
+    const QkDst dst, __nv_bfloat16* kc, __nv_bfloat16* vc,
+    long long len, int h, int hk, float eps) {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+    constexpr int D = 128, J = D / 32;
+    const int lane = threadIdx.x & 31;
+    const int64_t r = blockIdx.x;
+    const int hd = blockIdx.y * 4 + (threadIdx.x >> 5);
+    if (hd >= h + (in.v != nullptr ? 2 * hk : hk)) return;
+    const __nv_bfloat16* src = head_src(in, r, hd, h, hk);
+    const int rp = rope_pos[r];
+    const int kp = kv_pos[r];
+    __nv_bfloat16 raw[J];
+#pragma unroll
+    for (int j = 0; j < J; ++j) raw[j] = src[lane + 32 * j];
+    float c[2], sn[2], w[J];
+    const bool qk = hd < h + hk;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        c[j] = sn[j] = 0.f;
+        if (qk && inv != nullptr) rope_at(nullptr, nullptr, inv, rp, D, lane + 32 * j, c[j], sn[j]);
+    }
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        w[j] = qk && nw.q != nullptr ? wv(nw, hd >= h, lane + 32 * j) : 0.f;
+    }
+    const int64_t pl = kp < len ? kp : kp % len;
+    const int64_t at = slot != nullptr ? static_cast<int64_t>(slot[r]) * len + pl : pl;
+    if (hd >= h + hk) {
+        const int k = hd - h - hk;
+#pragma unroll
+        for (int j = 0; j < J; ++j) {
+            if (dst.v != nullptr) dst.v[r * dst.v_ld + k * dst.v_hs + lane + 32 * j] = raw[j];
+            if (vc != nullptr) vc[(at * hk + k) * D + lane + 32 * j] = raw[j];
+        }
+        return;
+    }
+    float x[J], y[J], yp[J];
+#pragma unroll
+    for (int j = 0; j < J; ++j) x[j] = __bfloat162float(raw[j]), y[j] = x[j], yp[j] = 0.f;
+    if (nw.q != nullptr) {
+        float part[J];
+#pragma unroll
+        for (int j = 0; j < J; ++j) part[j] = __fmul_rn(x[j], x[j]);
+        for (int m = 16; m > 0; m >>= 1)
+#pragma unroll
+            for (int j = 0; j < J; ++j) part[j] = __fadd_rn(part[j], __shfl_xor_sync(0xFFFFFFFFu, part[j], m));
+        float s = 0.f;
+#pragma unroll
+        for (int j = 0; j < J; ++j) s = __fadd_rn(s, part[j]);
+        const float rstd = tf_common::rms_scale(s, D, eps);
+#pragma unroll
+        for (int j = 0; j < J; ++j) {
+            y[j] = __fmul_rn(__fmul_rn(x[j], rstd), w[j]);
+            yp[j] = __fmul_rn(__fmul_rn(x[j ^ 2], rstd), w[j ^ 2]);
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < J; ++j) yp[j] = x[j ^ 2];
+    }
+    if (inv != nullptr) {
+#pragma unroll
+        for (int j = 0; j < J; ++j) y[j] = __fadd_rn(__fmul_rn(y[j], c[j & 1]), __fmul_rn(j < 2 ? -yp[j] : yp[j], sn[j & 1]));
+    }
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        const __nv_bfloat16 out = __float2bfloat16_rn(y[j]);
+        if (hd < h) {
+            dst.q[r * dst.q_ld + hd * dst.q_hs + lane + 32 * j] = out;
+        } else {
+            const int k = hd - h;
+            if (dst.k != nullptr) dst.k[r * dst.k_ld + k * dst.k_hs + lane + 32 * j] = out;
+            if (kc != nullptr) kc[(at * hk + k) * D + lane + 32 * j] = out;
+        }
+    }
+}
+
 // tf_qk_rows to head dim 512 (qk_round.cuh), and the options it alone has: a unit v norm and MLX's rounding points.
 #include "qk_round.cuh"
 

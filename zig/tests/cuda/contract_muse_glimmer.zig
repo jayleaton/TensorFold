@@ -11,6 +11,13 @@ const fused_norm_k = @import("contract_muse_glimmer_fused_norm.zig");
 const qkvg_k = @import("contract_muse_glimmer_qkvg.zig");
 const kv8_k = @import("contract_muse_glimmer_kv8.zig");
 const draft_k = @import("contract_muse_glimmer_draft.zig");
+const tree_k = @import("contract_muse_glimmer_tree.zig");
+const keep_k = @import("contract_muse_glimmer_keep.zig");
+const batch_k = @import("contract_muse_glimmer_batch.zig");
+const fsk_k = @import("contract_muse_glimmer_fsk.zig");
+const q2_k = @import("contract_muse_glimmer_q2.zig");
+const p1_k = @import("contract_muse_glimmer_p1.zig");
+const dfuse_k = @import("contract_muse_glimmer_dfuse.zig");
 
 const c = core.contract.spec;
 const g = core.contract.gates;
@@ -168,6 +175,13 @@ pub const Set = struct {
     qkvg: qkvg_k.Set = .{},
     kv8: kv8_k.Set = .{},
     draft: draft_k.Set = .{},
+    tree: tree_k.Set = .{},
+    keep: keep_k.Set = .{},
+    batch: batch_k.Set = .{},
+    fsk: fsk_k.Set = .{},
+    q2: q2_k.Set = .{},
+    p1: p1_k.Set = .{},
+    dfuse: dfuse_k.Set = .{},
 
     pub fn add(self: *Set, gpu: check.Gpu, s: cuda.Stream, ctl_mod: cuda.Module, kernels: *std.ArrayList(g.Kernel)) !void {
         self.mod = try cuda.Module.load(gpu.d, cuda.kernels.muse_glimmer);
@@ -192,9 +206,23 @@ pub const Set = struct {
         try self.qkvg.add(gpu, s, kernels);
         try self.kv8.add(gpu, s, kernels);
         try self.draft.add(gpu, s, ctl_mod, kernels);
+        try self.tree.add(gpu, s, kernels);
+        try self.keep.add(gpu, s, self.mod.?, kernels);
+        try self.batch.add(gpu, s, self.mod.?, kernels);
+        try self.fsk.add(gpu, s, kernels);
+        try self.q2.add(gpu, s, kernels);
+        try self.p1.add(gpu, s, kernels);
+        try self.dfuse.add(gpu, s, kernels);
     }
 
     pub fn deinit(self: *Set) void {
+        self.dfuse.deinit();
+        self.p1.deinit();
+        self.q2.deinit();
+        self.fsk.deinit();
+        self.batch.deinit();
+        self.keep.deinit();
+        self.tree.deinit();
         self.draft.deinit();
         self.kv8.deinit();
         self.qkvg.deinit();

@@ -80,7 +80,7 @@ pub fn smem(kind: Kind) u32 {
         .narrow2 => 80720,
         .d16, .d64 => 27712,
         .swiglu_d16 => 46144,
-        .swiglu_d64 => 36928,
+        .swiglu_d64 => 46160,
         .swiglu_d256 => 92224,
     };
 }

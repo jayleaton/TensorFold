@@ -6,18 +6,20 @@
 
 namespace tf_mg4 {
 
-// Precompute [M, 64] cos and sin tables for prompt positions [p0, p0 + M) once per chunk (shared by 39 layers).
+// Precompute [M, 64] cos and sin tables for prompt positions (p0 + row, or pos_arr[row] when multi-chain).
 __device__ __forceinline__ void rope_cs_body(const float* __restrict__ inv, float* __restrict__ cos_out,
-                                             float* __restrict__ sin_out, int p0, int M) {
+                                             float* __restrict__ sin_out, int p0, int M,
+                                             const int* __restrict__ pos_arr) {
     const int idx = static_cast<int>(blockIdx.x) * 256 + threadIdx.x;
     if (idx >= M * 64) return;
     const int row = idx >> 6, d = idx & 63;
-    const float a = __fmul_rn(static_cast<float>(p0 + row), inv[d]);
+    const int pos = pos_arr ? pos_arr[row] : (p0 + row);
+    const float a = __fmul_rn(static_cast<float>(pos), inv[d]);
     cos_out[idx] = cosf(a);
     sin_out[idx] = sinf(a);
 }
 
-// Fused Pair2 [Q (H) | Gate (H) | K (HK) | V (HK)] projection (head_dim=128); q_fp8 writes FP8 WHT-128 Q directly.
+// Fused Pair2Snake [Q (H) | Gate (H) | K (HK) | V (HK)] projection (head_dim=128); q_fp8 writes FP8 WHT-128 Q directly.
 template <bool SLIDING, bool B1 = false>
 __device__ __forceinline__ void gemm2_qkvg(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
                                            const float* __restrict__ inv, const uint32_t* __restrict__ w,
@@ -27,9 +29,11 @@ __device__ __forceinline__ void gemm2_qkvg(const uint8_t* __restrict__ codes, co
                                            void* __restrict__ q_out, __nv_bfloat16* __restrict__ gate_out,
                                            void* __restrict__ kc_out, void* __restrict__ vc_out,
                                            const int* __restrict__ pt, long long page_bytes, int p0, int ring, int M,
-                                           int H, int HK, int K, float eps, int group, int q_fp8) {
+                                           int H, int HK, int K, float eps, int group, int q_fp8,
+                                           const int* __restrict__ pos_arr, const int* __restrict__ slot_arr,
+                                           int per_slot) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    using G = Pair2;
+    using G = Pair2Snake;
     constexpr int BM = G::BM, BN = G::BN, MT = G::MT, NT = G::NT, NB = G::NB;
     constexpr int D = 128;
     const int N = (2 * H + 2 * HK) * D;
@@ -102,9 +106,11 @@ __device__ __forceinline__ void gemm2_qkvg(const uint8_t* __restrict__ codes, co
             for (int rr = 0; rr < 16; ++rr) {
                 const int r_loc = warp * 16 + rr, row = m0 + r_loc;
                 if (row >= M) break;
-                const int pos = p0 + row;
+                const int pos = pos_arr ? pos_arr[row] : (p0 + row);
+                const int sl = slot_arr ? slot_arr[row] : 0;
                 const int r_ring = ring > 0 ? (pos < ring ? pos : pos % ring) : pos;
-                *reinterpret_cast<uint2*>(vr + (static_cast<int64_t>(r_ring) * HK + kh) * D + 4 * lane) =
+                const int64_t rr_slot = static_cast<int64_t>(sl) * ring + r_ring;
+                *reinterpret_cast<uint2*>(vr + (rr_slot * HK + kh) * D + 4 * lane) =
                     *reinterpret_cast<const uint2*>(&s_bf16[r_loc][2 * lane]);
             }
             tf_common::pdl_launch();
@@ -170,10 +176,12 @@ __device__ __forceinline__ void gemm2_qkvg(const uint8_t* __restrict__ codes, co
             } else {
                 const uint2 out2 =
                     make_uint2(tf_prefill_attention::pack(v[0], v[1]), tf_prefill_attention::pack(v[2], v[3]));
-                const int pos = p0 + row;
+                const int pos = pos_arr ? pos_arr[row] : (p0 + row);
+                const int sl = slot_arr ? slot_arr[row] : 0;
                 const int r_ring = ring > 0 ? (pos < ring ? pos : pos % ring) : pos;
+                const int64_t rr_slot = static_cast<int64_t>(sl) * ring + r_ring;
                 *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(kc_out) +
-                                          (static_cast<int64_t>(r_ring) * HK + kh) * D + 4 * lane) = out2;
+                                          (rr_slot * HK + kh) * D + 4 * lane) = out2;
             }
             continue;
         }
@@ -191,9 +199,11 @@ __device__ __forceinline__ void gemm2_qkvg(const uint8_t* __restrict__ codes, co
             }
         } else {
             const uint32_t pk = tf_mg_kv8::pack_e4m3_4_nan_safe(v[0], v[1], v[2], v[3]);
-            const int pos = p0 + row;
-            const int64_t pg = pt ? static_cast<int64_t>(pt[pos / tf_mg_kv8::PAGE])
-                                  : static_cast<int64_t>(pos / tf_mg_kv8::PAGE);
+            const int pos = pos_arr ? pos_arr[row] : (p0 + row);
+            const int sl = slot_arr ? slot_arr[row] : 0;
+            const int* pt_row = pt ? (pt + static_cast<size_t>(sl) * per_slot) : nullptr;
+            const int64_t pg = pt_row ? static_cast<int64_t>(pt_row[pos / tf_mg_kv8::PAGE])
+                                      : static_cast<int64_t>(pos / tf_mg_kv8::PAGE);
             const int into = pos % tf_mg_kv8::PAGE;
             uint8_t* dst = reinterpret_cast<uint8_t*>(
                                reinterpret_cast<char*>(is_k ? kc_out : vc_out) + pg * page_bytes) +
@@ -207,7 +217,7 @@ __device__ __forceinline__ void gemm2_qkvg(const uint8_t* __restrict__ codes, co
     (void)q_norm; (void)k_norm; (void)rope_cos; (void)rope_sin;
     (void)q_out; (void)gate_out; (void)kc_out; (void)vc_out;
     (void)pt; (void)page_bytes; (void)p0; (void)ring; (void)M; (void)H; (void)HK; (void)K; (void)eps; (void)group;
-    (void)q_fp8;
+    (void)q_fp8; (void)pos_arr; (void)slot_arr; (void)per_slot;
     __trap();
 #endif
 }

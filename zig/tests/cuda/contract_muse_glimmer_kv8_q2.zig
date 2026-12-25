@@ -211,6 +211,7 @@ pub const PattnFp8Q2 = struct {
         a.add(sc);
         a.add(self.dev[3]);
         a.add(@as(i64, @intCast(fp8_layer_page_bytes)));
+        a.add(@as(c_int, 0));
         try cuda.launch.launch(self.fn_q2, .{
             .grid = .{ .x = @intCast((self.shape.rows + 31) / 32), .y = kv_heads * (q_heads / kv_heads / 4), .z = 1 },
             .block = .{ .x = 256 },
@@ -372,6 +373,7 @@ pub const WattnFp8Q2 = struct {
         for ([_]usize{ self.shape.k, self.shape.rows, q_heads, kv_heads, q_heads / kv_heads }) |v| a.add(@as(c_int, @intCast(v)));
         a.add(sc);
         for ([_]usize{ test_win, self.k0, self.n_tiles }) |v| a.add(@as(c_int, @intCast(v)));
+        a.add(@as(c_int, 0));
         try cuda.launch.launch(self.fn_q2, .{
             .grid = .{ .x = @intCast((self.shape.rows + 15) / 16), .y = kv_heads * (q_heads / kv_heads / 4), .z = 1 },
             .block = .{ .x = 128 },

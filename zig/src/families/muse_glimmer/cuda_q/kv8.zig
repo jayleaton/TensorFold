@@ -9,6 +9,7 @@ const Stream = cuda.Stream;
 
 pub const page: usize = 512;
 pub const max_segs: usize = 8;
+pub const gqa_max_segs: usize = 16;
 pub const pattn_rows: usize = 16;
 pub const pattn_heads: usize = 4;
 pub const pattn_threads: usize = 128;
@@ -47,6 +48,14 @@ pub const AttnSegsI8 = extern struct {
     n: c_int,
 };
 
+/// muse_glimmer_kv8_segs.cuh GqaSegsI8: per-stream metadata, page table, row offset, and row count (1..16).
+pub const GqaSegsI8 = extern struct {
+    meta: [gqa_max_segs]u64,
+    pt: [gqa_max_segs]u64,
+    row0: [gqa_max_segs]c_int,
+    rows: [gqa_max_segs]c_int,
+};
+
 const QkW = extern struct { q: u64, k: u64, bf16: i32 };
 
 fn int(x: usize) c_int {
@@ -64,6 +73,10 @@ pub const Kv8 = struct {
     qk_kv: Function,
     pattn: Function,
     pattn_gate: Function,
+    gqa_segs: Function,
+    gqa_tree_segs: Function,
+    gqa_segs_fp8: Function,
+    gqa_tree_segs_fp8: Function,
     chunk: Function,
     merge: Function,
     qk_kv_fp8: Function,
@@ -84,6 +97,10 @@ pub const Kv8 = struct {
             .qk_kv = try mod.function("tf_mg_qk_kv_i8_wht"),
             .pattn = try mod.function("tf_mg_pattn_gqa_128_i8_wht"),
             .pattn_gate = try mod.function("tf_mg_pattn_gqa_128_i8_wht_gate"),
+            .gqa_segs = try mod.function("tf_mg_attn_gqa_128_i8_wht_segs"),
+            .gqa_tree_segs = try mod.function("tf_mg_attn_gqa_128_i8_wht_tree_segs"),
+            .gqa_segs_fp8 = try mod.function("tf_mg_attn_gqa_128_fp8_wht_segs"),
+            .gqa_tree_segs_fp8 = try mod.function("tf_mg_attn_gqa_128_fp8_wht_tree_segs"),
             .chunk = try mod.function("tf_mg_attn_chunk_segs_i8"),
             .merge = try mod.function("tf_mg_attn_merge_segs_wht"),
             .qk_kv_fp8 = try mod.function("tf_mg_qk_kv_fp8_wht"),
@@ -96,6 +113,10 @@ pub const Kv8 = struct {
         };
         try k.pattn.allowDynamicShared(pattn_smem);
         try k.pattn_gate.allowDynamicShared(pattn_smem);
+        try k.gqa_segs.allowDynamicShared(pattn_smem);
+        try k.gqa_tree_segs.allowDynamicShared(pattn_smem);
+        try k.gqa_segs_fp8.allowDynamicShared(pattn_smem);
+        try k.gqa_tree_segs_fp8.allowDynamicShared(pattn_smem);
         try k.pattn_fp8.allowDynamicShared(pattn_fp8_smem);
         try k.pattn_fp8_gate.allowDynamicShared(pattn_fp8_smem);
         if (cap_major == 12) {
@@ -163,6 +184,21 @@ pub const Kv8 = struct {
         try go(k.pattn_gate, s, .{ (rows + pattn_rows - 1) / pattn_rows, hk * (g / pattn_heads), 1 }, pattn_threads, pattn_smem, &a, false);
     }
 
+    /// Batched multi-row decode/verify GQA attention over paged i8_wht KV caches (1..16 rows/stream, chain or tree).
+    pub fn attendGqa(k: *const Kv8, s: Stream, sg: GqaSegsI8, n_segs: usize, q: u64, kc: u64, vc: u64, ks: u64, vs: u64, anc_mask: u64, out: u64, h: usize, hk: usize, ps_bytes: usize) !void {
+        if (n_segs == 0) return;
+        const g = h / hk;
+        var a: Args = .{};
+        a.add(sg);
+        for ([_]u64{ q, kc, vc, ks, vs }) |v| a.add(v);
+        if (anc_mask != 0) a.add(anc_mask);
+        a.add(out);
+        for ([_]usize{ h, hk, g }) |v| a.add(int(v));
+        a.add(scale);
+        a.add(@as(i64, @intCast(ps_bytes)));
+        try go(if (anc_mask != 0) k.gqa_tree_segs else k.gqa_segs, s, .{ n_segs, hk * (g / pattn_heads), 1 }, pattn_threads, pattn_smem, &a, false);
+    }
+
     /// Decode/verify split-K attention over paged i8_wht KV caches with inverse WHT-128 merge.
     pub fn attend(k: *const Kv8, s: Stream, sg: AttnSegsI8, q: u64, po: u64, pm: u64, pl: u64, out: u64, rows: usize, h: usize, hk: usize, nch: usize, z: usize) !void {
         const g = h / hk;
@@ -224,8 +260,23 @@ pub const Kv8 = struct {
         try go(k.pattn_fp8_gate, s, .{ (rows + pattn_fp8_rows - 1) / pattn_fp8_rows, hk * (g / pattn_heads), 1 }, pattn_fp8_threads, pattn_fp8_smem, &a, false);
     }
 
+    /// Batched multi-row decode/verify GQA attention over paged fp8_wht KV caches (1..16 rows/stream, chain or tree).
+    pub fn attendGqaFp8(k: *const Kv8, s: Stream, sg: GqaSegsI8, n_segs: usize, q: u64, kc: u64, vc: u64, anc_mask: u64, out: u64, h: usize, hk: usize, ps_bytes: usize) !void {
+        if (n_segs == 0) return;
+        const g = h / hk;
+        var a: Args = .{};
+        a.add(sg);
+        for ([_]u64{ q, kc, vc }) |v| a.add(v);
+        if (anc_mask != 0) a.add(anc_mask);
+        a.add(out);
+        for ([_]usize{ h, hk, g }) |v| a.add(int(v));
+        a.add(scale);
+        a.add(@as(i64, @intCast(ps_bytes)));
+        try go(if (anc_mask != 0) k.gqa_tree_segs_fp8 else k.gqa_segs_fp8, s, .{ n_segs, hk * (g / pattn_heads), 1 }, pattn_threads, pattn_smem, &a, false);
+    }
+
     /// Prefill GQA attention over paged fp8_wht KV caches with fused gate and direct two-term NVFP4 output (sm_12xa).
-    pub fn promptGateFp8Q2(k: *const Kv8, s: Stream, q: u64, kc: u64, vc: u64, gate: u64, gate_ld: usize, codes_out: u64, scales_out: u64, g_out: f32, p0: usize, rows: usize, h: usize, hk: usize, pt: u64, ps_bytes: usize) !void {
+    pub fn promptGateFp8Q2(k: *const Kv8, s: Stream, q: u64, kc: u64, vc: u64, gate: u64, gate_ld: usize, codes_out: u64, scales_out: u64, g_out: f32, p0: usize, rows: usize, h: usize, hk: usize, pt: u64, ps_bytes: usize, out_row0: usize) !void {
         const g = h / hk;
         var a: Args = .{};
         for ([_]u64{ q, kc, vc, gate }) |v| a.add(v);
@@ -237,6 +288,7 @@ pub const Kv8 = struct {
         a.add(scale);
         a.add(pt);
         a.add(@as(i64, @intCast(ps_bytes)));
+        a.add(int(out_row0));
         try go(k.pattn_fp8_gate_q2.?, s, .{ (rows + pattn_fp8_rows - 1) / pattn_fp8_rows, hk * (g / pattn_heads), 1 }, pattn_fp8_threads, pattn_fp8_smem, &a, false);
     }
 
@@ -308,7 +360,7 @@ pub const Kv8 = struct {
     }
 
     /// Sliding-window prefill GQA via FP8 WHT tiles with fused gate and direct two-term NVFP4 output (sm_12xa).
-    pub fn wattnGateFp8Q2(k: *const Kv8, s: Stream, q: u64, kr: u64, vr: u64, kv_buf: u64, gate: u64, gate_ld: usize, codes_out: u64, scales_out: u64, g_out: f32, p0: usize, rows: usize, h: usize, hk: usize, win: usize, ring_len: usize) !void {
+    pub fn wattnGateFp8Q2(k: *const Kv8, s: Stream, q: u64, kr: u64, vr: u64, kv_buf: u64, gate: u64, gate_ld: usize, codes_out: u64, scales_out: u64, g_out: f32, p0: usize, rows: usize, h: usize, hk: usize, win: usize, ring_len: usize, out_row0: usize) !void {
         if (rows == 0) return;
         const t = wattnTiles(p0, rows, win);
         try k.wattnPrepFp8(s, kr, vr, kv_buf, t.k0, t.k_min, p0 + rows, t.n_tiles, hk, ring_len);
@@ -321,7 +373,7 @@ pub const Kv8 = struct {
         a.add(g_out);
         for ([_]usize{ p0, rows, h, hk, g }) |v| a.add(int(v));
         a.add(scale);
-        for ([_]usize{ win, t.k0, t.n_tiles }) |v| a.add(int(v));
+        for ([_]usize{ win, t.k0, t.n_tiles, out_row0 }) |v| a.add(int(v));
         try go(k.wattn_fp8_gate_q2.?, s, .{ (rows + wattn_fp8_rows - 1) / wattn_fp8_rows, hk * (g / pattn_heads), 1 }, wattn_fp8_threads, wattn_fp8_smem, &a, false);
     }
 };
@@ -338,4 +390,5 @@ test "kv8 format default, shared bytes, and AttnSegsI8 ABI size" {
     try std.testing.expectEqual(@as(u32, 99344), pattn_fp8_smem);
     try std.testing.expectEqual(@as(u32, 32800), wattn_fp8_smem);
     try std.testing.expectEqual(@as(usize, 432), @sizeOf(AttnSegsI8));
+    try std.testing.expectEqual(@as(usize, 384), @sizeOf(GqaSegsI8));
 }

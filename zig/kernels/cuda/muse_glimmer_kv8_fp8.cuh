@@ -112,7 +112,7 @@ gqa_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kc, con
                  __nv_bfloat16* __restrict__ out, int p0, int W_, int H_, int HK_, int G_, float scale,
                  const int* __restrict__ PT, long long PS, const __nv_bfloat16* __restrict__ gate = nullptr,
                  int gate_ld = 0, uint8_t* __restrict__ codes_out = nullptr, uint8_t* __restrict__ scales_out = nullptr,
-                 float g_out = 0.0f) {
+                 float g_out = 0.0f, int out_row0 = 0) {
     using namespace tf_prefill_attention;
     constexpr int BK = FP8_BK, ROLE = 128;
     constexpr bool FUSED_GT = GATE && Q2;
@@ -356,10 +356,10 @@ gqa_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kc, con
             __syncthreads();
             if constexpr (FUSED_GT) {
                 store_q2_smem_gated<32>(reinterpret_cast<const uint2*>(smem), gate, gate_ld, row0, head - hw, W_, H_,
-                                        g_out, codes_out, scales_out);
+                                        g_out, codes_out, scales_out, out_row0);
             } else {
                 store_q2_smem<32>(reinterpret_cast<const uint2*>(smem), row0, head - hw, W_, H_, g_out, codes_out,
-                                  scales_out);
+                                  scales_out, out_row0);
             }
         }
         return;
@@ -578,9 +578,10 @@ gqa_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kc, con
     if constexpr (Q2) {
         __syncthreads();
         if constexpr (FUSED_GT) {
-            store_q2_smem_gated<32>(smem_y, gate, gate_ld, row0, head - hw, W_, H_, g_out, codes_out, scales_out);
+            store_q2_smem_gated<32>(smem_y, gate, gate_ld, row0, head - hw, W_, H_, g_out, codes_out, scales_out,
+                                    out_row0);
         } else {
-            store_q2_smem<32>(smem_y, row0, head - hw, W_, H_, g_out, codes_out, scales_out);
+            store_q2_smem<32>(smem_y, row0, head - hw, W_, H_, g_out, codes_out, scales_out, out_row0);
         }
     }
 }

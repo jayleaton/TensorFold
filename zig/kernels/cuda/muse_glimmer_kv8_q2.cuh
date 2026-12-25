@@ -82,17 +82,18 @@ __device__ __forceinline__ void q2_unpack16(const uint4* src, float (&f)[16]) {
 template <int ROWS>
 __device__ __forceinline__ void store_q2_smem(const uint2* __restrict__ smem_y, int row_base, int head0, int W_, int H_,
                                               float g_out, uint8_t* __restrict__ codes_out,
-                                              uint8_t* __restrict__ scales_out) {
+                                              uint8_t* __restrict__ scales_out, int out_row0 = 0) {
     const int tid = threadIdx.x;
     const int r_loc = tid & (ROWS - 1);
     const int kg_loc = tid >> (ROWS == 16 ? 4 : 5);
     const int row = row_base + r_loc;
     if (row >= W_) return;
+    const int out_row = out_row0 + row;
     const uint4* src = reinterpret_cast<const uint4*>(smem_y + r_loc * Q2_SMEM_STRIDE_U2 + kg_loc * 16);
-    const int r = row & 127;
+    const int r = out_row & 127;
     const int kg_total = H_ * 2;
     const int g_64 = head0 * 2 + kg_loc;
-    const size_t base_hi = (static_cast<size_t>(row >> 7) * (2 * kg_total) + 2 * g_64) * 128 + r;
+    const size_t base_hi = (static_cast<size_t>(out_row >> 7) * (2 * kg_total) + 2 * g_64) * 128 + r;
     const size_t base_lo = base_hi + 128;
     const int ch0 = mma4::chunk<mma4::A4>(r, 0);
     uint4* c_hi = reinterpret_cast<uint4*>(codes_out + base_hi * 32);
@@ -143,20 +144,22 @@ template <int ROWS>
 __device__ __forceinline__ void store_q2_smem_gated(const uint2* __restrict__ smem_y,
                                                     const __nv_bfloat16* __restrict__ gate, int gate_ld, int row_base,
                                                     int head0, int W_, int H_, float g_out,
-                                                    uint8_t* __restrict__ codes_out, uint8_t* __restrict__ scales_out) {
+                                                    uint8_t* __restrict__ codes_out, uint8_t* __restrict__ scales_out,
+                                                    int out_row0 = 0) {
     static_assert(ROWS == 16 || ROWS == 32, "store_q2_smem_gated expects 16 or 32 rows");
     const int tid = threadIdx.x;
     const int r_loc = tid >> 3;
     const int kg_loc = tid & 7;
     const int row = row_base + r_loc;
     if (row >= W_) return;
+    const int out_row = out_row0 + row;
     const uint4* ysrc = reinterpret_cast<const uint4*>(smem_y + r_loc * Q2_SMEM_STRIDE_U2 + kg_loc * 16);
     const uint4* gsrc =
         reinterpret_cast<const uint4*>(gate + static_cast<int64_t>(row) * gate_ld + head0 * 128 + kg_loc * 64);
-    const int r = row & 127;
+    const int r = out_row & 127;
     const int kg_total = H_ * 2;
     const int g_64 = head0 * 2 + kg_loc;
-    const size_t base_hi = (static_cast<size_t>(row >> 7) * (2 * kg_total) + 2 * g_64) * 128 + r;
+    const size_t base_hi = (static_cast<size_t>(out_row >> 7) * (2 * kg_total) + 2 * g_64) * 128 + r;
     const size_t base_lo = base_hi + 128;
     const int ch0 = mma4::chunk<mma4::A4>(r, 0);
     uint4* c_hi = reinterpret_cast<uint4*>(codes_out + base_hi * 32);
@@ -183,10 +186,10 @@ __device__ __forceinline__ void store_q2_smem_gated(const uint2* __restrict__ sm
 
 static constexpr int Q2_SMEM_STRIDE_U2 = 130;
 template <int ROWS>
-__device__ __forceinline__ void store_q2_smem(const uint2*, int, int, int, int, float, uint8_t*, uint8_t*) {}
+__device__ __forceinline__ void store_q2_smem(const uint2*, int, int, int, int, float, uint8_t*, uint8_t*, int = 0) {}
 template <int ROWS>
 __device__ __forceinline__ void store_q2_smem_gated(const uint2*, const __nv_bfloat16*, int, int, int, int, int, float,
-                                                    uint8_t*, uint8_t*) {}
+                                                    uint8_t*, uint8_t*, int = 0) {}
 
 #endif  // __CUDA_ARCH__ >= 1200
 
