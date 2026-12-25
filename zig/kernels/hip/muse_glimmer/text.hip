@@ -255,33 +255,28 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms_quant_
 }
 
 // Fused tf_mg_post_add_rms + tf_mg_pre_quant_rows (FP8 e4m3) for kHidden (6656): bit-identical to the two launches.
+// Keeps o in registers and stages only h through 13.3 KiB LDS (8 WG/CU, one fewer barrier).
 extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms_quant_fp8(
     const B* __restrict__ o, B* __restrict__ h, const float* __restrict__ pw, float peps, const float* __restrict__ nw,
     float neps, B* __restrict__ x, uint8_t* __restrict__ xq, float* __restrict__ xsc) {
 #if TF_DEVICE_WMMA_GFX12
     constexpr int P = kHidden / kThreads;
     constexpr int V8 = kHidden / 8;
-    __shared__ uint16_t so[kHidden];
     __shared__ uint16_t sh[kHidden];
     __shared__ float red[kThreads / 32];
     const int r = blockIdx.x;
     const long long base = static_cast<long long>(r) * kHidden;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
 
-    const u32x4_mg* ov4 = reinterpret_cast<const u32x4_mg*>(o + base);
-    const u32x4_mg* hv4 = reinterpret_cast<const u32x4_mg*>(h + base);
-    u32x4_mg* so4 = reinterpret_cast<u32x4_mg*>(so);
-    u32x4_mg* sh4 = reinterpret_cast<u32x4_mg*>(sh);
-    for (int i = tid; i < V8; i += kThreads) {
-        so4[i] = ov4[i];
-        sh4[i] = hv4[i];
-    }
-    __syncthreads();
-
+    const uint16_t* ob = reinterpret_cast<const uint16_t*>(o + base);
+    uint16_t* hb_g = reinterpret_cast<uint16_t*>(h + base);
+    uint16_t ov[P];
     float sq = 0.f;
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-        const float v = bf(so[tid + j * kThreads]);
+        const uint16_t u = ob[tid + j * kThreads];
+        ov[j] = u;
+        const float v = bf(u);
         sq += v * v;
     }
     const float inv = rsqrtf(block_sum(sq, red) / static_cast<float>(kHidden) + peps);
@@ -290,14 +285,15 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms_quant_
 #pragma unroll
     for (int j = 0; j < P; ++j) {
         const int idx = tid + j * kThreads;
-        const float rv = bf(f2bf_mg(bf(so[idx]) * inv * pw[idx]));
-        const uint16_t hb = f2bf_mg(bf(sh[idx]) + rv);
+        const float rv = bf(f2bf_mg(bf(ov[j]) * inv * pw[idx]));
+        const uint16_t hb = f2bf_mg(bf(hb_g[idx]) + rv);
         sh[idx] = hb;
         const float v = bf(hb);
         sq2 += v * v;
     }
     const float inv2 = rsqrtf(block_sum(sq2, red) / static_cast<float>(kHidden) + neps);
 
+    const u32x4_mg* sh4 = reinterpret_cast<const u32x4_mg*>(sh);
     u32x4_mg* hout4 = reinterpret_cast<u32x4_mg*>(h + base);
     u32x4_mg* xout4 = x ? reinterpret_cast<u32x4_mg*>(x + base) : nullptr;
     const float4* nw4 = reinterpret_cast<const float4*>(nw);

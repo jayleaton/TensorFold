@@ -25,7 +25,6 @@ struct ExactI8 : Exact {
 
 typedef int i32x2v __attribute__((ext_vector_type(2)));
 typedef int i32x8 __attribute__((ext_vector_type(8)));
-typedef float f32x2 __attribute__((ext_vector_type(2)));
 
 template <bool SB>
 __device__ __forceinline__ i32x8 mmai(uint2 a, uint2 b, i32x8 c) {
@@ -44,13 +43,6 @@ __device__ __forceinline__ uint2 low_bytes(const unsigned (&w)[8]) {
 constexpr float kRound = 12582912.f;
 constexpr int kRoundBits = 0x4B400000;
 constexpr float kLowFrom = 2.f;  // a tile under 1 / kLowFrom of every head's sum so far keeps its int8 Q scores
-
-// x in two consecutive VGPRs the compiler keeps apart: elements i and i + 1 of a vector op can then issue together.
-__device__ __forceinline__ f32x2 pair_of(float x) {
-    f32x2 r{x, x};
-    asm("" : "+v"(r));
-    return r;
-}
 
 // The row's 16 heads of KV head kvh as int16 at 127 * 256 / absmax a head, in signed bytes q = 256 * hi + lo; returns
 // the lane's head's absmax / (127 * 256).
@@ -102,13 +94,6 @@ struct StageI8 {
         if (threadIdx.x < 32) sS[threadIdx.x] = rs;
     }
 };
-
-// Local-memory workgroup barrier for LDS page staging (avoids the global_inv of __syncthreads).
-__device__ __forceinline__ void lds_sync() {
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-}
 
 // One 64-key tile at k0 for a row at P seeing [lo, P]; P's scale comes from the row's visible keys alone, so a row's
 // bits never depend on its block.

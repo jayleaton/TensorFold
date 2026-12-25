@@ -24,6 +24,22 @@ __host__ __device__ __forceinline__ int v_at(int key, int d) {
 
 #if TF_DEVICE_WMMA_GFX12
 
+typedef float f32x2 __attribute__((ext_vector_type(2)));
+
+// x in two consecutive VGPRs the compiler keeps apart: elements i and i + 1 of a vector op can then issue together.
+__device__ __forceinline__ f32x2 pair_of(float x) {
+    f32x2 r{x, x};
+    asm("" : "+v"(r));
+    return r;
+}
+
+// Local-memory workgroup barrier for LDS page staging (avoids the global_inv of __syncthreads).
+__device__ __forceinline__ void lds_sync() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
 __device__ __forceinline__ f32x8 mma(bf16x8 a, bf16x8 b, f32x8 c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
 }
@@ -278,9 +294,156 @@ __device__ __forceinline__ void store_row(__bf16* out, int o_ld, const __bf16* g
     }
 }
 
+// Two-half PV BF16 prefill tile step: keeps vc/vn to 4 fragments (eliminating register spills) while staying
+// bit-exact with tile_step<PART, F, kDs, CacheFmt::Bf16>.
+template <bool PART, class F, class KF, class VF>
+__device__ __forceinline__ void tile_bf16_hpv(const bf16x8 (&qf)[8], f32x8 (&o)[8], float& m, float& l, int k0, int lo,
+                                              int P, float sl, KF kf, VF vf) {
+    const int hi = (threadIdx.x & 31) >> 4;
+    f32x8 s[4];
+#pragma unroll
+    for (int b = 0; b < 4; ++b) s[b] = f32x8{};
+#pragma unroll
+    for (int st = 0; st < 8; ++st)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) s[b] = mma(kf(b, st), qf[st], s[b]);
+#pragma unroll
+    for (int st = 0; st < 8; ++st) {
+        __builtin_amdgcn_sched_group_barrier(kDs, 4, 0);
+        __builtin_amdgcn_sched_group_barrier(0x008, 4, 0);
+    }
+    if constexpr (PART) {
+#pragma unroll
+        for (int b = 0; b < 4; ++b)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int key = k0 + 16 * b + 8 * hi + i;
+                if (key < lo || key > P) s[b][i] = -INFINITY;
+            }
+    }
+    float mb[4];
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const float m0 = fmaxf(s[b][0], s[b][1]), m1 = fmaxf(s[b][2], s[b][3]);
+        const float m2 = fmaxf(s[b][4], s[b][5]), m3 = fmaxf(s[b][6], s[b][7]);
+        mb[b] = fmaxf(fmaxf(m0, m1), fmaxf(m2, m3));
+    }
+    float tm = fmaxf(fmaxf(mb[0], mb[1]), fmaxf(mb[2], mb[3]));
+    tm = fmaxf(tm, swap16(tm));
+    const float mn = fmaxf(m, tm);
+    const float msub = mn == -INFINITY ? 0.f : mn * sl;
+    const float alpha = __builtin_amdgcn_exp2f(m * sl - msub);
+    float ls = 0.f;
+    const f32x2 sl2 = pair_of(sl), nmsub2 = pair_of(-msub);
+#pragma unroll
+    for (int b = 0; b < 4; ++b)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            s[b][i] = __builtin_amdgcn_exp2f(fmaf(s[b][i], sl2[i & 1], nmsub2[i & 1]));
+            ls += s[b][i];
+        }
+    l = fmaf(l, alpha, ls);
+    m = mn;
+    if (__builtin_amdgcn_ballot_w32(alpha != 1.f)) {
+        const f32x2 a2 = pair_of(alpha);
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o[j][i] *= a2[i & 1];
+    }
+    bf16x8 pf[4];
+#pragma unroll
+    for (int b = 0; b < 4; ++b) pf[b] = pack8(s[b]);
+    bf16x8 vc[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) vc[j] = vf(0, j);
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        bf16x8 vn[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) vn[j] = (b < 3) ? vf(b + 1, j) : vf(0, 4 + j);
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            bf16x8 v = vc[j];
+            if constexpr (PART) v = keep_keys<F>(v, k0 + 16 * b + 8 * hi, lo, P);
+            o[j] = mma(v, pf[b], o[j]);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) vc[j] = vn[j];
+    }
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        bf16x8 vn[4];
+        if (b < 3) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) vn[j] = vf(b + 1, 4 + j);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            bf16x8 v = vc[j];
+            if constexpr (PART) v = keep_keys<F>(v, k0 + 16 * b + 8 * hi, lo, P);
+            o[4 + j] = mma(v, pf[b], o[4 + j]);
+        }
+        if (b < 3) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) vc[j] = vn[j];
+        }
+    }
+}
+
+// Single-buffered 16 KiB LDS BF16 prefill: preserves 3 WG/CU (24 waves/CU) occupancy with 0 register spills.
+template <class F>
+__device__ __forceinline__ void prefill_bf16_sgl_hpv(const PrefillArgs& a) {
+    __shared__ u32x4 sK[1024];
+    constexpr int W = kPrefillWaves;
+    const int kvh = blockIdx.y;
+    const int r0 = (gridDim.x - 1 - blockIdx.x) * W;  // longest rows first
+    const int wave = threadIdx.x >> 5;
+    const int row = r0 + wave;
+    const bool live = row < a.rows;
+    const int rr = live ? row : a.rows - 1;
+    const int p0 = a.p0_dev ? *a.p0_dev : a.p0;
+    const int P = p0 + rr, lo = row_lo(P, a.window), tl = last_tile<F>(P);
+    const int last = min(r0 + W, a.rows) - 1;
+    const int t0 = row_lo(p0 + r0, a.window) >> 6, t1 = (p0 + last) >> 6;
+    bf16x8 qf[8];
+    load_q(a.q, a.q_ld, rr, kvh, qf);
+    f32x8 o[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) o[j] = f32x8{};
+    float m = -INFINITY, l = 0.f;
+    const int lane = threadIdx.x & 31;
+    Stage<W * 32> st;
+    long long base = page_base(page_of(a.table, a.wrap, t0 * 64), a.count, kvh);
+    st.fetch(a.kpool, base);
+    for (int t = t0; t <= t1; ++t) {
+        lds_sync();
+        st.stash(sK);
+        lds_sync();
+        const long long vbase = base;
+        if (t < t1) {
+            base = page_base(page_of(a.table, a.wrap, (t + 1) * 64), a.count, kvh);
+            st.fetch(a.kpool, base);
+        }
+        const int k0 = t * 64;
+        if (!live || k0 + 63 < lo || t > tl) continue;
+        const auto kf = [&](int b, int s) { return __builtin_bit_cast(bf16x8, sK[(8 * b + s) * 32 + lane]); };
+        const auto vf = [&](int b, int j) { return page_frag<CacheFmt::Bf16>(a.vpool, vbase, 4 * j + b); };
+        if (k0 >= lo && k0 + 63 <= P) tile_bf16_hpv<false, F>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf);
+        else tile_bf16_hpv<true, F>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf);
+    }
+    if (live) store_row(a.out, a.o_ld, a.gate, a.g_ld, row, kvh, o, l);
+}
+
 // grid (ceil(rows / 8), 2), 256 threads: a wave a row's 16 heads, each K page staged once for the block's 8 rows.
 template <class F, CacheFmt C>
 __device__ __forceinline__ void prefill(const PrefillArgs& a) {
+    if constexpr (C == CacheFmt::Bf16) {
+        prefill_bf16_sgl_hpv<F>(a);
+        return;
+    }
     __shared__ u32x4 sK[1024];
     __shared__ u32x4 sS[C != CacheFmt::Bf16 ? 32 : 1];
     constexpr int W = kPrefillWaves;

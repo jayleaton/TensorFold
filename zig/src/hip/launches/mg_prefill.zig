@@ -57,8 +57,9 @@ pub const threads: c_int = 256;
 pub const tall_m: c_int = 512;
 pub const tall_threads: c_int = 512;
 pub const tall_from: c_int = 4096;
-/// Threads a row of `quantRows`.
+/// Threads a row of `quantRows` and `quantI8_128`.
 pub const quant_threads: c_int = 256;
+pub const quant_i8_threads: c_int = 512;
 /// K a staged step, both arms; the decode lane's records hold 256 K a column tile; i8 groups hold 128 K.
 pub const k_step: c_int = 64;
 pub const k_i8_group: c_int = 128;
@@ -283,7 +284,7 @@ pub const Kernels = struct {
         try args.add(kdim);
         try args.add(q);
         try args.add(xsc_t);
-        try go(r, k.quant_i8_128, .{ .x = @intCast(m) }, .{ .x = @intCast(quant_threads) }, s, &args);
+        try go(r, k.quant_i8_128, .{ .x = @intCast(m) }, .{ .x = @intCast(quant_i8_threads) }, s, &args);
     }
 
     /// `f` (a served symbol, or a contract control built on the same tile) at the launch's geometry, after its rules.

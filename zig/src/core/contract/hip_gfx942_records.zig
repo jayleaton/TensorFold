@@ -48,7 +48,7 @@ const mg_prefill_traps = [_]Row{
     affineTrap("tf_mg_pre_swiglu_i8", 512),
     affineTrap("tf_mg_pre_gemm_i8_w128", 512),
     affineTrap("tf_mg_pre_swiglu_i8_w128", 512),
-    affineTrap("tf_mg_pre_quant_i8_128", 256),
+    affineTrap("tf_mg_pre_quant_i8_128", 512),
 };
 
 fn affineTrap(symbol: []const u8, bound: u32) Row {

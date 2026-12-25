@@ -16,11 +16,11 @@ pub const records = [_]Record{
     launch("tf_mg_pre_gemm_bf16", 256, .{ 192, 31, 32768, 256 }),
     launch("tf_mg_pre_swiglu_bf16", 256, .{ 192, 40, 32768, 256 }),
     // the exact arm's 512 rows on 16 waves, a block a WGP
-    launch("tf_mg_pre_gemm_bf16_tall", 512, .{ 189, 30, 32768, 512 }),
+    launch("tf_mg_pre_gemm_bf16_tall", 512, .{ 192, 28, 32768, 512 }),
     launch("tf_mg_pre_swiglu_bf16_tall", 512, .{ 192, 40, 32768, 512 }),
     launch("tf_mg_pre_gemm_fp8", 256, .{ 187, 30, 16384, 256 }),
     launch("tf_mg_pre_swiglu_fp8", 256, .{ 191, 42, 16384, 256 }),
-    launch("tf_mg_pre_swiglu_fp8_tall", 512, .{ 191, 48, 16384, 512 }),
+    launch("tf_mg_pre_swiglu_fp8_tall", 512, .{ 191, 47, 16384, 512 }),
     // the FP8 arm's activations: a 256-thread block a row, eight wave maxima in LDS
     launch("tf_mg_pre_quant_rows", 256, .{ 10, 16, 32, 256 }),
     // the W4A8 INT8 arm: 256 x 128 on 16 waves (8x2), <=192 VGPRs, 16/20 KiB LDS, G=128 activation quantizer
@@ -28,5 +28,5 @@ pub const records = [_]Record{
     launch("tf_mg_pre_swiglu_i8", 512, .{ 191, 56, 16384, 512 }),
     launch("tf_mg_pre_gemm_i8_w128", 512, .{ 191, 48, 20480, 512 }),
     launch("tf_mg_pre_swiglu_i8_w128", 512, .{ 191, 65, 20480, 512 }),
-    launch("tf_mg_pre_quant_i8_128", 256, .{ 25, 22, 0, 256 }),
+    launch("tf_mg_pre_quant_i8_128", 512, .{ 25, 22, 0, 512 }),
 };
