@@ -584,7 +584,7 @@ extern "C" __global__ __launch_bounds__(32 * mg_pre::TALL) void tf_ctl_mg_pre_ta
     (void)a;
 #endif
 }
-extern "C" __global__ __launch_bounds__(32 * mg_pre::TALL) void tf_ctl_mg_pre_swiglu_fp8_q128_short_tail(mg_pre::Args a) {
+extern "C" __global__ __launch_bounds__(1024) void tf_ctl_mg_pre_swiglu_fp8_q128_short_tail(mg_pre::Args a) {
 #if TF_DEVICE_WMMA_GFX12
     mg_pre::swiglu_fp8_q128<mg_pre_ctl::ShortTail>(a);
 #else

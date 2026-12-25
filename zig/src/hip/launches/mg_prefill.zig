@@ -57,6 +57,7 @@ pub const threads: c_int = 256;
 /// The exact arm's tall block, for launches of `tall_from` rows or more in whole blocks: the same bytes, fewer unpacks.
 pub const tall_m: c_int = 512;
 pub const tall_threads: c_int = 512;
+pub const q128_threads: c_int = 1024;
 pub const tall_from: c_int = 4096;
 /// Threads a row of `quantRows` and `quantI8_128`.
 pub const quant_threads: c_int = 256;
@@ -156,9 +157,9 @@ pub fn validate(a: Args, mode: Mode) Refusal!void {
     if (n0 != a.n) return error.SegmentsNotContiguous;
 }
 
-/// The launch's grid: a block a 128 columns (256 for fused q128 = 128 features) by 256 rows, or 512 of a tall mode.
+/// The launch's grid: a block a 128 columns (256 for fused q128 = 128 features) by 256 rows, or 512 for tall/q128 modes.
 pub fn grid(a: Args, mode: Mode) hl.Dim3 {
-    const rows = if (mode.tall) tall_m else block_m;
+    const rows = if (mode.tall or mode.q128) tall_m else block_m;
     const cols = if (mode.q128) q128_n else block_n;
     return .{ .x = @intCast(@divTrunc(a.n, cols)), .y = @intCast(@divTrunc(a.m + rows - 1, rows)) };
 }
@@ -307,7 +308,7 @@ pub const Kernels = struct {
         try validate(a, mode);
         var args: hl.Args = .{};
         try args.add(a);
-        const block = if (mode.tall or mode.i8 or mode.q128) tall_threads else threads;
+        const block = if (mode.q128) q128_threads else if (mode.tall or mode.i8) tall_threads else threads;
         try go(r, f, grid(a, mode), .{ .x = @intCast(block) }, s, &args);
     }
 
@@ -425,7 +426,7 @@ test "mg_prefill's default path reaches only the exact symbols; FP8 takes an exp
     aq.seg[0].c = 1;
     aq.seg[1].c = 1;
     try validate(aq, .{ .pair = true, .fp8 = true, .q128 = true });
-    try std.testing.expectEqual(hl.Dim3{ .x = 1, .y = 16 }, grid(aq, .{ .pair = true, .fp8 = true, .q128 = true }));
+    try std.testing.expectEqual(hl.Dim3{ .x = 1, .y = 8 }, grid(aq, .{ .pair = true, .fp8 = true, .q128 = true }));
     try std.testing.expectError(error.Fp8Q128, validate(aq, .{ .fp8 = true, .q128 = true }));
     try std.testing.expectError(error.Fp8Q128, validate(aq, .{ .pair = true, .fp8 = true, .tall = true, .q128 = true }));
     aq.seg[1].y = 0;

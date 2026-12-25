@@ -401,7 +401,7 @@ const Q128Case = struct {
             .depth = depth,
             .out = .bf16,
             .served = if (profile == .smoke or reg.control != null) bytes_served[0..2] else &bytes_served,
-            .tiles = .{ .{ .size = 256 }, .{ .size = 256, .step = 256, .min = 256 }, k_tile },
+            .tiles = .{ .{ .size = 512 }, .{ .size = 256, .step = 256, .min = 256 }, k_tile },
         };
     }
 

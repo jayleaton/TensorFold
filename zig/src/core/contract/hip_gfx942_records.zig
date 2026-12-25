@@ -41,7 +41,7 @@ const mg_prefill_traps = [_]Row{
     affineTrap("tf_mg_pre_gemm_fp8", 256),
     affineTrap("tf_mg_pre_swiglu_fp8", 256),
     affineTrap("tf_mg_pre_swiglu_fp8_tall", 512),
-    affineTrap("tf_mg_pre_swiglu_fp8_q128", 512),
+    affineTrap("tf_mg_pre_swiglu_fp8_q128", 1024),
     affineTrap("tf_mg_pre_quant_rows", 256),
     affineTrap("tf_mg_pre_gemm_bf16_tall", 512),
     affineTrap("tf_mg_pre_swiglu_bf16_tall", 512),
