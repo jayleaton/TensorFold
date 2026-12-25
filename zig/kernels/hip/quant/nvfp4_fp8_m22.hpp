@@ -264,49 +264,88 @@ __device__ __forceinline__ void nv4_fp8_w128_tm1(const Nv4Fp8Args& a) {
         if (1 < steps) wfetch_rel(1);
 
         if (any_live) {
-            auto run_step = [&](int rel, int buf) {
-                nv4f_i32x2 rx[NK];
+            if constexpr (PAIR) {
+                auto run_step = [&](int rel, int buf, bool do_stash, bool do_fetch) {
+                    nv4f_i32x2 rx[NK];
 #pragma unroll
-                for (int kk = 0; kk < NK; ++kk) {
-                    rx[kk] = *reinterpret_cast<const nv4f_i32x2*>(xrow + xoff(rel, kk));
-                }
-                stash_all(buf ^ 1);
-                wfetch_rel(rel + 2);
-#pragma unroll
-                for (int kk = 0; kk < NK; ++kk) {
-#pragma unroll
-                    for (int j = 0; j < TN; ++j) {
-                        const nv4f_i32x2 b = __builtin_bit_cast(nv4f_i32x2, ws[buf][kk * SLICE + b_tile(j) * 32 + lane]);
-                        acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[kk], b, acc[j]);
+                    for (int kk = 0; kk < NK; ++kk) {
+                        rx[kk] = *reinterpret_cast<const nv4f_i32x2*>(xrow + xoff(rel, kk));
                     }
-                }
-                nv4f_lds_sync();
-            };
+                    if (do_stash) stash_all(buf ^ 1);
+                    if (do_fetch) wfetch_rel(rel + 2);
+#pragma unroll
+                    for (int kk = 0; kk < NK; ++kk) {
+                        nv4f_i32x2 b[TN];
+#pragma unroll
+                        for (int j = 0; j < TN; ++j) {
+                            b[j] = __builtin_bit_cast(nv4f_i32x2, ws[buf][kk * SLICE + b_tile(j) * 32 + lane]);
+                        }
+                        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+                        for (int j = 0; j < TN; ++j) {
+                            acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[kk], b[j], acc[j]);
+                        }
+                        __builtin_amdgcn_sched_barrier(0);
+                    }
+                    if (do_stash) nv4f_lds_sync();
+                };
 
-            int s = 0;
-            for (; s + 2 <= steps - 2; s += 2) {
-                run_step(0, 0);
-                run_step(1, 1);
-                xrow += 256;
-                wptr += kNv4Fp8Record;
-            }
-#pragma nounroll
-            for (int t = 0; s + t < steps; ++t) {
-                const int buf = (s + t) & 1;
-                const bool hn = (s + t + 1 < steps);
-                const bool hw2 = (s + t + 2 < steps);
-                for (int kk = 0; kk < NK; ++kk) {
-                    const nv4f_i32x2 rx = *reinterpret_cast<const nv4f_i32x2*>(xrow + xoff(t, kk));
-#pragma unroll
-                    for (int j = 0; j < TN; ++j) {
-                        const nv4f_i32x2 b = __builtin_bit_cast(nv4f_i32x2, ws[buf][kk * SLICE + b_tile(j) * 32 + lane]);
-                        acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx, b, acc[j]);
-                    }
+                int s = 0;
+                for (; s + 2 <= steps - 2; s += 2) {
+                    run_step(0, 0, true, true);
+                    run_step(1, 1, true, true);
+                    xrow += 256;
+                    wptr += kNv4Fp8Record;
                 }
-                if (hn) {
+                if (s + 2 == steps) {
+                    run_step(0, 0, true, false);
+                    run_step(1, 1, false, false);
+                }
+            } else {
+                auto run_step = [&](int rel, int buf) {
+                    nv4f_i32x2 rx[NK];
+#pragma unroll
+                    for (int kk = 0; kk < NK; ++kk) {
+                        rx[kk] = *reinterpret_cast<const nv4f_i32x2*>(xrow + xoff(rel, kk));
+                    }
                     stash_all(buf ^ 1);
-                    if (hw2) wfetch_rel(t + 2);
+                    wfetch_rel(rel + 2);
+#pragma unroll
+                    for (int kk = 0; kk < NK; ++kk) {
+#pragma unroll
+                        for (int j = 0; j < TN; ++j) {
+                            const nv4f_i32x2 b = __builtin_bit_cast(nv4f_i32x2, ws[buf][kk * SLICE + b_tile(j) * 32 + lane]);
+                            acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[kk], b, acc[j]);
+                        }
+                    }
                     nv4f_lds_sync();
+                };
+
+                int s = 0;
+                for (; s + 2 <= steps - 2; s += 2) {
+                    run_step(0, 0);
+                    run_step(1, 1);
+                    xrow += 256;
+                    wptr += kNv4Fp8Record;
+                }
+#pragma nounroll
+                for (int t = 0; s + t < steps; ++t) {
+                    const int buf = (s + t) & 1;
+                    const bool hn = (s + t + 1 < steps);
+                    const bool hw2 = (s + t + 2 < steps);
+                    for (int kk = 0; kk < NK; ++kk) {
+                        const nv4f_i32x2 rx = *reinterpret_cast<const nv4f_i32x2*>(xrow + xoff(t, kk));
+#pragma unroll
+                        for (int j = 0; j < TN; ++j) {
+                            const nv4f_i32x2 b = __builtin_bit_cast(nv4f_i32x2, ws[buf][kk * SLICE + b_tile(j) * 32 + lane]);
+                            acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx, b, acc[j]);
+                        }
+                    }
+                    if (hn) {
+                        stash_all(buf ^ 1);
+                        if (hw2) wfetch_rel(t + 2);
+                        nv4f_lds_sync();
+                    }
                 }
             }
         } else {
