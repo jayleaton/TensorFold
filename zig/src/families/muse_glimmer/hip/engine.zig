@@ -71,6 +71,7 @@ pub const Engine = struct {
     round: Round = .{},
     graphs: Graphs,
     graphs_on: bool = true,
+    post_q8_max_m: usize = 1,
     chunk: usize,
     window: usize,
     taps: ?TapSink = null,
@@ -124,6 +125,7 @@ pub const Engine = struct {
         e.launcher = try hip.Launcher.load(&e.driver, dev.policy.choices(), hip.kernels.images);
         errdefer e.launcher.unload();
         if (!e.launcher.nvfp4_wmma.wmma12 or !e.launcher.nvfp4_fp8.wmma12) return error.MuseGlimmerHipNeedsGfx12;
+        e.post_q8_max_m = postQ8Limit(&e.driver, &e.ctx, &e.launcher.nvfp4_fp8);
         e.w = try wts.load(a, io, &e.driver, dir, &e.launcher.nvfp4_wmma, &e.launcher.nvfp4_fp8, e.stream);
         errdefer e.w.deinit();
         e.arena = try hip.Arena.init(&e.driver, 8 << 20);
@@ -155,6 +157,7 @@ pub const Engine = struct {
         e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(chunk, o.window));
         errdefer e.scratch.buffer.free();
         _ = try Scratch.plan(chunk, o.window, &e.scratch);
+        try check(&e.driver, e.driver.api.hipMemset(@ptrFromInt(e.scratch.post_ticket), 0, 2 * @sizeOf(u32)));
         e.meta = try hip.HostBuffer.alloc(&e.driver, metaBytes(chunk));
         errdefer e.meta.free();
         e.cache_bytes = cache;
@@ -222,12 +225,31 @@ pub const Engine = struct {
         return e.launcher.nvfp4_fp8.go(&e.driver, xq, xsc, rows, k, fp[0..ps.len], epi, e.stream.handle);
     }
 
+    /// Hidden E4M3 scratch: disjoint from `d.xq`/`d.xsc` for prompt or fused post-add tail (`rows <= post_q8_max_m`).
+    fn hiddenQ8(e: *const Engine, rows: usize, prompt: bool) Scratch.Q8 {
+        if (prompt) return e.scratch.promptHiddenQ8(e.chunk);
+        if (rows <= e.post_q8_max_m) return e.scratch.decodeHiddenQ8();
+        return .{ .xq = e.scratch.xq, .xsc = e.scratch.xsc };
+    }
+
     /// o = x . p via BLK256 FP8 WMMA, then h += rms(o)*pw and fused next-projection E4M3 quantization into `next_q8`.
     fn projectAdd(e: *Engine, x: u64, in_q8: Scratch.Q8, next_q8: Scratch.Q8, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64, prequant: bool) !void {
         const d = e.scratch;
         const cfg = &e.w.config;
-        const fp = [_]hip.nvfp4_fp8.Part{p.partFp8(d.o)};
         if (!prequant) try e.launcher.nvfp4_fp8.quantXBlk256(&e.driver, x, k, rows, k, in_q8.xq, in_q8.xsc, e.stream.handle);
+        if (rows <= e.post_q8_max_m and p.n == hip.nvfp4_fp8.post_q8_width) {
+            return e.launcher.nvfp4_fp8.goBlk256PostQ8(&e.driver, in_q8.xq, in_q8.xsc, rows, k, p.partFp8(d.o), .{
+                .h = d.h,
+                .pw = pw,
+                .nw = nw,
+                .xq = next_q8.xq,
+                .xsc = next_q8.xsc,
+                .ticket = d.post_ticket,
+                .peps = cfg.post_norm_eps,
+                .neps = cfg.rms_norm_eps,
+            }, e.stream.handle);
+        }
+        const fp = [_]hip.nvfp4_fp8.Part{p.partFp8(d.o)};
         try e.launcher.nvfp4_fp8.goBlk256(&e.driver, in_q8.xq, in_q8.xsc, rows, k, &fp, .bf16, e.stream.handle);
         return e.ops.postAddRmsQ8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, next_q8.xq, next_q8.xsc, rows, c.hidden);
     }
@@ -393,7 +415,8 @@ pub const Engine = struct {
             };
             at += seg.tokens.len;
         }
-        const hq: Scratch.Q8 = if (prompt) d.promptHiddenQ8(e.chunk) else .{ .xq = d.xq, .xsc = d.xsc };
+        const hq = e.hiddenQ8(rows, prompt);
+        const oq: Scratch.Q8 = if (prompt) d.promptAttnQ8(e.chunk) else .{ .xq = d.xq, .xsc = d.xsc };
         const mq: Scratch.Q8 = if (prompt) d.promptMlpQ8(e.chunk) else .{ .xq = d.xq, .xsc = d.xsc };
         try e.ops.rmsQ8(s, d.h, e.w.layers[0].input_norm, hq.xq, hq.xsc, rows, hidden, cfg.rms_norm_eps);
         for (e.w.layers, 0..) |l, li| {
@@ -401,7 +424,7 @@ pub const Engine = struct {
             const inv = if (l.sliding) e.w.inv else 0;
             try e.qkKv(li, inv, rows, prompt, if (use_wide) segments[0].slot else null);
             try e.attend(li, segments, rows, prompt, use_wide);
-            try e.projectAdd(d.att, hq, hq, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, !prompt);
+            try e.projectAdd(d.att, oq, hq, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, !prompt);
             try e.project(hq.xq, hq.xsc, &.{ l.mlp_gate, l.mlp_up }, &.{ d.act, d.act }, hidden, rows, .swiglu);
             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
             try e.projectAdd(d.act, mq, hq, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, false);
@@ -422,7 +445,7 @@ pub const Engine = struct {
         const s = e.stream;
         const cfg = &e.w.config;
         const hidden = c.hidden;
-        const hq: Scratch.Q8 = if (prompt) d.promptHiddenQ8(e.chunk) else .{ .xq = d.xq, .xsc = d.xsc };
+        const hq = e.hiddenQ8(rows, prompt);
         const head_part = [_]hip.nvfp4_fp8.Part{e.w.head.partFp8(d.logits)};
         if (!prompt or segments.len == 1) {
             const off = rows - heads;
@@ -506,6 +529,17 @@ pub const Engine = struct {
         return if (heads == 0) null else e.scratch.logits;
     }
 };
+
+/// Max rows whose 52-CTA fused post-add tail can stay co-resident on the device (1 always safe: no spin-wait).
+fn postQ8Limit(r: *const hip.Runtime, ctx: *const hip.Context, k: *const hip.nvfp4_fp8.Kernels) usize {
+    const mp: i64 = ctx.attribute(.multiprocessor_count) catch return 1;
+    var b16: c_int = 0;
+    if (r.api.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&b16, k.f16_b256_post_q8_fn.handle, 256, 0) != 0) return 1;
+    if (mp * b16 < hip.nvfp4_fp8.post_q8_grid) return 1;
+    var b64: c_int = 0;
+    if (r.api.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&b64, k.f64_w128_16w_b256_post_q8_fn.handle, 512, 0) != 0) return 16;
+    return if (mp * b64 >= hip.nvfp4_fp8.post_q8_grid) hip.nvfp4_fp8.post_q8_max_m else 16;
+}
 
 /// The global KV cache format TF_MG_HIP_KV names (i8_wht when unset).
 fn parseFullCache() !attn.Cache {

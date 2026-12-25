@@ -178,8 +178,8 @@ __device__ __forceinline__ void nv4_fp8_pair_ol64(const Nv4Fp8Args& a) {
     }
 }
 
-template <int BN_TILES, int WM, int WN, int TN, bool BLK256, int BAND = 4, bool NT = false>
-__device__ __forceinline__ void nv4_fp8_ol64(const Nv4Fp8Args& a) {
+template <int BN_TILES, int WM, int WN, int TN, bool BLK256, int BAND = 4, bool NT = false, bool FUSE_POST_Q8 = false>
+__device__ __forceinline__ void nv4_fp8_ol64(const Nv4Fp8Args& a, const Nv4Fp8PostQ8* post = nullptr) {
     constexpr int BN = BN_TILES * 16;
     constexpr int NK = 8;
     constexpr int SLICE = BN_TILES * 32;
@@ -347,13 +347,21 @@ __device__ __forceinline__ void nv4_fp8_ol64(const Nv4Fp8Args& a) {
                     nv4f_lds_sync();
                 }
             }
-            return;
+            if constexpr (!FUSE_POST_Q8) return;
         }
     }
 
-    if (!any_live) return;
-    if constexpr (BLK256) nv4f_store_row<TN, true>(a, tot, bx * BN_TILES + wn * TN, TN, wrow0 + 8 * (lane >> 4), lane & 15);
-    else nv4f_store_row<TN, false>(a, acc, bx * BN_TILES + wn * TN, TN, wrow0 + 8 * (lane >> 4), lane & 15);
+    if constexpr (FUSE_POST_Q8) {
+        if (any_live) {
+            if constexpr (BLK256) nv4f_store_row<TN, true>(a, tot, bx * BN_TILES + wn * TN, TN, wrow0 + 8 * (lane >> 4), lane & 15);
+            else nv4f_store_row<TN, false>(a, acc, bx * BN_TILES + wn * TN, TN, wrow0 + 8 * (lane >> 4), lane & 15);
+        }
+        nv4f_post_add_q8_tail<WM * WN * 32>(a, post, &ws[0][0]);
+    } else {
+        if (!any_live) return;
+        if constexpr (BLK256) nv4f_store_row<TN, true>(a, tot, bx * BN_TILES + wn * TN, TN, wrow0 + 8 * (lane >> 4), lane & 15);
+        else nv4f_store_row<TN, false>(a, acc, bx * BN_TILES + wn * TN, TN, wrow0 + 8 * (lane >> 4), lane & 15);
+    }
 }
 
 // Decoupled 8-wave (4x2) 64x64 paired (gate/up SwiGLU) tile: burst-loads X[0..7] before stash+wfetch to overlap

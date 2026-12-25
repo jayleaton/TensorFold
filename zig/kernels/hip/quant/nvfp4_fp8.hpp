@@ -399,10 +399,14 @@ __device__ __forceinline__ void nv4f_epilogue(const Nv4Fp8Args& a, const Nv4Fp8T
     }
 }
 
+struct Nv4Fp8PostQ8;
+template <int BLOCK_THREADS>
+__device__ __forceinline__ void nv4f_post_add_q8_tail(const Nv4Fp8Args& a, const Nv4Fp8PostQ8* post, void* lds_scratch);
+
 // 128-K double-buffered coalesced A-in-LDS (split load/store to overlap X global loads with WMMA) + nontemporal B.
 // (MT=1,2,6, W=8): M<=16 (4 KiB LDS), M<=32 (8 KiB LDS), M<=96 (24 KiB LDS).
-template <int MT, bool PAIR, int W = 8, bool BLK256 = false, bool USE_LUT = false>
-__device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
+template <int MT, bool PAIR, int W = 8, bool BLK256 = false, bool USE_LUT = false, bool FUSE_POST_Q8 = false>
+__device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a, const Nv4Fp8PostQ8* post = nullptr) {
     constexpr int BM = MT * 16;
     constexpr int ROWS_STEP = (W * 32) / 8;  // W=8 -> 32 rows/step
     static_assert(BM % ROWS_STEP == 0 || ROWS_STEP % BM == 0);
@@ -564,6 +568,7 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
     } else {
         nv4f_epilogue<MT, PAIR, false>(a, tile, &xs[0][0], acc, row0, t, g, part, lane, c16, h, active);
     }
+    if constexpr (FUSE_POST_Q8) nv4f_post_add_q8_tail<W * 32>(a, post, &xs[0][0]);
 }
 
 #endif
@@ -580,4 +585,5 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
 #include "quant/nvfp4_fp8_m22.hpp"
 #include "quant/nvfp4_fp8_wn2.hpp"
 #include "quant/nvfp4_fp8_b256.hpp"
+#include "quant/nvfp4_fp8_posttail.hpp"
 #include "quant/nvfp4_fp8_ol64.hpp"

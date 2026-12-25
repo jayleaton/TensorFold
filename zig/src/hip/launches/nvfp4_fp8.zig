@@ -40,9 +40,26 @@ pub const Args = extern struct {
     mem: [most_parts]Member,
 };
 
+/// quant/nvfp4_fp8_posttail.hpp's Nv4Fp8PostQ8.
+pub const PostQ8 = extern struct {
+    h: u64,
+    pw: u64,
+    nw: u64,
+    xq: u64,
+    xsc: u64,
+    ticket: u64,
+    peps: f32,
+    neps: f32,
+};
+
+pub const post_q8_width: usize = 6656;
+pub const post_q8_max_m: usize = 48;
+pub const post_q8_grid: u32 = 52;
+
 comptime {
     std.debug.assert(@sizeOf(Member) == 40);
     std.debug.assert(@sizeOf(Args) == 200);
+    std.debug.assert(@sizeOf(PostQ8) == 56);
 }
 
 /// One projection of an FP8 launch: its records, column folds, out (m, ldo), global scale and columns.
@@ -204,6 +221,8 @@ pub fn chooseBlk256(m: usize) Kind {
 
 pub const Kernels = struct {
     fns: std.EnumArray(Kind, Function),
+    f16_b256_post_q8_fn: Function,
+    f64_w128_16w_b256_post_q8_fn: Function,
     col_fold_fn: Function,
     quant_x_fn: Function,
     quant_x_blk256_fn: Function,
@@ -212,73 +231,12 @@ pub const Kernels = struct {
 
     /// `mod` is quant/nvfp4_fp8.hip's module.
     pub fn load(mod: Module, wmma12: bool) Error!Kernels {
+        var fns = std.EnumArray(Kind, Function).initUndefined();
+        inline for (std.enums.values(Kind)) |v| fns.set(v, try mod.function("tf_nv4_" ++ @tagName(v)));
         return .{
-            .fns = .init(.{
-                .f16 = try mod.function("tf_nv4_f16"),
-                .f16_pair = try mod.function("tf_nv4_f16_pair"),
-                .f32 = try mod.function("tf_nv4_f32"),
-                .f32_pair = try mod.function("tf_nv4_f32_pair"),
-                .f64 = try mod.function("tf_nv4_f64"),
-                .f64_w32 = try mod.function("tf_nv4_f64_w32"),
-                .f64_4w = try mod.function("tf_nv4_f64_4w"),
-                .f64_w128 = try mod.function("tf_nv4_f64_w128"),
-                .f64_w128_16w = try mod.function("tf_nv4_f64_w128_16w"),
-                .f64_pair = try mod.function("tf_nv4_f64_pair"),
-                .f64_w128_pair = try mod.function("tf_nv4_f64_w128_pair"),
-                .f64_w128_16w_pair = try mod.function("tf_nv4_f64_w128_16w_pair"),
-                .f32_b144_18w = try mod.function("tf_nv4_f32_b144_18w"),
-                .f96 = try mod.function("tf_nv4_f96"),
-                .f96_pair = try mod.function("tf_nv4_f96_pair"),
-                .f96_b144_18w = try mod.function("tf_nv4_f96_b144_18w"),
-                .f128_b144_24w = try mod.function("tf_nv4_f128_b144_24w"),
-                .f160_b144_10w = try mod.function("tf_nv4_f160_b144_10w"),
-                .f192_b144_12w = try mod.function("tf_nv4_f192_b144_12w"),
-                .f224_b144_14w = try mod.function("tf_nv4_f224_b144_14w"),
-                .f256_b144_16w = try mod.function("tf_nv4_f256_b144_16w"),
-                .f128_b96_8w = try mod.function("tf_nv4_f128_b96_8w"),
-                .f192_b96_12w = try mod.function("tf_nv4_f192_b96_12w"),
-                .f256_b96_16w_rr = try mod.function("tf_nv4_f256_b96_16w_rr"),
-                .f128_b112_16w = try mod.function("tf_nv4_f128_b112_16w"),
-                .f192_b112_12w = try mod.function("tf_nv4_f192_b112_12w"),
-                .f224_b112_14w = try mod.function("tf_nv4_f224_b112_14w"),
-                .f256_b112_16w = try mod.function("tf_nv4_f256_b112_16w"),
-                .f256_b112_16w_rr = try mod.function("tf_nv4_f256_b112_16w_rr"),
-                .f96_w128_12w = try mod.function("tf_nv4_f96_w128_12w"),
-                .f96_w128_12w_pair = try mod.function("tf_nv4_f96_w128_12w_pair"),
-                .f128 = try mod.function("tf_nv4_f128"),
-                .f128_w32 = try mod.function("tf_nv4_f128_w32"),
-                .f128_2x2 = try mod.function("tf_nv4_f128_2x2"),
-                .f128_k256_2x2 = try mod.function("tf_nv4_f128_k256_2x2"),
-                .f128_k256_1x4 = try mod.function("tf_nv4_f128_k256_1x4"),
-                .f128_pair = try mod.function("tf_nv4_f128_pair"),
-                .f128_w128 = try mod.function("tf_nv4_f128_w128"),
-                .f128_w128_16w = try mod.function("tf_nv4_f128_w128_16w"),
-                .f128_w128_pair = try mod.function("tf_nv4_f128_w128_pair"),
-                .f128_w128_16w_pair = try mod.function("tf_nv4_f128_w128_16w_pair"),
-                .f192 = try mod.function("tf_nv4_f192"),
-                .f192_pair = try mod.function("tf_nv4_f192_pair"),
-                .f192_w128 = try mod.function("tf_nv4_f192_w128"),
-                .f192_w128_pair = try mod.function("tf_nv4_f192_w128_pair"),
-                .f256 = try mod.function("tf_nv4_f256"),
-                .f256_pair = try mod.function("tf_nv4_f256_pair"),
-                .f256_w128_16w = try mod.function("tf_nv4_f256_w128_16w"),
-                .f256_w128_16w_pair = try mod.function("tf_nv4_f256_w128_16w_pair"),
-                .f16_b256 = try mod.function("tf_nv4_f16_b256"),
-                .f32_b256 = try mod.function("tf_nv4_f32_b256"),
-                .f64_b256_w32 = try mod.function("tf_nv4_f64_b256_w32"),
-                .f64_b256 = try mod.function("tf_nv4_f64_b256"),
-                .f64_b64_8w_b256 = try mod.function("tf_nv4_f64_b64_8w_b256"),
-                .f64_w128_b256 = try mod.function("tf_nv4_f64_w128_b256"),
-                .f64_w128_16w_b256 = try mod.function("tf_nv4_f64_w128_16w_b256"),
-                .f128_b256 = try mod.function("tf_nv4_f128_b256"),
-                .f128_b256_w64 = try mod.function("tf_nv4_f128_b256_w64"),
-                .f128_b256_k256 = try mod.function("tf_nv4_f128_b256_k256"),
-                .f160_b112_10w_b256 = try mod.function("tf_nv4_f160_b112_10w_b256"),
-                .f192_b112_12w_b256 = try mod.function("tf_nv4_f192_b112_12w_b256"),
-                .f224_b112_14w_b256 = try mod.function("tf_nv4_f224_b112_14w_b256"),
-                .f256_b112_16w_b256 = try mod.function("tf_nv4_f256_b112_16w_b256"),
-                .f128_w128_16w_b256 = try mod.function("tf_nv4_f128_w128_16w_b256"),
-            }),
+            .fns = fns,
+            .f16_b256_post_q8_fn = try mod.function("tf_nv4_f16_b256_post_q8"),
+            .f64_w128_16w_b256_post_q8_fn = try mod.function("tf_nv4_f64_w128_16w_b256_post_q8"),
             .col_fold_fn = try mod.function("tf_nv4_col_fold"),
             .quant_x_fn = try mod.function("tf_nv4_quant_x"),
             .quant_x_blk256_fn = try mod.function("tf_nv4_quant_x_blk256"),
@@ -361,6 +319,19 @@ pub const Kernels = struct {
             else => 256,
         } };
         try go_(r, k.fns.get(kind), g, blk, s, &la);
+    }
+
+    /// Block-256 FP8 WMMA (`n = ldo = 6656`, `m <= 48`) with fused sandwich post_add_rms + E4M3 quantization tail.
+    pub fn goBlk256PostQ8(k: *const Kernels, r: *const runtime.Runtime, x: u64, xsc: u64, m: usize, kdim: usize, part: Part, post: PostQ8, s: abi.Stream) Error!void {
+        if (!k.wmma12 or m == 0 or m > post_q8_max_m or part.n != post_q8_width or part.ldo != post_q8_width) return error.Invalid;
+        if (post.h % 4 != 0 or post.pw % 4 != 0 or post.nw % 4 != 0 or post.xq % 16 != 0 or post.xsc % 4 != 0 or post.ticket % 8 != 0) return error.Invalid;
+        const a = try args(x, xsc, m, kdim, &.{part}, .bf16);
+        var la: hl.Args = .{};
+        try la.add(a);
+        try la.add(post);
+        const f = if (m <= 16) k.f16_b256_post_q8_fn else k.f64_w128_16w_b256_post_q8_fn;
+        const blk: hl.Dim3 = .{ .x = if (m <= 16) 256 else 512 };
+        try go_(r, f, .{ .x = post_q8_grid }, blk, s, &la);
     }
 
     /// FP8 WMMA product with optional BF16 tanh softcap (`softcap > 0`) fused into the epilogue.
@@ -475,6 +446,9 @@ test "nvfp4_fp8 ABI matches quant/nvfp4_fp8.hpp" {
     try std.testing.expectEqual(@as(usize, 200), @sizeOf(Args));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(Args, "m"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(Args, "mem"));
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(PostQ8));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(PostQ8, "ticket"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(PostQ8, "peps"));
 }
 
 test "nvfp4_fp8 chooses pipelined A-in-LDS and LUT DTVB across all row counts" {

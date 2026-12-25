@@ -32,6 +32,7 @@ pub const Scratch = struct {
     meta: u64,
     rmeta: u64,
     groups: u64,
+    post_ticket: u64,
 
     /// Contiguous decode/verify metadata offsets (round_rows=256 -> every section 1024-byte aligned).
     pub const round_meta_pos: usize = round_rows * 4;
@@ -71,9 +72,19 @@ pub const Scratch = struct {
     /// Quantized E4M3 activation + scale pair in device scratch.
     pub const Q8 = struct { xq: u64, xsc: u64 };
 
-    /// Prompt-chunk E4M3 activation + scales for hidden and o_proj, aliased into `x` (dead during o_proj).
+    /// Prompt-chunk E4M3 activation + scales for hidden projections, aliased into `x` (unused on the FP8 path).
     pub fn promptHiddenQ8(s: Scratch, chunk: usize) Q8 {
         return .{ .xq = s.x, .xsc = s.x + std.mem.alignForward(usize, chunk * c.hidden, 256) };
+    }
+
+    /// Decode/verify E4M3 activation + scales for fused post-add tail (`rows <= round_rows`), compact inside `x`.
+    pub fn decodeHiddenQ8(s: Scratch) Q8 {
+        return .{ .xq = s.x, .xsc = s.x + std.mem.alignForward(usize, round_rows * c.hidden, 256) };
+    }
+
+    /// Prompt-chunk E4M3 activation + BLK256 scales for o_proj, aliased into dead `q` (disjoint from `att` and `x`).
+    pub fn promptAttnQ8(s: Scratch, chunk: usize) Q8 {
+        return .{ .xq = s.q, .xsc = s.q + std.mem.alignForward(usize, chunk * c.q_width, 256) };
     }
 
     /// Prompt-chunk E4M3 activation + BLK256 scales for mlp_down, aliased into contiguous dead `q..v` buffers.
@@ -112,6 +123,7 @@ pub const Scratch = struct {
             Take.f(&at, r * 4),
             Take.f(&at, r * @sizeOf(attn.RowMeta)),
             Take.f(&at, round_meta_bytes),
+            Take.f(&at, 2 * @sizeOf(u32)),
         };
         if (out) |s| {
             const b = s.buffer.base();
@@ -136,6 +148,7 @@ pub const Scratch = struct {
             s.meta = b + offs[18];
             s.rmeta = b + offs[19];
             s.groups = s.rmeta + round_meta_groups;
+            s.post_ticket = b + offs[20];
         }
         return at;
     }
@@ -242,6 +255,8 @@ test "muse_glimmer hip plan: scratch planning grows with the chunk" {
         const hq_need = std.mem.alignForward(usize, chunk * c.hidden, 256) + chunk * (c.q_width / 256) * @sizeOf(f32);
         try std.testing.expect(hq_need <= x_bytes);
         const qv_bytes = chunk * (4 * c.q_width + 2 * c.kv_width) * 2;
+        const oq_need = std.mem.alignForward(usize, chunk * c.q_width, 256) + chunk * (c.q_width / 256) * @sizeOf(f32);
+        try std.testing.expect(oq_need <= chunk * c.q_width * 2);
         const mq_need = std.mem.alignForward(usize, chunk * c.intermediate, 256) + chunk * (c.intermediate / 256) * @sizeOf(f32);
         try std.testing.expect(mq_need <= qv_bytes);
     }
