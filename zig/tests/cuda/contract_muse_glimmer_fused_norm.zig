@@ -217,7 +217,7 @@ pub const FusedNorm = struct {
         na.add(@as(c_int, @intCast(x.n)));
         na.add(self.eps_next);
         for ([_]u64{ self.scr[4], self.scr[5], self.scr[6] }) |v| na.add(v);
-        try cuda.launch.launch(self.base_norm, .{ .grid = .{ .x = @intCast(x.rows) }, .block = .{ .x = 256 } }, self.rig.s, &na);
+        try cuda.launch.launch(self.base_norm, .{ .grid = .{ .x = @intCast(x.rows) }, .block = .{ .x = 256 }, .shared = @intCast(x.n * 2) }, self.rig.s, &na);
         try self.rig.s.synchronize();
 
         self.want.clearRetainingCapacity();

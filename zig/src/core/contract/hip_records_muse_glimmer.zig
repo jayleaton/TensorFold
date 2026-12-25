@@ -17,7 +17,7 @@ pub const records = [_]Record{
         .{ .vgprs = 126, .sgprs = 24, .lds = 32, .private = 0, .bound = 256, .wave = 32 },
         .{ .vgprs = 124, .sgprs = 24, .lds = 32, .private = 0, .bound = 256, .wave = 32 },
         .{ .vgprs = 124, .sgprs = 24, .lds = 32, .private = 0, .bound = 256, .wave = 32 },
-        .{ .vgprs = 122, .sgprs = 26, .lds = 32, .private = 0, .bound = 256, .wave = 32 },
+        .{ .vgprs = 122, .sgprs = 28, .lds = 64, .private = 0, .bound = 256, .wave = 32 },
     } },
     .{ .launch = .{ .name = "Muse Glimmer tf_mg_post_add_rms_quant_i8_128", .symbol = "tf_mg_post_add_rms_quant_i8_128", .image = "muse_glimmer", .threads = 256 }, .usage = .{
         .{ .vgprs = 0, .served = false },
@@ -47,13 +47,13 @@ pub const records = [_]Record{
         .{ .vgprs = 20, .sgprs = 34, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
         .{ .vgprs = 28, .sgprs = 34, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
         .{ .vgprs = 20, .sgprs = 34, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
-        .{ .vgprs = 20, .sgprs = 32, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
+        .{ .vgprs = 33, .sgprs = 26, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
     } },
     .{ .launch = .{ .name = "Muse Glimmer tf_mg_qk_kv_i8_wht", .symbol = "tf_mg_qk_kv_i8_wht", .image = "muse_glimmer", .threads = 128 }, .usage = .{
         .{ .vgprs = 26, .sgprs = 37, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
         .{ .vgprs = 34, .sgprs = 38, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
         .{ .vgprs = 26, .sgprs = 37, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
-        .{ .vgprs = 26, .sgprs = 40, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
+        .{ .vgprs = 38, .sgprs = 30, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
     } },
     .{ .launch = .{ .name = "Muse Glimmer tf_mg_qk_kv_row", .symbol = "tf_mg_qk_kv_row", .image = "muse_glimmer", .threads = 256 }, .usage = .{
         .{ .vgprs = 0, .served = false },
@@ -77,6 +77,6 @@ pub const records = [_]Record{
         .{ .vgprs = 0, .served = false },
         .{ .vgprs = 0, .served = false },
         .{ .vgprs = 0, .served = false },
-        .{ .vgprs = 150, .sgprs = 42, .lds = 16432, .private = 0, .bound = 256, .wave = 32 },
+        .{ .vgprs = 148, .sgprs = 42, .lds = 16464, .private = 0, .bound = 256, .wave = 32 },
     } },
 };

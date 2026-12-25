@@ -154,6 +154,11 @@ __device__ __forceinline__ void mma_u8s8(int (&d)[4], const uint32_t (&a)[4], ui
 
 __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t sel) { return __byte_perm(a, b, sel); }
 
+__device__ __forceinline__ void cp4z(void* dst, const void* src, bool read) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(tf_common::smem(dst)), "l"(src),
+                 "r"(read ? 4 : 0));
+}
+
 __device__ __forceinline__ float lo16(uint32_t w) { return __uint_as_float(w << 16); }
 __device__ __forceinline__ float hi16(uint32_t w) { return __uint_as_float(w & 0xffff0000u); }
 
@@ -235,6 +240,7 @@ __device__ __forceinline__ void wht128_out(float (&o)[8][2][4], int qd) {
 }
 
 constexpr int I8_HEADS = 4, I8_CODES = tf_prefill_attention::BN * 8;  // uint4 units
+constexpr int I8_SLOT = I8_CODES + tf_prefill_attention::BN / 4;
 constexpr int I8_VSLOT = I8_CODES + tf_prefill_attention::BN / 2, I8_V0 = 2 * I8_CODES;
 constexpr int I8_SMEM = (I8_V0 + 2 * I8_VSLOT) * 16;
 

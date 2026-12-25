@@ -13,13 +13,13 @@ fn launch(comptime symbol: []const u8, threads: u32, u: [4]u32) Record {
 
 pub const records = [_]Record{
     // 256 x 128 outputs a 256-thread block, <=192 VGPRs, conflict-free LDS (32 KiB BF16 / 16 KiB FP8), 2 WG/CU
-    launch("tf_mg_pre_gemm_bf16", 256, .{ 192, 31, 32768, 256 }),
-    launch("tf_mg_pre_swiglu_bf16", 256, .{ 192, 40, 32768, 256 }),
+    launch("tf_mg_pre_gemm_bf16", 256, .{ 191, 32, 32768, 256 }),
+    launch("tf_mg_pre_swiglu_bf16", 256, .{ 192, 42, 32768, 256 }),
     // the exact arm's 512 rows on 16 waves, a block a WGP
     launch("tf_mg_pre_gemm_bf16_tall", 512, .{ 192, 28, 32768, 512 }),
-    launch("tf_mg_pre_swiglu_bf16_tall", 512, .{ 192, 40, 32768, 512 }),
-    launch("tf_mg_pre_gemm_fp8", 256, .{ 187, 30, 16384, 256 }),
-    launch("tf_mg_pre_swiglu_fp8", 256, .{ 191, 42, 16384, 256 }),
+    launch("tf_mg_pre_swiglu_bf16_tall", 512, .{ 192, 42, 32768, 512 }),
+    launch("tf_mg_pre_gemm_fp8", 256, .{ 187, 33, 16384, 256 }),
+    launch("tf_mg_pre_swiglu_fp8", 256, .{ 191, 44, 16384, 256 }),
     launch("tf_mg_pre_swiglu_fp8_tall", 512, .{ 191, 47, 16384, 512 }),
     // the FP8 arm's activations: a 256-thread block a row, eight wave maxima in LDS
     launch("tf_mg_pre_quant_rows", 256, .{ 10, 16, 32, 256 }),
