@@ -6,7 +6,7 @@
 
 using namespace mg_attn;
 
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_mg_attn_prefill_bf16(PrefillArgs a) {
+extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_mg_attn_prefill_bf16(PrefillArgs a) {
 #if TF_DEVICE_WMMA_GFX12
     prefill<Exact, CacheFmt::Bf16>(a);
 #endif

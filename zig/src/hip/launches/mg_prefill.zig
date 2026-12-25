@@ -157,9 +157,9 @@ pub fn validate(a: Args, mode: Mode) Refusal!void {
     if (n0 != a.n) return error.SegmentsNotContiguous;
 }
 
-/// The launch's grid: a block a 128 columns (256 for fused q128 = 128 features) by 256 rows, or 512 for tall/q128 modes.
+/// The launch's grid: a block a 128 columns (256 for fused q128 = 128 features) by 256 rows, or 512 for tall/q128/i8 (!w128) modes.
 pub fn grid(a: Args, mode: Mode) hl.Dim3 {
-    const rows = if (mode.tall or mode.q128) tall_m else block_m;
+    const rows = if (mode.tall or mode.q128 or (mode.i8 and !mode.w128)) tall_m else block_m;
     const cols = if (mode.q128) q128_n else block_n;
     return .{ .x = @intCast(@divTrunc(a.n, cols)), .y = @intCast(@divTrunc(a.m + rows - 1, rows)) };
 }
@@ -308,7 +308,7 @@ pub const Kernels = struct {
         try validate(a, mode);
         var args: hl.Args = .{};
         try args.add(a);
-        const block = if (mode.q128) q128_threads else if (mode.tall or mode.i8) tall_threads else threads;
+        const block = if (mode.q128 or (mode.i8 and !mode.w128)) q128_threads else if (mode.tall or mode.i8) tall_threads else threads;
         try go(r, f, grid(a, mode), .{ .x = @intCast(block) }, s, &args);
     }
 
@@ -441,6 +441,8 @@ test "mg_prefill's default path reaches only the exact symbols; FP8 takes an exp
     a8.seg[0].c = 1;
     try validate(a8, .{ .i8 = true });
     try validate(a8, .{ .i8 = true, .w128 = true });
+    try std.testing.expectEqual(hl.Dim3{ .x = 1, .y = 8 }, grid(a8, .{ .i8 = true }));
+    try std.testing.expectEqual(hl.Dim3{ .x = 1, .y = 16 }, grid(a8, .{ .i8 = true, .w128 = true }));
     try std.testing.expectError(error.I8Conflict, validate(a8, .{ .w128 = true }));
     try std.testing.expectError(error.I8Conflict, validate(a8, .{ .i8 = true, .fp8 = true }));
     try std.testing.expectError(error.I8Conflict, validate(a8, .{ .i8 = true, .tall = true }));

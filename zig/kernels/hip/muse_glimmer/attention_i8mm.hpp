@@ -240,16 +240,18 @@ __device__ __forceinline__ void prefill_i8mm(const PrefillArgs& a) {
     for (int j = 0; j < 8; ++j) o[j] = f32x8{};
     float l = 0.f;
     StageI8<W * 32> st;
-    long long base = page_base(page_of(a.table, a.wrap, t0 * 64), a.count, kvh);
-    st.fetch(a, base);
+    const bool nowrap = (a.wrap == 0);
+    unsigned pg = nowrap ? a.table[t0] : page_of(a.table, a.wrap, t0 * 64);
+    st.fetch(a, page_base(pg, a.count, kvh));
     st.stash(sK[0], sV[0], sS[0]);
     lds_sync();
     int buf = 0;
+    unsigned next_pg = (t0 < t1) ? (nowrap ? a.table[t0 + 1] : page_of(a.table, a.wrap, (t0 + 1) * 64)) : 0u;
     for (int t = t0; t <= t1; ++t) {
         const bool has_next = t < t1;
         if (has_next) {
-            base = page_base(page_of(a.table, a.wrap, (t + 1) * 64), a.count, kvh);
-            st.fetch(a, base);
+            st.fetch(a, page_base(next_pg, a.count, kvh));
+            if (t + 1 < t1) next_pg = nowrap ? a.table[t + 2] : page_of(a.table, a.wrap, (t + 2) * 64);
         }
         const int k0 = t * 64;
         if (live && k0 + 63 >= lo && t <= tl) {

@@ -15,11 +15,11 @@ fn gfx12(comptime symbol: []const u8, threads: u32, usage: [limits.rdna.len]limi
 }
 
 pub const records = [_]Record{
-    gfx12("tf_mg_attn_prefill_bf16", 256, .{
-        .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
-        .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
-        .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
-        .{ .vgprs = 221, .sgprs = 44, .lds = 32768, .private = 0, .bound = 256, .wave = 32 },
+    gfx12("tf_mg_attn_prefill_bf16", 512, .{
+        .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 512, .wave = 32 },
+        .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 512, .wave = 32 },
+        .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 512, .wave = 32 },
+        .{ .vgprs = 188, .sgprs = 38, .lds = 65536, .private = 0, .bound = 512, .wave = 32 },
     }),
     gfx12("tf_mg_attn_decode_bf16", 128, .{
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
@@ -79,7 +79,7 @@ pub const records = [_]Record{
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
-        .{ .vgprs = 240, .sgprs = 70, .lds = 33792, .private = 12, .bound = 256, .wave = 32 },
+        .{ .vgprs = 240, .sgprs = 75, .lds = 33792, .private = 12, .bound = 256, .wave = 32 },
     }),
     gfx12("tf_mg_attn_decode_i8", 128, .{
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 128, .wave = 32 },

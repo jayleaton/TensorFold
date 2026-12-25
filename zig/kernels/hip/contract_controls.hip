@@ -437,13 +437,13 @@ struct TfCtlMgPlainV : mg_attn::Exact {
     static constexpr bool kv_plain_v = true;
 };
 
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_keep_masked_v(
+extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ctl_mg_prefill_keep_masked_v(
     mg_attn::PrefillArgs a) {
 #if TF_DEVICE_WMMA_GFX12
     mg_attn::prefill<TfCtlMgKeepV, mg_attn::CacheFmt::Bf16>(a);
 #endif
 }
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_drop_last_tile(
+extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ctl_mg_prefill_drop_last_tile(
     mg_attn::PrefillArgs a) {
 #if TF_DEVICE_WMMA_GFX12
     mg_attn::prefill<TfCtlMgDropTile, mg_attn::CacheFmt::Bf16>(a);
@@ -600,10 +600,10 @@ TF_CTL_MG_PRE(tf_ctl_mg_pre_swiglu_unrounded, true, false, mg_pre_ctl::Unrounded
 
 #if TF_DEVICE_WMMA_GFX12
 #define TF_CTL_MG_PRE_I8(name, PAIR, W128, Fault) \
-    extern "C" __global__ __launch_bounds__(32 * mg_pre::TALL) void name(mg_pre::Args a) { mg_pre::gemm_i8<PAIR, W128, Fault>(a); }
+    extern "C" __global__ __launch_bounds__((W128) ? (32 * mg_pre::TALL) : 1024) void name(mg_pre::Args a) { mg_pre::gemm_i8<PAIR, W128, Fault>(a); }
 #else
 #define TF_CTL_MG_PRE_I8(name, PAIR, W128, Fault) \
-    extern "C" __global__ __launch_bounds__(32 * mg_pre::TALL) void name(mg_pre::Args) {}
+    extern "C" __global__ __launch_bounds__((W128) ? (32 * mg_pre::TALL) : 1024) void name(mg_pre::Args) {}
 #endif
 
 // W4A8 INT8 arm controls: dropped last 128-K group, bf16 inter-group sums, and dropped NaN.

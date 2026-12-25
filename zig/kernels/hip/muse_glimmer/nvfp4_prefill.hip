@@ -64,13 +64,13 @@ extern "C" __global__ __launch_bounds__(256) void tf_mg_pre_quant_rows(const uin
 #endif
 }
 
-extern "C" __global__ __launch_bounds__(32 * TALL) TF_MG_PRE_WAVES void tf_mg_pre_gemm_i8(Args a) {
+extern "C" __global__ __launch_bounds__(1024) TF_MG_PRE_WAVES void tf_mg_pre_gemm_i8(Args a) {
 #if TF_DEVICE_WMMA_GFX12
     gemm_i8<false>(a);
 #endif
 }
 
-extern "C" __global__ __launch_bounds__(32 * TALL) TF_MG_PRE_WAVES void tf_mg_pre_swiglu_i8(Args a) {
+extern "C" __global__ __launch_bounds__(1024) TF_MG_PRE_WAVES void tf_mg_pre_swiglu_i8(Args a) {
 #if TF_DEVICE_WMMA_GFX12
     gemm_i8<true>(a);
 #endif

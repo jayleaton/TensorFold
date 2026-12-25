@@ -361,7 +361,8 @@ pub fn prefillWith(l: *const Launcher, f: Function, pool: Pool, c: Chunk, scale:
         .scale_log2 = scaleLog2(scale),
         .p0_dev = c.p0_dev,
     });
-    try l.go(f, dim(util.cdiv(c.rows, 8), kv_heads, 1), dim(256, 1, 1), 0, s, &a);
+    const waves: u32 = if (pool.cache == .bf16) 16 else 8;
+    try l.go(f, dim(util.cdiv(c.rows, waves), kv_heads, 1), dim(waves * 32, 1, 1), 0, s, &a);
 }
 
 /// Decode or verify rows: meta [rows] on the device, `tables` [seqs][table_ld] u32, partials into part_o and part_ml.
