@@ -50,11 +50,25 @@ pub const Layout = struct {
         l.segs = a(usize, l.mask + 4 * rows, 8);
         l.ks = l.segs + @sizeOf(context.Segment) * streams;
         l.absorb = a(usize, l.ks + 4 * drafts, 8);
-        l.top_ids = a(usize, l.absorb + 4 * absorb_slots * c.window, 8);
+        l.top_ids = a(usize, l.absorb + 4 * absorb_slots * c.window, 16);
         l.top_vals = l.top_ids + 4 * drafts * c.topk;
-        l.hp = a(usize, l.top_vals + 2 * drafts * c.topk, 8);
+        l.hp = a(usize, l.top_vals + 2 * drafts * c.topk, 16);
         l.total = a(usize, l.hp + 2 * drafts * c.rank, 256);
         return l;
+    }
+};
+
+/// Contiguous packed layout for one frame's outputs (`top_ids`, `top_vals`, `hp`) so host fetch uses 1 D2H copy.
+pub const OutLayout = struct {
+    top_ids: usize,
+    top_vals: usize,
+    hp: usize,
+    total: usize,
+
+    pub fn of(rows: usize, topk: usize, rank: usize) OutLayout {
+        const vals = 4 * rows * topk;
+        const hp = std.mem.alignForward(usize, vals + 2 * rows * topk, 16);
+        return .{ .top_ids = 0, .top_vals = vals, .hp = hp, .total = hp + 2 * rows * rank };
     }
 };
 
@@ -220,8 +234,8 @@ pub fn absorb(o: Ops, net: Net, parts: []const Part, pos: u64) !void {
     }
 }
 
-/// The device addresses a frame leaves its drafts' candidates at.
-pub const Out = struct { top_ids: u64, top_vals: u64, hp: u64 };
+/// The device addresses a frame leaves its drafts' candidates at; `packed_bytes > 0` when contiguous in `OutLayout`.
+pub const Out = struct { top_ids: u64, top_vals: u64, hp: u64, packed_bytes: usize = 0 };
 
 /// Graph cache key for one captured drafter frame shape.
 pub const Key = struct { streams: u16, block: u16, narrow: bool };
@@ -390,8 +404,10 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
         try dops.maskRows(o, h, masked, streams, hd, block);
         try o.rms(masked, net.w.final_norm, x, rows, hd, c.eps);
     }
-    const top_ids = try o.arena.of(i32, rows * c.topk);
-    const top_vals = try o.arena.of(u16, rows * c.topk);
+    const ol = OutLayout.of(rows, c.topk, c.rank);
+    const out_dev = try o.arena.take(ol.total);
+    const top_ids = out_dev + ol.top_ids;
+    const top_vals = out_dev + ol.top_vals;
     if (sl) |s| {
         var outs: [4]Tensor = undefined;
         const head_logits, const tail_logits = if (head_q8) blk: {
@@ -406,6 +422,10 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
     } else {
         const logits = if (head_q8) try o.projectQ(hxq, hxsc, net.m.head, rows, false) else try o.project(x, net.m.head, rows, false);
         try o.topkRows(logits, rows, net.m.head.n, dev + l.ks, c.topk, top_ids, top_vals);
+    }
+    const hp_dst = out_dev + ol.hp;
+    if (try o.projectInto(x, net.w.selector, rows, .{ .ptr = hp_dst, .kind = net.act })) {
+        return .{ .top_ids = top_ids, .top_vals = top_vals, .hp = hp_dst, .packed_bytes = ol.total };
     }
     const hp = try o.project(x, net.w.selector, rows, false);
     return .{ .top_ids = top_ids, .top_vals = top_vals, .hp = hp.ptr };

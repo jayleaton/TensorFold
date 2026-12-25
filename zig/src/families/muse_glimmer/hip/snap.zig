@@ -3,6 +3,7 @@ const std = @import("std");
 const hip = @import("hip");
 const c = @import("muse_glimmer_config");
 const kv = @import("kv.zig");
+const mg_ops = @import("ops.zig");
 
 const attn = hip.mg_attention;
 const tap_window = @import("hip_serve").draft_config.tap_window;
@@ -160,6 +161,141 @@ pub fn blank(gpa: std.mem.Allocator, r: *const hip.Runtime, at: u32, tap_row: us
 /// The state into slot `slot` on `stream`: each page and tapped row to the slot's place of the same position.
 pub fn restore(stream: hip.Stream, k: *const kv.Kv, slot: usize, ring: TapRing, saved: *const Saved) !void {
     try each(k, slot, ring, saved.at, Host{ .buf = saved.buf, .way = .restore, .stream = stream, .pools = k }, copyOne);
+}
+
+const StagedCtx = struct {
+    ops: *const mg_ops.Ops,
+    stage: u64,
+    stage_bytes: usize,
+    bulk_kv: bool,
+    kv_len: usize,
+    buf: hip.HostBuffer,
+    way: Way,
+    stream: hip.Stream,
+    pools: *const kv.Kv,
+    batch: mg_ops.SnapCopyBatch = .{},
+    chunk_start: usize = 0,
+    chunk_end: usize = 0,
+
+    fn flush(s: *StagedCtx) !void {
+        if (s.batch.count == 0) return;
+        const chunk_len = s.chunk_end - s.chunk_start;
+        switch (s.way) {
+            .restore => {
+                if (!s.bulk_kv) {
+                    try hip.runtime.check(s.buf.r.api.hipMemcpyHtoDAsync(
+                        @ptrFromInt(s.stage),
+                        s.buf.bytes[s.chunk_start..].ptr,
+                        chunk_len,
+                        s.stream.handle,
+                    ));
+                }
+                s.batch.way = 0;
+                try s.ops.snapCopy(s.stream, s.stage, s.batch);
+            },
+            .save => {
+                s.batch.way = 1;
+                try s.ops.snapCopy(s.stream, s.stage, s.batch);
+                if (!s.bulk_kv) {
+                    try hip.runtime.check(s.buf.r.api.hipMemcpyDtoHAsync(
+                        s.buf.bytes[s.chunk_start..].ptr,
+                        @ptrFromInt(s.stage),
+                        chunk_len,
+                        s.stream.handle,
+                    ));
+                }
+            },
+        }
+        s.batch.count = 0;
+        s.chunk_start = 0;
+        s.chunk_end = 0;
+    }
+
+    fn visit(s: *StagedCtx, cp: Copy) anyerror!void {
+        if (cp.off + cp.len > s.buf.bytes.len) return error.PastSaved;
+        switch (cp.dev) {
+            .pool => |x| {
+                const dev = s.pools.pools[x.layer].base() + x.at;
+                if (s.bulk_kv) {
+                    if (cp.off + cp.len > s.kv_len) return error.PastSaved;
+                    if (s.batch.count == mg_ops.snap_copy_max) try s.flush();
+                    const idx: usize = @intCast(s.batch.count);
+                    s.batch.items[idx] = .{ .dev = dev, .off = @intCast(cp.off), .len = @intCast(cp.len) };
+                    s.batch.count += 1;
+                    return;
+                }
+                if (cp.len > s.stage_bytes) {
+                    try s.flush();
+                    return copyOne(.{ .buf = s.buf, .way = s.way, .stream = s.stream, .pools = s.pools }, cp);
+                }
+                if (s.batch.count > 0 and (cp.off != s.chunk_end or cp.off + cp.len - s.chunk_start > s.stage_bytes or s.batch.count == mg_ops.snap_copy_max)) {
+                    try s.flush();
+                }
+                if (s.batch.count == 0) {
+                    s.chunk_start = cp.off;
+                    s.chunk_end = cp.off;
+                }
+                const idx: usize = @intCast(s.batch.count);
+                s.batch.items[idx] = .{ .dev = dev, .off = @intCast(cp.off - s.chunk_start), .len = @intCast(cp.len) };
+                s.batch.count += 1;
+                s.chunk_end = cp.off + cp.len;
+            },
+            .tap => {
+                try s.flush();
+                try copyOne(.{ .buf = s.buf, .way = s.way, .stream = s.stream, .pools = s.pools }, cp);
+            },
+        }
+    }
+};
+
+/// Staged restore: 1 bulk KV H2D into `stage` + batched GPU scatter into KV pools + direct H2D for the tap ring.
+pub fn restoreStaged(ops: *const mg_ops.Ops, stage: u64, stage_bytes: usize, stream: hip.Stream, k: *const kv.Kv, slot: usize, ring: TapRing, saved: *const Saved) !void {
+    const kv_len: usize = @intCast(bytes(saved.at, 0));
+    if (stage == 0 or stage_bytes == 0 or kv_len == 0) return restore(stream, k, slot, ring, saved);
+    if (kv_len > saved.buf.bytes.len) return error.PastSaved;
+    const bulk_kv = kv_len <= stage_bytes and kv_len <= std.math.maxInt(u32);
+    if (bulk_kv) {
+        try hip.runtime.check(saved.buf.r.api.hipMemcpyHtoDAsync(@ptrFromInt(stage), saved.buf.bytes.ptr, kv_len, stream.handle));
+    }
+    var ctx: StagedCtx = .{
+        .ops = ops,
+        .stage = stage,
+        .stage_bytes = stage_bytes,
+        .bulk_kv = bulk_kv,
+        .kv_len = kv_len,
+        .buf = saved.buf,
+        .way = .restore,
+        .stream = stream,
+        .pools = k,
+    };
+    try each(k, slot, ring, saved.at, &ctx, StagedCtx.visit);
+    try ctx.flush();
+}
+
+/// Staged save: batched GPU gather from KV pools into `stage` + 1 bulk KV D2H + direct D2H for the tap ring.
+pub fn saveStaged(gpa: std.mem.Allocator, r: *const hip.Runtime, ops: *const mg_ops.Ops, stage: u64, stage_bytes: usize, stream: hip.Stream, k: *const kv.Kv, slot: usize, ring: TapRing, at: u32) !*Saved {
+    const kv_len: usize = @intCast(bytes(at, 0));
+    if (stage == 0 or stage_bytes == 0 or kv_len == 0) return save(gpa, r, stream, k, slot, ring, at);
+    const saved = try blank(gpa, r, at, ring.row);
+    errdefer drop(gpa, saved);
+    const bulk_kv = kv_len <= stage_bytes and kv_len <= std.math.maxInt(u32);
+    var ctx: StagedCtx = .{
+        .ops = ops,
+        .stage = stage,
+        .stage_bytes = stage_bytes,
+        .bulk_kv = bulk_kv,
+        .kv_len = kv_len,
+        .buf = saved.buf,
+        .way = .save,
+        .stream = stream,
+        .pools = k,
+    };
+    try each(k, slot, ring, at, &ctx, StagedCtx.visit);
+    try ctx.flush();
+    if (bulk_kv) {
+        try hip.runtime.check(saved.buf.r.api.hipMemcpyDtoHAsync(saved.buf.bytes.ptr, @ptrFromInt(stage), kv_len, stream.handle));
+    }
+    return saved;
 }
 
 /// The state freed; copies into or out of it on any stream have finished.

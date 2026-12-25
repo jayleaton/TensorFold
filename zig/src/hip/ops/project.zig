@@ -81,6 +81,25 @@ pub fn project(o: Ops, x: Tensor, proj: Projection, m: usize, f32_out: bool) Err
     }
 }
 
+/// matmul(x, proj) directly into caller-provided `out` (m, proj.n); returns false when unsupported.
+pub fn projectInto(o: Ops, x: Tensor, proj: Projection, m: usize, out: Tensor) Error!bool {
+    if (proj.nvfp4 != null or proj.fp8 != null or proj.exl3 != null) return false;
+    const h = switch (proj.handle orelse return error.BadShape) {
+        .bf16 => |b| b,
+        .mlx, .dense => return false,
+    };
+    if (m == 0 or x.kind != .bf16 or out.kind != .bf16) return error.BadShape;
+    if (o.stream == counting) return true;
+    if (launches.draft.bf16GemmFits(o.l, x.ptr, h.weight, out.ptr, m, proj.n, proj.k)) {
+        try launches.draft.bf16Gemm(o.l, x.ptr, h.weight, out.ptr, m, proj.n, proj.k, o.stream);
+        return true;
+    }
+    const b = o.blas orelse return error.BadShape;
+    if (b.stream.handle != o.stream) return error.BadShape;
+    b.project(x.ptr, h.weight, out.ptr, m, proj.n, proj.k) catch |err| return if (err == error.Invalid) error.BadShape else error.HipFailed;
+    return true;
+}
+
 /// silu(gate) x up into `act` (m, n / 2) from an interleaved gate/up BF16 projection (n, k), in the WMMA epilogue.
 pub fn projectSilu(o: Ops, x: Tensor, proj: Projection, m: usize, act: Tensor) Error!void {
     const h = switch (proj.handle orelse return error.BadShape) {

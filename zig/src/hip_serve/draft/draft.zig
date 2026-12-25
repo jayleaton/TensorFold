@@ -393,9 +393,18 @@ pub const Draft = struct {
             .narrow = narrow,
         });
         const rows = items.len * (block - 1);
-        try d.fetch(l.top_ids, out.top_ids, 4 * rows * c.topk);
-        try d.fetch(l.top_vals, out.top_vals, 2 * rows * c.topk);
-        try d.fetch(l.hp, out.hp, 2 * rows * c.rank);
+        const ol = frame.OutLayout.of(rows, c.topk, c.rank);
+        const packed_fetch = out.packed_bytes == ol.total and l.top_ids + ol.total <= st.len;
+        const ids_off = l.top_ids;
+        const vals_off = if (packed_fetch) l.top_ids + ol.top_vals else l.top_vals;
+        const hp_off = if (packed_fetch) l.top_ids + ol.hp else l.hp;
+        if (packed_fetch) {
+            try d.fetch(l.top_ids, out.top_ids, out.packed_bytes);
+        } else {
+            try d.fetch(l.top_ids, out.top_ids, 4 * rows * c.topk);
+            try d.fetch(l.top_vals, out.top_vals, 2 * rows * c.topk);
+            try d.fetch(l.hp, out.hp, 2 * rows * c.rank);
+        }
         try d.syncClear();
         try d.select_pool.run(d.io, .{
             .act = d.t.act,
@@ -408,9 +417,9 @@ pub const Draft = struct {
             .projected = d.projected,
             .items = items,
             .contexts = contexts,
-            .top_ids = std.mem.bytesAsSlice(u32, st[l.top_ids..][0 .. 4 * rows * c.topk]),
-            .top_vals_raw = std.mem.bytesAsSlice(u16, st[l.top_vals..][0 .. 2 * rows * c.topk]),
-            .hp_raw = std.mem.bytesAsSlice(u16, st[l.hp..][0 .. 2 * rows * c.rank]),
+            .top_ids = std.mem.bytesAsSlice(u32, st[ids_off..][0 .. 4 * rows * c.topk]),
+            .top_vals_raw = std.mem.bytesAsSlice(u16, st[vals_off..][0 .. 2 * rows * c.topk]),
+            .hp_raw = std.mem.bytesAsSlice(u16, st[hp_off..][0 .. 2 * rows * c.rank]),
             .per = block - 1,
         });
     }

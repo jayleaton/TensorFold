@@ -166,7 +166,9 @@ pub const Hip = struct {
             s.reuse_failed = true;
             return 0;
         }
-        snap.restore(h.e.stream, &h.e.kv, slot, h.tapRing(slot), k) catch |err| {
+        const stage = if (h.e.sized) h.e.scratch.h else 0;
+        const stage_bytes: usize = if (h.e.sized and h.e.scratch.logits > h.e.scratch.h) @intCast(h.e.scratch.logits - h.e.scratch.h) else 0;
+        snap.restoreStaged(&h.e.ops, stage, stage_bytes, h.e.stream, &h.e.kv, slot, h.tapRing(slot), k) catch |err| {
             s.reuse_failed = true;
             s.reuse_error = err;
             return 0;
@@ -370,7 +372,9 @@ pub const Hip = struct {
         const h = of(ptr);
         const lane = try h.streams.get(@ptrCast(@alignCast(owner orelse return error.UnknownStream)));
         if (lane.len != at) return error.NotAtMark;
-        return @ptrCast(try snap.save(h.gpa, &h.e.driver, h.e.stream, &h.e.kv, lane.slot, h.tapRing(lane.slot), at));
+        const stage = if (h.e.sized) h.e.scratch.h else 0;
+        const stage_bytes: usize = if (h.e.sized and h.e.scratch.logits > h.e.scratch.h) @intCast(h.e.scratch.logits - h.e.scratch.h) else 0;
+        return @ptrCast(try snap.saveStaged(h.gpa, &h.e.driver, &h.e.ops, stage, stage_bytes, h.e.stream, &h.e.kv, lane.slot, h.tapRing(lane.slot), at));
     }
 
     fn snapRestore(_: *anyopaque, _: ?*anyopaque, _: pc.Saved) !void {

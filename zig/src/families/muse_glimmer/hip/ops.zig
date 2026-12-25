@@ -77,10 +77,22 @@ pub const TailArgs = extern struct { h: u64, pw: u64, nw: u64, x: u64, ticket: u
 /// The row width text.hip's tail keeps in registers (kHidden); its grid, 52 workgroups, stays resident.
 pub const tail_width: usize = 6656;
 
+/// tf_mg_snap_copy's batch argument (text.hip SnapCopyItem / SnapCopyBatch).
+pub const snap_copy_max: usize = 120;
+pub const SnapCopyItem = extern struct { dev: u64 = 0, off: u32 = 0, len: u32 = 0 };
+pub const SnapCopyBatch = extern struct {
+    count: c_int = 0,
+    way: c_int = 0,
+    items: [snap_copy_max]SnapCopyItem = @splat(.{}),
+};
+
 comptime {
     std.debug.assert(@sizeOf(QkKvArgs) == 96);
     std.debug.assert(@sizeOf(QkKvI8Args) == 112);
     std.debug.assert(@sizeOf(TailArgs) == 48);
+    std.debug.assert(@sizeOf(SnapCopyItem) == 16);
+    std.debug.assert(@sizeOf(SnapCopyBatch) == 8 + snap_copy_max * 16);
+    std.debug.assert(@sizeOf(u64) + @sizeOf(SnapCopyBatch) <= hip.launch.Args.max_bytes);
 }
 
 pub const Ops = struct {
@@ -94,6 +106,7 @@ pub const Ops = struct {
     qk_kv_fn: Function,
     qk_kv_i8_wht_fn: Function,
     softcap_fn: Function,
+    snap_copy_fn: Function,
     /// tf_mg_nv4_tail_r16 and _r32: the NVFP4 projection with tf_mg_post_add_rms inside.
     tail_fns: [2]Function,
 
@@ -114,6 +127,7 @@ pub const Ops = struct {
             .qk_kv_fn = try module.function("tf_mg_qk_kv"),
             .qk_kv_i8_wht_fn = try module.function("tf_mg_qk_kv_i8_wht"),
             .softcap_fn = try module.function("tf_mg_softcap"),
+            .snap_copy_fn = try module.function("tf_mg_snap_copy"),
             .tail_fns = .{ try module.function("tf_mg_nv4_tail_r16"), try module.function("tf_mg_nv4_tail_r32") },
         };
     }
@@ -196,4 +210,16 @@ pub const Ops = struct {
     pub fn softcap(o: *const Ops, s: Stream, x: u64, n: usize, cap: f32) !void {
         try go(o.softcap_fn, s, .{ .x = try count(n) }, threads, .{ x, @as(i64, @intCast(n)), cap });
     }
+
+    /// Batched scatter (`b.way == 0`) or gather (`b.way == 1`) between a staging buffer and KV pool slices.
+    pub fn snapCopy(o: *const Ops, s: Stream, stage: u64, b: SnapCopyBatch) !void {
+        if (b.count <= 0 or b.count > snap_copy_max) return error.Invalid;
+        try go(o.snap_copy_fn, s, .{ .x = @intCast(b.count) }, threads, .{ stage, b });
+    }
 };
+
+test "muse_glimmer hip ops: SnapCopyBatch fits in hip.launch.Args" {
+    var a: hip.launch.Args = .{};
+    try a.add(@as(u64, 0));
+    try a.add(SnapCopyBatch{});
+}

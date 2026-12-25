@@ -364,7 +364,7 @@ extern "C" __global__ __launch_bounds__(512, 2) void tf_nv4_f64_w128_16w_pair(tf
 
 extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f64_w128_pair(tf::rocm::Nv4Fp8Args a) {
 #if TF_DEVICE_WMMA_GFX12
-    tf::rocm::nv4_fp8_dtvb_w128<4, 2, 1, 4, true, 2>(a);
+    tf::rocm::nv4_fp8_f64_pair_dec<4>(a);
 #endif
 }
 

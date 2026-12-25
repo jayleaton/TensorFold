@@ -26,7 +26,14 @@ __device__ __forceinline__ int sv_k_swiz(int d, int k) {
 }
 
 __device__ __forceinline__ uint32_t pack2(float a, float b) {
+#if TF_DEVICE_WMMA_GFX12
+    uint32_t ua = __float_as_uint(a), ub = __float_as_uint(b);
+    ua += 0x7fffu + ((ua >> 16) & 1u);
+    ub += 0x7fffu + ((ub >> 16) & 1u);
+    return __builtin_amdgcn_perm(ub, ua, 0x07060302u);
+#else
     return static_cast<uint32_t>(float_to_bf16(a)) | (static_cast<uint32_t>(float_to_bf16(b)) << 16);
+#endif
 }
 
 __device__ __forceinline__ uint4 pack8_f4(float4 a, float4 b) {
@@ -37,6 +44,16 @@ __device__ __forceinline__ float unpack_u4(uint4 u, int idx) {
     const uint32_t w = (idx < 2) ? u.x : (idx < 4) ? u.y : (idx < 6) ? u.z : u.w;
     return bf16_to_float(static_cast<uint16_t>((idx & 1) ? (w >> 16) : (w & 0xffffu)));
 }
+
+template <int BM_, int BN_, int BK_, int WM_, int WN_>
+struct DraftW12GeoSwiz {
+    static constexpr int BM = BM_, BN = BN_, BK = BK_, WM = WM_, WN = WN_;
+    static constexpr bool Padded = false;
+    static constexpr int Ld = BK;
+    static constexpr int Threads = 32 * WM * WN;
+    static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0 && BK % 64 == 0);
+    static_assert(2 * (BM + BN) * Ld * 2 <= 64 * 1024);
+};
 
 }  // namespace
 
@@ -140,6 +157,24 @@ tf_draft_attn_partial_wmma(const float* __restrict__ Q, const float* __restrict_
         }
         tile_w += kKTile;
         if (tile_w >= W) tile_w -= W;
+        int local_bad = 0;
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const uint32_t ws[4] = {v_reg[it].x, v_reg[it].y, v_reg[it].z, v_reg[it].w};
+            const int k_even = it * 8 + k_even_base;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t w = ws[j];
+                local_bad |= (((w & 0x7f80u) == 0x7f80u) | (((w >> 16) & 0x7f80u) == 0x7f80u));
+                const uint32_t o = __shfl_xor(w, 16, 32);
+                const uint32_t packed = h ? __builtin_amdgcn_perm(w, o, 0x07060302u)
+                                          : __builtin_amdgcn_perm(o, w, 0x05040100u);
+                const int d = st_c16 + j * 2 + h;
+                const int kp = sv_k_swiz(d, k_even);
+                *reinterpret_cast<uint32_t*>(&sv[d][kp]) = packed;
+            }
+        }
+        if (local_bad) v_bad[parity] = 1;
         __syncthreads();
         if (tid == 0) v_bad[parity ^ 1] = 0;
 
@@ -190,26 +225,6 @@ tf_draft_attn_partial_wmma(const float* __restrict__ Q, const float* __restrict_
             mx = new_mx;
         }
 
-        int local_bad = 0;
-#pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const uint32_t ws[4] = {v_reg[it].x, v_reg[it].y, v_reg[it].z, v_reg[it].w};
-            const int k_even = it * 8 + k_even_base;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t w = ws[j];
-                local_bad |= (((w & 0x7f80u) == 0x7f80u) | (((w >> 16) & 0x7f80u) == 0x7f80u));
-                const uint32_t o = __shfl_xor(w, 16, 32);
-                const uint32_t packed = h ? __builtin_amdgcn_perm(w, o, 0x07060302u)
-                                          : __builtin_amdgcn_perm(o, w, 0x05040100u);
-                const int d = st_c16 + j * 2 + h;
-                const int kp = sv_k_swiz(d, k_even);
-                *reinterpret_cast<uint32_t*>(&sv[d][kp]) = packed;
-            }
-        }
-        if (local_bad) v_bad[parity] = 1;
-        __syncthreads();
-
         if (__builtin_expect(!v_bad[parity], 1)) {
             if (__any(tile_has)) {
                 const d_bf16x8 pb0 = __builtin_bit_cast(d_bf16x8, pb0_u);
@@ -251,6 +266,7 @@ tf_draft_attn_partial_wmma(const float* __restrict__ Q, const float* __restrict_
                 }
             }
         }
+        if (t0 + kKTile < chunk_n) __syncthreads();
         parity ^= 1;
     }
 
@@ -304,9 +320,17 @@ __global__ void __launch_bounds__(128) tf_draft_bf16_gemm_16x64(DraftBf16Args a)
 #endif
 }
 
-__global__ void __launch_bounds__(256) tf_draft_bf16_gemm_64x64(DraftBf16Args a) {
+__global__ void __launch_bounds__(128) tf_draft_bf16_gemm_32x32(DraftBf16Args a) {
 #if TF_DEVICE_WMMA_GFX12
-    tf::rocm::wmma12_gemm_tile<tf::rocm::W12Geo<64, 64, 64, 4, 2>, DraftBf16Act, DraftBf16Epi, tf::rocm::W12Step, tf::rocm::W12Exact, true>(a);
+    tf::rocm::wmma12_gemm_tile<tf::rocm::W12Geo<32, 32, 64, 2, 2>, DraftBf16Act, DraftBf16Epi, tf::rocm::W12Step, tf::rocm::W12Exact, true>(a);
+#else
+    (void)a;
+#endif
+}
+
+__global__ void __launch_bounds__(128) tf_draft_bf16_gemm_64x64(DraftBf16Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf::rocm::wmma12_gemm_tile<DraftW12GeoSwiz<64, 64, 64, 2, 2>, DraftBf16Act, DraftBf16Epi, tf::rocm::W12Step, tf::rocm::W12Exact, true>(a);
 #else
     (void)a;
 #endif

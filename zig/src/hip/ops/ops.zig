@@ -47,6 +47,7 @@ pub const Ops = struct {
     route_tap: ?RouteTap = null,
 
     pub const project = products.project;
+    pub const projectInto = products.projectInto;
     pub const projectSilu = products.projectSilu;
     pub const projectGroup = products.projectGroup;
     pub const projectSwiglu = products.projectSwiglu;
