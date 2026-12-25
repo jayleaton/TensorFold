@@ -89,6 +89,7 @@ pub const Fns = struct {
     bf16_gemm_16x64: Function,
     bf16_gemm_32x32: Function,
     bf16_gemm_32x32_k128: Function,
+    bf16_gemm_32x32_k256: Function,
     bf16_gemm_64x64: Function,
     bf16_gemm_64x64_k128: Function,
     bf16_gemm_128x64: Function,
@@ -114,6 +115,7 @@ pub const Fns = struct {
             .bf16_gemm_16x64 = try wmma.function("tf_draft_bf16_gemm_16x64"),
             .bf16_gemm_32x32 = try wmma.function("tf_draft_bf16_gemm_32x32"),
             .bf16_gemm_32x32_k128 = try wmma.function("tf_draft_bf16_gemm_32x32_k128"),
+            .bf16_gemm_32x32_k256 = try wmma.function("tf_draft_bf16_gemm_32x32_k256"),
             .bf16_gemm_64x64 = try wmma.function("tf_draft_bf16_gemm_64x64"),
             .bf16_gemm_64x64_k128 = try wmma.function("tf_draft_bf16_gemm_64x64_k128"),
             .bf16_gemm_128x64 = try wmma.function("tf_draft_bf16_gemm_128x64"),
@@ -442,7 +444,9 @@ pub fn bf16Gemm(l: *const Launcher, x: u64, w: u64, out: u64, m: usize, n: usize
         .n = @intCast(n),
         .k = @intCast(k),
     });
-    if (k % 128 == 0 and (n <= 512 or m <= 64)) {
+    if (k % 256 == 0 and (n <= 512 or m <= 32)) {
+        try l.go(l.draft.bf16_gemm_32x32_k256, dim(cdiv(n, 32), cdiv(m, 32), 1), dim(128, 1, 1), 0, s, &a);
+    } else if (k % 128 == 0 and (n <= 512 or m <= 64)) {
         try l.go(l.draft.bf16_gemm_32x32_k128, dim(cdiv(n, 32), cdiv(m, 32), 1), dim(128, 1, 1), 0, s, &a);
     } else if (k % 128 == 0 and m <= 128) {
         try l.go(l.draft.bf16_gemm_64x64_k128, dim(cdiv(n, 64), cdiv(m, 64), 1), dim(256, 1, 1), 0, s, &a);

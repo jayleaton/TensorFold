@@ -2,6 +2,7 @@
 #pragma once
 
 #include "muse_glimmer/attention.hpp"
+#include "muse_glimmer/attention_merge_q8.hpp"
 
 namespace mg_attn {
 
@@ -269,6 +270,152 @@ __device__ __forceinline__ void decode_q8(const DecodeQ8Args& a) {
         else tile_lr<F, kVm, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf);
     }
     store_q8_1chunk<C == CacheFmt::I8>(a, row, kvh, o, m, l);
+}
+
+// 1-4 chunk decode directly to E4M3 (xq, xsc) via 1-barrier LDS merge, bit-exact with decode_lr + merge256_q8[_wht].
+template <class F, bool WHT>
+__device__ __forceinline__ void merge_lds16_head4(const float (&so)[4][16][kD + 4], const float (&sml)[4][16][2],
+                                                  const __bf16* gate, int g_ld, int row, int kvh, int h_loc, int n,
+                                                  int lane, float (&v)[4]) {
+    const int d0 = lane * 4;
+    v[0] = 0.f;
+    v[1] = 0.f;
+    v[2] = 0.f;
+    v[3] = 0.f;
+    if (n == 1 && sml[0][h_loc][0] > -INFINITY) {
+        const float4 po = *reinterpret_cast<const float4*>(&so[0][h_loc][d0]);
+        const float l = sml[0][h_loc][1];
+        v[0] = po.x / l;
+        v[1] = po.y / l;
+        v[2] = po.z / l;
+        v[3] = po.w / l;
+    } else {
+        const float m0 = 0 < n ? sml[0][h_loc][0] : -INFINITY;
+        const float m1 = 1 < n ? sml[1][h_loc][0] : -INFINITY;
+        const float m2 = 2 < n ? sml[2][h_loc][0] : -INFINITY;
+        const float m3 = 3 < n ? sml[3][h_loc][0] : -INFINITY;
+        const float M = fmaxf(fmaxf(m0, m1), fmaxf(m2, m3));
+        float L[4] = {0.f, 0.f, 0.f, 0.f};
+        float O0[4] = {0.f, 0.f, 0.f, 0.f}, O1[4] = {0.f, 0.f, 0.f, 0.f};
+        float O2[4] = {0.f, 0.f, 0.f, 0.f}, O3[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int gq = 0; gq < 4; ++gq) {
+            if (gq < n) {
+                const float e = __builtin_amdgcn_exp2f(sml[gq][h_loc][0] - M);
+                L[gq] = fmaf(sml[gq][h_loc][1], e, 0.f);
+                const float4 po = *reinterpret_cast<const float4*>(&so[gq][h_loc][d0]);
+                O0[gq] = fmaf(po.x, e, 0.f);
+                O1[gq] = fmaf(po.y, e, 0.f);
+                O2[gq] = fmaf(po.z, e, 0.f);
+                O3[gq] = fmaf(po.w, e, 0.f);
+            }
+        }
+        const float lt = ((L[0] + L[1]) + L[2]) + L[3];
+        v[0] = (((O0[0] + O0[1]) + O0[2]) + O0[3]) / lt;
+        v[1] = (((O1[0] + O1[1]) + O1[2]) + O1[3]) / lt;
+        v[2] = (((O2[0] + O2[1]) + O2[2]) + O2[3]) / lt;
+        v[3] = (((O3[0] + O3[1]) + O3[2]) + O3[3]) / lt;
+    }
+    if constexpr (WHT) {
+        {
+            const float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
+            v[0] = a0 + a1;
+            v[1] = a0 - a1;
+            v[2] = a2 + a3;
+            v[3] = a2 - a3;
+        }
+        {
+            const float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
+            v[0] = a0 + a2;
+            v[2] = a0 - a2;
+            v[1] = a1 + a3;
+            v[3] = a1 - a3;
+        }
+#pragma unroll
+        for (int msk = 1; msk < 32; msk <<= 1) {
+            const bool hi = (lane & msk) != 0;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float y = __shfl_xor(v[k], msk, 32);
+                v[k] = hi ? (y - v[k]) : (v[k] + y);
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) v[k] *= 0.08838834764831844f;
+    }
+    if (gate) {
+        const int h = kvh * kG + h_loc;
+        const uint2 gv = *reinterpret_cast<const uint2*>(gate + static_cast<long long>(row) * g_ld + h * kD + d0);
+        const uint16_t* g16 = reinterpret_cast<const uint16_t*>(&gv);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) v[k] *= 1.f / (1.f + __expf(-bf16_bits_to_f32(g16[k])));
+    }
+}
+
+// grid (1, 2, rows), 128 threads: 1-4 chunk decode + LDS merge + optional WHT-128 + gate + E4M3 quant.
+template <class F, CacheFmt C>
+__device__ __forceinline__ void decode_4c_q8(const DecodeQ8Args& a) {
+    __shared__ float sml[4][16][2];
+    __shared__ __attribute__((aligned(16))) float so[4][16][kD + 4];
+    const int row = blockIdx.z, kvh = blockIdx.y;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int c16 = lane & 15, hi = lane >> 4;
+    const RowMeta mt = a.meta[row];
+    const int P = mt.pos, lo = row_lo(P, a.window), Ck = chunk_keys(P, a.window);
+    const int n = row_chunks(P, a.window) - (F::merge_drop_last ? 1 : 0);
+    const int c = lo / Ck + wave;
+    if (c <= P / Ck) {
+        const unsigned* table = a.tables + static_cast<long long>(mt.seq) * a.table_ld;
+        bf16x8 qf[8];
+        load_q(a.q, a.q_ld, row, kvh, qf);
+        f32x8 o[8];
+#pragma unroll
+        for (int jj = 0; jj < 8; ++jj) o[jj] = f32x8{};
+        float m = -INFINITY, l = 0.f;
+        const int t0 = max(c * Ck, lo) >> 6, t1 = min(min(c * Ck + Ck - 1, P) >> 6, last_tile<F>(P));
+#pragma unroll 1
+        for (int t = t0; t <= t1; ++t) {
+            const int k0 = t * 64;
+            const long long base = page_base(page_of(table, a.wrap, k0), a.count, kvh);
+            const auto kf = [&](int b, int s) { return as_bf16<C>(page_frag<C>(a.kpool, base, 8 * b + s)); };
+            const auto vf = [&](int b, int jj) { return page_frag<C>(a.vpool, base, 4 * jj + b); };
+            if constexpr (C != CacheFmt::Bf16) tile_lr<F, kVm, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, PoolScale{a.kscale + base / kD, a.vscale + base / kD});
+            else tile_lr<F, kVm, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf);
+        }
+        l += swap16(l);
+        if (hi == 0) {
+            sml[wave][c16][0] = m == -INFINITY ? -INFINITY : m * a.scale_log2;
+            sml[wave][c16][1] = l;
+        }
+        float* dst = &so[wave][c16][8 * hi];
+#pragma unroll
+        for (int jj = 0; jj < 8; ++jj) *reinterpret_cast<f32x8*>(dst + 16 * jj) = o[jj];
+    }
+    __syncthreads();
+    constexpr bool WHT = (C == CacheFmt::I8);
+#pragma unroll 1
+    for (int half = 0; half < 2; ++half) {
+        const int h0 = half * 8 + wave * 2;
+        const int h1 = h0 + 1;
+        float v0[4], v1[4];
+        merge_lds16_head4<F, WHT>(so, sml, a.gate, a.g_ld, row, kvh, h0, n, lane, v0);
+        merge_lds16_head4<F, WHT>(so, sml, a.gate, a.g_ld, row, kvh, h1, n, lane, v1);
+        float amax = fmaxf(fmaxf(fabsf(v0[0]), fabsf(v0[1])), fmaxf(fabsf(v0[2]), fabsf(v0[3])));
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v1[0]), fabsf(v1[1])), fmaxf(fabsf(v1[2]), fabsf(v1[3]))));
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+        const float s = amax > 0.f ? amax / 448.f : 1.f;
+        const float inv_s = 1.f / s;
+        const int blk = kvh * 8 + half * 4 + wave;
+        if (lane == 0) a.xsc[static_cast<long long>(blk) * a.rows + row] = s;
+        uint8_t* xq_blk = a.xq + static_cast<long long>(row) * (kHeads * kD) + blk * 256;
+        unsigned p0 = __builtin_amdgcn_cvt_pk_fp8_f32(v0[0] * inv_s, v0[1] * inv_s, 0, false);
+        p0 = __builtin_amdgcn_cvt_pk_fp8_f32(v0[2] * inv_s, v0[3] * inv_s, p0, true);
+        unsigned p1 = __builtin_amdgcn_cvt_pk_fp8_f32(v1[0] * inv_s, v1[1] * inv_s, 0, false);
+        p1 = __builtin_amdgcn_cvt_pk_fp8_f32(v1[2] * inv_s, v1[3] * inv_s, p1, true);
+        *reinterpret_cast<uint32_t*>(xq_blk + lane * 4) = p0;
+        *reinterpret_cast<uint32_t*>(xq_blk + kD + lane * 4) = p1;
+    }
 }
 
 // grid (1, 2, groups), 512 threads: single-chunk verify directly to E4M3 (xq, xsc), skipping part_o/part_ml and merge256_q8.

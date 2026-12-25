@@ -57,11 +57,11 @@ pub fn fits(n: usize, k: usize) bool {
 }
 
 /// The kernel a launch takes: r16/r32/r48/r64 LDS A-in-LDS to 64 rows, then DTVB1 128-row slices past 64.
-pub const Kind = enum { r16, r32, r32_pair, r48, r64, d64, d64_pair, d128, d128_pair };
+pub const Kind = enum { r16, r32, r32_w4, r32_pair, r48, r64, d64, d64_pair, d128, d128_pair };
 
-pub fn choose(m: usize, epi: Epi, _: usize) Kind {
+pub fn choose(m: usize, epi: Epi, tiles: usize) Kind {
     if (m <= 16) return .r16;
-    if (m <= 32) return if (epi == .swiglu) .r32_pair else .r32;
+    if (m <= 32) return if (epi == .swiglu) .r32_pair else if (tiles <= 384) .r32_w4 else .r32;
     if (m <= 48) return .r48;
     if (m <= 64) return .r64;
     return if (epi == .swiglu) .d128_pair else .d128;
@@ -79,6 +79,7 @@ pub const Kernels = struct {
             .fns = .init(.{
                 .r16 = try tiles.function("tf_nv4_r16"),
                 .r32 = try tiles.function("tf_nv4_r32"),
+                .r32_w4 = try tiles.function("tf_nv4_r32_w4"),
                 .r32_pair = try tiles.function("tf_nv4_r32_pair"),
                 .r48 = try tiles.function("tf_nv4_r48"),
                 .r64 = try tiles.function("tf_nv4_r64"),
@@ -115,10 +116,10 @@ pub const Kernels = struct {
         const kind = choose(m, epi, tiles);
         var la: hl.Args = .{};
         try la.add(a);
-        // r16 runs 4 waves (128 threads); r32, r32_pair and DTVB1 wide kernels run 8 waves (256 threads)
-        const w: u32 = if (kind == .r16) r16_waves else waves;
+        // r16 and r32_w4 run 4 waves (128 threads); r32, r32_pair and DTVB1 wide kernels run 8 waves (256 threads)
+        const w: u32 = if (kind == .r16 or kind == .r32_w4) r16_waves else waves;
         const grid: u32 = switch (kind) {
-            .r16, .r32, .r48, .r64 => ceilDiv(tiles, if (epi == .swiglu) w / 2 else w),
+            .r16, .r32, .r32_w4, .r48, .r64 => ceilDiv(tiles, if (epi == .swiglu) w / 2 else w),
             .r32_pair => ceilDiv(tiles, waves),
             .d64 => ceilDiv(tiles, waves) * ceilDiv(@intCast(m), 64),
             .d64_pair => ceilDiv(tiles, r16_waves) * ceilDiv(@intCast(m), 64),
@@ -182,6 +183,8 @@ test "records keep the checkpoint's byte count" {
 
 test "the pick follows the measured table" {
     try std.testing.expectEqual(Kind.r16, choose(16, .swiglu, 1248));
+    try std.testing.expectEqual(Kind.r32_w4, choose(32, .bf16, 384));
+    try std.testing.expectEqual(Kind.r32, choose(32, .bf16, 416));
     try std.testing.expectEqual(Kind.r32_pair, choose(17, .swiglu, 1248));
     try std.testing.expectEqual(Kind.r48, choose(48, .f32, 416));
     try std.testing.expectEqual(Kind.r48, choose(48, .swiglu, 1248));

@@ -46,8 +46,8 @@ fn rowsOk(p: u64, ld: u32, width: u32) bool {
     return aligned(p, 16) and ld >= width and ld % 8 == 0 and ld <= std.math.maxInt(c_int);
 }
 
-fn decodeQ8Ok(pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8, span: u32) bool {
-    if (r.rows == 0 or r.rows > 65535 or r.max_chunks != 1) return false;
+fn decodeQ8Ok(pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8, span: u32, max_chunks: u32) bool {
+    if (r.rows == 0 or r.rows > 65535 or r.max_chunks == 0 or r.max_chunks > max_chunks) return false;
     if (r.window > 0 and r.window < 256) return false;
     if (r.window > std.math.maxInt(c_int) or r.table_ld == 0 or r.table_ld > std.math.maxInt(c_int)) return false;
     if (!rowsOk(r.q, r.q_ld, mg.q_width) or !aligned(r.meta, 8) or !aligned(r.tables, 4)) return false;
@@ -98,18 +98,23 @@ pub fn maxGroupRows(groups: []const mg.Group) u32 {
     return most;
 }
 
-/// Single-chunk BF16 decode directly to E4M3 `(xq, xsc)` (32 threads/block; skips part_o/part_ml and merge256_q8).
+/// 1-4 chunk BF16/i8_wht decode directly to E4M3 `(xq, xsc)` (skips part_o/part_ml and merge256_q8[_wht]).
 pub fn decodeQ8(l: *const Launcher, pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8, scale: f32, s: S) Error!void {
-    if (!l.mg_attention.served or pool.cache != .bf16 or !decodeQ8Ok(pool, r, m, 1))
+    if (!l.mg_attention.served or !decodeQ8Ok(pool, r, m, 1, 4))
         return invalid("mg_attention decode_q8");
+    const f, const threads: u32 = switch (pool.cache) {
+        .bf16 => if (r.max_chunks == 1) .{ l.mg_attention.decode_q8, 32 } else .{ l.mg_attention.decode_4c_q8, 128 },
+        .i8_wht => .{ l.mg_attention.decode_4c_i8_q8, 128 },
+        .fp8 => return invalid("mg_attention decode_q8"),
+    };
     var a: Args = .{};
     try a.add(decodeQ8Args(pool, r, m, 0, scale));
-    try l.go(l.mg_attention.decode_q8, dim(1, mg.kv_heads, r.rows), dim(32, 1, 1), 0, s, &a);
+    try l.go(f, dim(1, mg.kv_heads, r.rows), dim(threads, 1, 1), 0, s, &a);
 }
 
 /// Single-chunk verify directly to E4M3 `(xq, xsc)` (BF16 and i8_wht caches; skips part_o/part_ml and merge256_q8).
 pub fn verifyQ8(l: *const Launcher, pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8, groups: u64, group_count: u32, scale: f32, s: S) Error!void {
-    if (!l.mg_attention.served or !decodeQ8Ok(pool, r, m, mg.group_rows) or !aligned(groups, 8) or group_count == 0 or group_count > r.rows or group_count > 65535)
+    if (!l.mg_attention.served or !decodeQ8Ok(pool, r, m, mg.group_rows, 1) or !aligned(groups, 8) or group_count == 0 or group_count > r.rows or group_count > 65535)
         return invalid("mg_attention verify_q8");
     const f = switch (pool.cache) {
         .bf16 => l.mg_attention.verify_q8,

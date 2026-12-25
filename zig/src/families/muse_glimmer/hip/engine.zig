@@ -328,7 +328,7 @@ pub const Engine = struct {
             const is_verify = p.g1 - p.g0 < p.r1 - p.r0;
             if (is_verify and p.chunks[k] == 1 and (pool.cache == .bf16 or pool.cache == .i8_wht) and (window == 0 or window >= 256)) {
                 try attn.verifyQ8(&e.launcher, pool, r, mq8, ma.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, softmax_scale, s);
-            } else if (!is_verify and p.chunks[k] == 1 and pool.cache == .bf16 and (window == 0 or window >= 256)) {
+            } else if (!is_verify and p.chunks[k] >= 1 and p.chunks[k] <= 4 and (pool.cache == .bf16 or pool.cache == .i8_wht) and (window == 0 or window >= 256)) {
                 try attn.decodeQ8(&e.launcher, pool, r, mq8, softmax_scale, s);
             } else {
                 if (is_verify) {

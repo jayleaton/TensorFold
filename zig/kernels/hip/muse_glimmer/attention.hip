@@ -26,6 +26,12 @@ extern "C" __global__ __launch_bounds__(32) void tf_mg_attn_decode_bf16_q8(Decod
 #endif
 }
 
+extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_decode_4c_bf16_q8(DecodeQ8Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    decode_4c_q8<Exact, CacheFmt::Bf16>(a);
+#endif
+}
+
 extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_bf16(DecodeArgs a) {
 #if TF_DEVICE_WMMA_GFX12
     verify<Exact, CacheFmt::Bf16>(a);
@@ -101,6 +107,12 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
 extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_decode_i8(DecodeArgs a) {
 #if TF_DEVICE_WMMA_GFX12
     decode_lr<Exact, CacheFmt::I8>(a);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_decode_4c_i8_q8(DecodeQ8Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    decode_4c_q8<Exact, CacheFmt::I8>(a);
 #endif
 }
 
