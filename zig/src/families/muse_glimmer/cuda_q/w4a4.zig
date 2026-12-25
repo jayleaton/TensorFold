@@ -320,11 +320,11 @@ pub const W4a4 = struct {
         if (w.n % 64 != 0 or w.n > 8192 or rows > 16384) return error.RowShape;
         if (rows == 0) return;
         const rows_t = (rows + bm - 1) / bm;
-        const grp: usize = @min(rows_t, 4);
-        const max_k: usize = if (q.sm_count < 12) 1 else @min(@as(usize, 20), (2 * q.sm_count - 16) / grp + 1);
-        const k_early: usize = @min(max_k, if (w.k > 8192) @as(usize, 2) else 6);
-        const k_mid: usize = @min(max_k, if (w.k > 8192) @as(usize, 4) else 8);
-        const k_last: usize = @min(max_k, if (w.k > 8192) @as(usize, 20) else 16);
+        const grp: usize = @min(rows_t, if (w.k > 8192) @as(usize, 4) else 2);
+        const max_k: usize = if (q.sm_count < 12) 1 else @min(@as(usize, 24), (2 * q.sm_count - 16) / grp + 1);
+        const k_early: usize = @min(max_k, if (w.k > 8192) @as(usize, 2) else 12);
+        const k_mid: usize = @min(max_k, if (w.k > 8192) @as(usize, 3) else 14);
+        const k_last: usize = @min(max_k, if (w.k > 8192) @as(usize, 20) else 24);
         var a: Args = .{};
         for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
         a.add(alpha);

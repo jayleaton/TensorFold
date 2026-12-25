@@ -50,13 +50,13 @@ __device__ __forceinline__ float inv_rms_reg(float part, int width, float eps, f
     return tf_common::rms_scale(s, width, eps);
 }
 
-// Bit-exact tf_mg4_rms_add_rms_quant2 (y == nullptr): reg x + private SMEM r, 3-slot ring, CS stores.
-__device__ __forceinline__ void norm_row_256_reg_pp(const __nv_bfloat16* __restrict__ o, const float* __restrict__ wb,
+// Bit-exact tf_mg4_rms_add_rms_quant2 (y == nullptr): reg x + private SMEM r, 3-slot ring, CS stores, dead-o discard.
+__device__ __forceinline__ void norm_row_256_reg_pp(__nv_bfloat16* __restrict__ o, const float* __restrict__ wb,
                                                     float eps_b, const __nv_bfloat16* __restrict__ r,
                                                     const float* __restrict__ w, __nv_bfloat16* __restrict__ h,
                                                     int width, float eps, uint8_t* __restrict__ codes,
                                                     uint8_t* __restrict__ scales, float* __restrict__ inv, int row,
-                                                    int tid, float* smem_red, uint4* s_rp) {
+                                                    int tid, float* smem_red, uint4* s_rp, bool can_discard) {
     constexpr int NT = 256, MOST = 4;
     const int chunks = width >> 3;
     const int nblks = width >> 4;
@@ -76,22 +76,25 @@ __device__ __forceinline__ void norm_row_256_reg_pp(const __nv_bfloat16* __restr
         }
     }
     const float rb = inv_rms_reg(part, width, eps_b, smem_red, tid);
+    if (can_discard && tid < (width >> 6)) tf_common::discard_l2_128(o + at + tid * 64);
     part = 0.f;
 #pragma unroll
     for (int j = 0; j < MOST; ++j) {
         const int c = tid + j * NT;
         if (c < chunks) {
-            float xf[8], bv[8], b[8], rf[8];
+            float xf[8], bv[8], b[8];
             tf_common::unpack8(xp[j], xf);
             load8w(wb + 8 * c, bv);
 #pragma unroll
             for (int i = 0; i < 8; ++i) b[i] = __fmul_rn(__fmul_rn(xf[i], rb), bv[i]);
             const uint4 bp = tf_common::pack8(b);
-            tf_common::unpack8(bp, b);
-            tf_common::unpack8(s_rp[c], rf);
+            const uint4 rv = s_rp[c];
+            uint4 hp;
+            const __nv_bfloat162* bh = reinterpret_cast<const __nv_bfloat162*>(&bp);
+            const __nv_bfloat162* rh = reinterpret_cast<const __nv_bfloat162*>(&rv);
+            __nv_bfloat162* hh = reinterpret_cast<__nv_bfloat162*>(&hp);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) b[i] = __fadd_rn(b[i], rf[i]);
-            const uint4 hp = tf_common::pack8(b);
+            for (int i = 0; i < 4; ++i) hh[i] = __hadd2(bh[i], rh[i]);
             st_cs_u4(reinterpret_cast<uint4*>(h + at) + c, hp);
             xp[j] = hp;
             tf_common::unpack8(hp, b);
@@ -224,13 +227,14 @@ __device__ __forceinline__ void gemm_rms_add_rms_quant2(
     asm volatile("bar.sync 1, 256;\n" ::: "memory");
     const int r_off = tid >> 4, c4 = tid & 15;
     const bool aligned16 = ((N & 7) == 0) && ((reinterpret_cast<uintptr_t>(o) & 15) == 0);
+    const uint64_t o_pol = tf_common::l2_evict_last_policy();
 #pragma unroll
     for (int rr = 0; rr < 128; rr += 16) {
         const int r_loc = rr + r_off, row = m0 + r_loc, col = n0 + c4 * 8;
         if (row < M && col < N) {
             if (aligned16 && col + 8 <= N) {
-                *reinterpret_cast<uint4*>(o + static_cast<size_t>(row) * N + col) =
-                    *reinterpret_cast<const uint4*>(&s_bf16[r_loc][c4 * 4]);
+                tf_common::st_global_l2(reinterpret_cast<uint4*>(o + static_cast<size_t>(row) * N + col),
+                                        *reinterpret_cast<const uint4*>(&s_bf16[r_loc][c4 * 4]), o_pol);
             } else {
 #pragma unroll
                 for (int k = 0; k < 4; ++k)
@@ -284,10 +288,11 @@ __device__ __forceinline__ void gemm_rms_add_rms_quant2(
         const int per = (128 + K_use - 1) / K_use;
         const int r0 = m0 + rank * per;
         const int r1 = min(r0 + per, row_end);
+        const bool can_discard = ((reinterpret_cast<uintptr_t>(o) & 127) == 0) && ((N & 63) == 0);
 #pragma unroll 1
         for (int row = r0; row < r1; ++row) {
             norm_row_256_reg_pp(o, wb, eps_b, r, w_next, h, N, eps_next, codes_out, scales_out, inv_out, row, tid,
-                                smem_red, s_rp);
+                                smem_red, s_rp, can_discard);
         }
     }
     tf_common::pdl_launch();
