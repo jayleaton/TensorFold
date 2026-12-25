@@ -226,13 +226,13 @@ pub const cuda = [_]R{
         },
     },
     .{
-        .launch = .{ .name = "muse_glimmer_draft tf_mg_draft_attn_1pass", .image = "muse_glimmer_draft", .symbol = "tf_mg_draft_attn_1pass", .threads = 256, .dynamic = 41984, .opt_in = true, .min_sm = 80 },
+        .launch = .{ .name = "muse_glimmer_draft tf_mg_draft_attn_1pass", .image = "muse_glimmer_draft", .symbol = "tf_mg_draft_attn_1pass", .threads = 128, .dynamic = 32768, .min_sm = 80 },
         .usage = .{
-            .{ .regs = 128, .static = 0, .bound = 256 },
-            .{ .regs = 128, .static = 0, .bound = 256 },
-            .{ .regs = 128, .static = 0, .bound = 256 },
-            .{ .regs = 128, .static = 0, .bound = 256 },
-            .{ .regs = 128, .static = 0, .bound = 256 },
+            .{ .regs = 193, .static = 0, .bound = 128 },
+            .{ .regs = 193, .static = 0, .bound = 128 },
+            .{ .regs = 193, .static = 0, .bound = 128 },
+            .{ .regs = 218, .static = 0, .bound = 128 },
+            .{ .regs = 168, .static = 0, .bound = 128 },
         },
     },
     .{

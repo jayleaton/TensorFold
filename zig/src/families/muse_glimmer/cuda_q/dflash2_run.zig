@@ -467,7 +467,7 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
             for ([_]u64{ self.q_rot, aseg, self.att }) |v| a.add(v);
             a.add(int(self.kv_heads));
             a.add(attn_scale);
-            try cuda.launch.launch(self.dk.attn_1pass, .{ .grid = .{ .x = @intCast(self.kv_heads), .y = @intCast(S), .z = 1 }, .block = .{ .x = 256 }, .shared = attn_1pass_shared }, self.s, &a);
+            try cuda.launch.launch(self.dk.attn_1pass, .{ .grid = .{ .x = @intCast(self.kv_heads), .y = @intCast(S), .z = 1 }, .block = .{ .x = 128 }, .shared = attn_1pass_shared }, self.s, &a);
         } else {
             var a: cuda.Args = .{};
             for ([_]u64{ self.q_rot, aseg, self.pm, self.pl, self.po }) |v| a.add(v);

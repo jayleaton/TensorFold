@@ -19,7 +19,7 @@ pub const num_layers: usize = 5;
 pub const num_taps: usize = 5;
 pub const attn_chunk: usize = 128;
 pub const attn_shared: u32 = attn_chunk * head_dim * 2 + 4 * block * (head_dim * 2 + 8); // K then V, 4 heads' Q then weights
-pub const attn_1pass_shared: u32 = 2 * 64 * head_dim * 2 + 4 * block * (64 * 2 + 16); // 41984 B: 2x64 K/V + P + 2xtops
+pub const attn_1pass_shared: u32 = 2 * 64 * head_dim * 2; // 32768 B: 2x64 K/V (128 thr, 3 blk/SM)
 pub const bf16_mm_shared: u32 = 3 * (64 * 64 + 64 * 64) * 2; // 49152 B: 3 stages of 64x64 A and B bf16 tiles
 pub const max_batch: usize = 16; // streams drafted in one GPU batch (16 * 16 = 256 rows)
 pub const absorb_rows: usize = 512;
