@@ -1,5 +1,5 @@
-// 0-spill LDS-KV tile, 5-wave producer-consumer 1-chunk decode (BF16 + i8_wht), and V-staged i8_wht 1-chunk verify.
-// Bit-exact with attention_q8.hpp / attention_qk.hpp; all kernels compile with 0 VGPR spills and 0 scratch bytes.
+// 0-spill 32KB-LDS KV tiles, 5-wave PC decode (1-chunk & partial, BF16 + i8_wht), and V-staged i8_wht verify.
+// Bit-exact with attention_q8.hpp / attention_qk.hpp; all kernels fit <=32768 B LDS (2 CTAs/WGP) with 0 spills.
 #pragma once
 
 namespace mg_attn {
@@ -7,7 +7,7 @@ namespace mg_attn {
 #if TF_DEVICE_WMMA_GFX12
 
 // Low-VGPR pure-LDS K+V tile: pipelines 2 LDS V fragments at a time (8 VGPRs vs 64 VGPRs in tile_step).
-template <bool PART, class F, class KF, class VF, class SF>
+template <bool PART, bool SCHED, class F, class KF, class VF, class SF>
 __device__ __forceinline__ void tile_step_lds_kv(const bf16x8 (&qf)[8], f32x8 (&o)[8], float& m, float& l, int k0, int lo, int P,
                                                  float sl, KF kf, VF vf, SF sf) {
     const int hi = (threadIdx.x & 31) >> 4;
@@ -87,17 +87,24 @@ __device__ __forceinline__ void tile_step_lds_kv(const bf16x8 (&qf)[8], f32x8 (&
             v0 = v1;
             v1 = vn;
         }
+        if constexpr (SCHED) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                __builtin_amdgcn_sched_group_barrier(kDs, 1, 0);
+                __builtin_amdgcn_sched_group_barrier(0x008, 1, 0);
+            }
+        }
     }
 }
 
-template <class F, class KF, class VF, class SF = NoScale>
+template <class F, bool SCHED = false, class KF, class VF, class SF = NoScale>
 __device__ __forceinline__ void tile_lds_kv(const bf16x8 (&qf)[8], f32x8 (&o)[8], float& m, float& l, int k0, int lo, int P, float sl,
                                             KF kf, VF vf, SF sf = {}) {
-    if (k0 >= lo && k0 + 63 <= P) tile_step_lds_kv<false, F>(qf, o, m, l, k0, lo, P, sl, kf, vf, sf);
-    else tile_step_lds_kv<true, F>(qf, o, m, l, k0, lo, P, sl, kf, vf, sf);
+    if (k0 >= lo && k0 + 63 <= P) tile_step_lds_kv<false, SCHED, F>(qf, o, m, l, k0, lo, P, sl, kf, vf, sf);
+    else tile_step_lds_kv<true, SCHED, F>(qf, o, m, l, k0, lo, P, sl, kf, vf, sf);
 }
 
-// Stages V page into LDS without redundant scale loads (scales come from StageKAt / Stage8).
+// Stages V page into LDS without scales (scales read via PoolScale to keep total LDS at 32768 B = 2 CTAs/WGP).
 template <int T, CacheFmt C>
 struct StageVOnly {
     static constexpr int KC = (C == CacheFmt::Bf16) ? (1024 / T) : ((512 + T - 1) / T);
@@ -130,13 +137,12 @@ struct StageVOnly {
     }
 };
 
-// Stages K page (and 8-bit K/V scales) using an explicit helper thread index `ltid` in [0, T).
+// Stages K page into LDS without sS (keeps total sK+sV LDS at 32768 B = 2 CTAs/WGP for both BF16 and i8_wht).
 template <int T, CacheFmt C>
-struct StageKAt {
+struct StageKNoScale {
     static constexpr int KC = (C == CacheFmt::Bf16) ? (1024 / T) : ((512 + T - 1) / T);
     u32x4 rk[KC];
-    u32x4 rs;
-    __device__ __forceinline__ void fetch(const __bf16* kpool, const float* ks, const float* vs, long long base, int ltid) {
+    __device__ __forceinline__ void fetch(const __bf16* kpool, long long base, int ltid) {
         if constexpr (C == CacheFmt::Bf16) {
             const u32x4* kp = reinterpret_cast<const u32x4*>(kpool + base);
 #pragma unroll
@@ -146,10 +152,9 @@ struct StageKAt {
 #pragma unroll
             for (int i = 0; i < KC; ++i)
                 if (KC * T == 512 || ltid + i * T < 512) rk[i] = kp[ltid + i * T];
-            if (ltid < 32) rs = reinterpret_cast<const u32x4*>((ltid < 16 ? ks : vs) + base / kD)[ltid & 15];
         }
     }
-    __device__ __forceinline__ void stash(u32x4* sK, u32x4* sS, int ltid) const {
+    __device__ __forceinline__ void stash(u32x4* sK, int ltid) const {
         if constexpr (C == CacheFmt::Bf16) {
 #pragma unroll
             for (int i = 0; i < KC; ++i) sK[ltid + i * T] = rk[i];
@@ -161,18 +166,16 @@ struct StageKAt {
                 sK[2 * e] = q8x8<C>(rk[i].x, rk[i].y);
                 sK[2 * e + 1] = q8x8<C>(rk[i].z, rk[i].w);
             }
-            if (ltid < 32) sS[ltid] = rs;
         }
     }
 };
 
-// 5-wave (160-thread) producer-consumer 1-chunk decode (32768 B LDS for BF16 = 2 CTAs/WGP, 0 spills):
+// 5-wave (160-thread) producer-consumer 1-chunk decode (32768 B LDS = 2 CTAs/WGP for BF16 + i8_wht, 0 spills):
 // Wave 0 runs QK+KV write + pure-LDS WMMA; Waves 1..4 prefetch/dequant K+V one tile ahead and run 4x-parallel epilogue.
 template <class F, CacheFmt C>
 __device__ __forceinline__ void decode_pc5_q8_qk(const DecodeQ8Args& a, const QkParams& qk) {
     __shared__ u32x4 sK[1024];
     __shared__ u32x4 sV[1024];
-    __shared__ u32x4 sS[C != CacheFmt::Bf16 ? 32 : 1];
 
     const int row = blockIdx.z, kvh = blockIdx.y;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -202,8 +205,12 @@ __device__ __forceinline__ void decode_pc5_q8_qk(const DecodeQ8Args& a, const Qk
             const int k0 = t * 64;
             const auto kf = [&](int b, int s) { return __builtin_bit_cast(bf16x8, sK[(8 * b + s) * 32 + lane]); };
             const auto vf = [&](int b, int j) { return __builtin_bit_cast(bf16x8, sV[(4 * j + b) * 32 + lane]); };
-            if constexpr (C != CacheFmt::Bf16) tile_lds_kv<F>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, LdsScale{reinterpret_cast<const float*>(sS)});
-            else tile_lds_kv<F>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf);
+            if constexpr (C != CacheFmt::Bf16) {
+                const long long sbase = page_base(page_of(table, a.wrap, k0), a.count, kvh) / kD;
+                tile_lds_kv<F, true>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, PoolScale{a.kscale + sbase, a.vscale + sbase});
+            } else {
+                tile_lds_kv<F, false>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf);
+            }
         }
 
         const int c16 = lane & 15, hi = lane >> 4;
@@ -221,31 +228,22 @@ __device__ __forceinline__ void decode_pc5_q8_qk(const DecodeQ8Args& a, const Qk
     } else {
         const int hwave = wave - 1;
         const int ltid = threadIdx.x - 32;
-        StageKAt<128, C> stK;
+        StageKNoScale<128, C> stK;
         StageVOnly<128, C> stV;
-        long long base = 0;
-        if (t0 < tw) {
-            if (t0 <= t1) {
-                base = page_base(page_of(table, a.wrap, t0 * 64), a.count, kvh);
-                stK.fetch(a.kpool, a.kscale, a.vscale, base, ltid);
-                stV.fetch(a.vpool, base, ltid);
-            }
-        } else {
-            __syncthreads();
-            if (t0 <= t1) {
-                base = page_base(page_of(table, a.wrap, t0 * 64), a.count, kvh);
-                stK.fetch(a.kpool, a.kscale, a.vscale, base, ltid);
-                stV.fetch(a.vpool, base, ltid);
-            }
+        if (t0 >= tw) __syncthreads();
+        if (t0 <= t1) {
+            const long long base = page_base(page_of(table, a.wrap, t0 * 64), a.count, kvh);
+            stK.fetch(a.kpool, base, ltid);
+            stV.fetch(a.vpool, base, ltid);
         }
         for (int t = t0; t <= t1; ++t) {
             __syncthreads();
-            stK.stash(sK, sS, ltid);
+            stK.stash(sK, ltid);
             stV.stash(sV, ltid);
             __syncthreads();
             if (t < t1) {
-                base = page_base(page_of(table, a.wrap, (t + 1) * 64), a.count, kvh);
-                stK.fetch(a.kpool, a.kscale, a.vscale, base, ltid);
+                const long long base = page_base(page_of(table, a.wrap, (t + 1) * 64), a.count, kvh);
+                stK.fetch(a.kpool, base, ltid);
                 stV.fetch(a.vpool, base, ltid);
             }
         }
@@ -312,12 +310,81 @@ __device__ __forceinline__ void decode_pc5_q8_qk(const DecodeQ8Args& a, const Qk
     }
 }
 
-// 16-wave 0-spill V-staged i8_wht 1-chunk verify: stages K and V into LDS once per CTA (eliminating 16x i8x8 V dequant).
+// 5-wave (160-thread) PC partial decode: grid (max_chunks, 2, rows), 32768 B LDS (2 CTAs/WGP), 0 spills.
+template <class F, CacheFmt C>
+__device__ __forceinline__ void decode_pc5_partial_qk(const DecodeArgs& a, const QkParams& qk) {
+    __shared__ u32x4 sK[1024];
+    __shared__ u32x4 sV[1024];
+
+    const int row = blockIdx.z, kvh = blockIdx.y;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const RowMeta mt = a.meta[row];
+    const int P = mt.pos, lo = row_lo(P, a.window), Ck = chunk_keys(P, a.window);
+    const int j = blockIdx.x;
+    const int c = lo / Ck + j;
+    if (c > P / Ck) return;
+    const unsigned* table = a.tables + static_cast<long long>(mt.seq) * a.table_ld;
+    const int t0 = max(c * Ck, lo) >> 6;
+    const int t1 = min(min(c * Ck + Ck - 1, P) >> 6, last_tile<F>(P));
+    const bool wrote = (c == P / Ck);
+    const int tw = P >> 6;
+
+    if (wave == 0) {
+        float c0 = 0.f, s0 = 0.f, c1 = 0.f, s1 = 0.f;
+        if (qk.inv) rope_cs(qk.inv, P, lane, c0, s0, c1, s1);
+        if (wrote) write_kv_fused<C, true>(a, qk, row, kvh, P, table, c0, s0, c1, s1);
+        bf16x8 qf[8];
+        load_q_qk<C>(a.q, a.q_ld, qk, row, kvh, c0, s0, c1, s1, qf);
+        if (wrote) asm volatile("s_wait_storecnt 0" ::: "memory");
+        if (wrote && t0 == tw) __syncthreads();
+
+        f32x8 o[8];
+#pragma unroll
+        for (int jj = 0; jj < 8; ++jj) o[jj] = f32x8{};
+        float m = -INFINITY, l = 0.f;
+        for (int t = t0; t <= t1; ++t) {
+            __syncthreads();
+            __syncthreads();
+            const int k0 = t * 64;
+            const auto kf = [&](int b, int s) { return __builtin_bit_cast(bf16x8, sK[(8 * b + s) * 32 + lane]); };
+            const auto vf = [&](int b, int jj) { return __builtin_bit_cast(bf16x8, sV[(4 * jj + b) * 32 + lane]); };
+            if constexpr (C != CacheFmt::Bf16) {
+                const long long sbase = page_base(page_of(table, a.wrap, k0), a.count, kvh) / kD;
+                tile_lds_kv<F, true>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, PoolScale{a.kscale + sbase, a.vscale + sbase});
+            } else {
+                tile_lds_kv<F, false>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf);
+            }
+        }
+        store_partial(a, row, kvh, j, m, l, o);
+    } else {
+        const int ltid = threadIdx.x - 32;
+        StageKNoScale<128, C> stK;
+        StageVOnly<128, C> stV;
+        if (wrote && t0 == tw) __syncthreads();
+        if (t0 <= t1) {
+            const long long base = page_base(page_of(table, a.wrap, t0 * 64), a.count, kvh);
+            stK.fetch(a.kpool, base, ltid);
+            stV.fetch(a.vpool, base, ltid);
+        }
+        for (int t = t0; t <= t1; ++t) {
+            __syncthreads();
+            stK.stash(sK, ltid);
+            stV.stash(sV, ltid);
+            __syncthreads();
+            if (t < t1) {
+                const long long base = page_base(page_of(table, a.wrap, (t + 1) * 64), a.count, kvh);
+                stK.fetch(a.kpool, base, ltid);
+                stV.fetch(a.vpool, base, ltid);
+            }
+        }
+    }
+}
+
+// 16-wave 0-spill 32KB-LDS V-staged i8_wht 1-chunk verify (2 CTAs/WGP, eliminates 16x i8x8 V dequant).
 template <class F, int W = kVerifyWaves>
 __device__ __forceinline__ void verify_i8_q8_qk_sv(const DecodeQ8Args& a, const QkParams& qk) {
     __shared__ u32x4 sK[1024];
     __shared__ u32x4 sV[1024];
-    __shared__ u32x4 sS[32];
     const int kvh = blockIdx.y, wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int2 g = a.groups[blockIdx.z];
     const RowMeta first = a.meta[g.x];
@@ -339,28 +406,100 @@ __device__ __forceinline__ void verify_i8_q8_qk_sv(const DecodeQ8Args& a, const 
     for (int jj = 0; jj < 8; ++jj) o[jj] = f32x8{};
     float m = -INFINITY, l = 0.f;
     const int t0 = glo >> 6, t1 = plast >> 6;
-    Stage8<W * 32, CacheFmt::I8> stK;
+    StageKNoScale<W * 32, CacheFmt::I8> stK;
     StageVOnly<W * 32, CacheFmt::I8> stV;
     long long base = page_base(page_of(table, a.wrap, t0 * 64), a.count, kvh);
-    fetch_tile<CacheFmt::I8>(stK, a, base);
+    stK.fetch(a.kpool, base, threadIdx.x);
     stV.fetch(a.vpool, base, threadIdx.x);
     for (int t = t0; t <= t1; ++t) {
         __syncthreads();
-        stash_tile<CacheFmt::I8>(stK, sK, sS);
+        stK.stash(sK, threadIdx.x);
         stV.stash(sV, threadIdx.x);
         __syncthreads();
+        const long long sbase = base / kD;
         if (t < t1) {
             base = page_base(page_of(table, a.wrap, (t + 1) * 64), a.count, kvh);
-            fetch_tile<CacheFmt::I8>(stK, a, base);
+            stK.fetch(a.kpool, base, threadIdx.x);
             stV.fetch(a.vpool, base, threadIdx.x);
         }
         const int k0 = t * 64;
         if (!live || k0 + 63 < lo || k0 > P || t > tl) continue;
         const auto kf = [&](int b, int s) { return __builtin_bit_cast(bf16x8, sK[(8 * b + s) * 32 + lane]); };
         const auto vf = [&](int b, int j) { return __builtin_bit_cast(bf16x8, sV[(4 * j + b) * 32 + lane]); };
-        tile_lds_kv<F>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, LdsScale{reinterpret_cast<const float*>(sS)});
+        tile_lds_kv<F, true>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, PoolScale{a.kscale + sbase, a.vscale + sbase});
     }
     if (live) store_q8_1chunk<true>(a, row, kvh, o, m, l);
+}
+
+// 4/8/16-wave 0-spill 32KB-LDS V-staged i8_wht multi-chunk verify (2 CTAs/WGP, eliminates Wx i8x8 V dequant).
+template <class F, int W = kVerifyWaves>
+__device__ __forceinline__ void verify_i8_qk_sv(const DecodeArgs& a, const QkParams& qk) {
+    __shared__ u32x4 sK[1024];
+    __shared__ u32x4 sV[1024];
+    const int kvh = blockIdx.y, wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int2 g = a.groups[blockIdx.z];
+    const RowMeta first = a.meta[g.x];
+    const int glo = row_lo(first.pos, a.window);
+    const int plast = a.meta[g.x + g.y - 1].pos;
+    const int S = super_keys_for(a.window, plast);
+    const int sc = glo / S + blockIdx.x;
+    if (sc * S > plast) return;
+    const bool live = wave < g.y;
+    const int row = g.x + min(wave, g.y - 1);
+    const int P = a.meta[row].pos;
+    const unsigned* table = a.tables + static_cast<long long>(first.seq) * a.table_ld;
+    float c0 = 0.f, s0 = 0.f, c1 = 0.f, s1 = 0.f;
+    if (qk.inv) rope_cs(qk.inv, P, lane, c0, s0, c1, s1);
+    const bool wrote = live && (P / S == sc);
+    if (wrote) write_kv_fused<CacheFmt::I8, true>(a, qk, row, kvh, P, table, c0, s0, c1, s1);
+    bf16x8 qf[8];
+    load_q_qk<CacheFmt::I8>(a.q, a.q_ld, qk, row, kvh, c0, s0, c1, s1, qf);
+    if (first.pos / S <= sc) {
+        if (wrote) asm volatile("s_wait_storecnt 0" ::: "memory");
+        __syncthreads();
+    }
+    const int lo = row_lo(P, a.window), Ck = chunk_keys(P, a.window), tl = last_tile<F>(P);
+    f32x8 o[8];
+#pragma unroll
+    for (int jj = 0; jj < 8; ++jj) o[jj] = f32x8{};
+    float m = -INFINITY, l = 0.f;
+    int cur = -1;
+    const int t0 = max(sc * S, glo) >> 6, t1 = min(sc * S + S - 1, plast) >> 6;
+    StageKNoScale<W * 32, CacheFmt::I8> stK;
+    StageVOnly<W * 32, CacheFmt::I8> stV;
+    long long base = page_base(page_of(table, a.wrap, t0 * 64), a.count, kvh);
+    stK.fetch(a.kpool, base, threadIdx.x);
+    stV.fetch(a.vpool, base, threadIdx.x);
+    for (int t = t0; t <= t1; ++t) {
+        __syncthreads();
+        stK.stash(sK, threadIdx.x);
+        stV.stash(sV, threadIdx.x);
+        __syncthreads();
+        const long long sbase = base / kD;
+        if (t < t1) {
+            base = page_base(page_of(table, a.wrap, (t + 1) * 64), a.count, kvh);
+            stK.fetch(a.kpool, base, threadIdx.x);
+            stV.fetch(a.vpool, base, threadIdx.x);
+        }
+        const int k0 = t * 64;
+        if (!live || k0 + 63 < lo || k0 > P) continue;
+        if (k0 / Ck != cur) {
+            if (cur >= 0) {
+                store_partial(a, row, kvh, cur - lo / Ck, m, l, o);
+#pragma unroll
+                for (int jj = 0; jj < 8; ++jj) o[jj] = f32x8{};
+                m = -INFINITY;
+                l = 0.f;
+            }
+            cur = k0 / Ck;
+        }
+        if (t <= tl) {
+            const auto kf = [&](int b, int s) { return __builtin_bit_cast(bf16x8, sK[(8 * b + s) * 32 + lane]); };
+            const auto vf = [&](int b, int j) { return __builtin_bit_cast(bf16x8, sV[(4 * j + b) * 32 + lane]); };
+            tile_lds_kv<F, true>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, PoolScale{a.kscale + sbase, a.vscale + sbase});
+        }
+    }
+    if (cur >= 0) store_partial(a, row, kvh, cur - lo / Ck, m, l, o);
 }
 
 #endif  // TF_DEVICE_WMMA_GFX12

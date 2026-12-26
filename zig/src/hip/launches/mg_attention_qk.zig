@@ -153,15 +153,15 @@ pub fn decodeQk(l: *const Launcher, pool: mg.Pool, r: mg.Rows, qk: QkParams, sca
     if (!l.mg_attention.served or !qkOk(qk) or r.rows == 0 or r.rows > 65535 or r.max_chunks == 0 or !mg.poolOk(pool, r.window, 1))
         return invalid("mg_attention decode_qk");
     const k = l.mg_attention.qk;
-    const f = switch (pool.cache) {
-        .bf16 => k.decode,
-        .i8_wht => k.decode_i8,
+    const f, const grid_x: u32, const blk: u32 = switch (pool.cache) {
+        .bf16 => .{ k.decode, @intCast(util.cdiv(r.max_chunks, 4)), 128 },
+        .i8_wht => .{ k.decode_i8, r.max_chunks, 160 },
         .fp8 => return invalid("mg_attention decode_qk"),
     };
     var a: Args = .{};
     try a.add(decodeArgs(pool, r, 0, scale));
     try a.add(qk);
-    try l.go(f, dim(util.cdiv(r.max_chunks, 4), mg.kv_heads, r.rows), dim(128, 1, 1), 0, s, &a);
+    try l.go(f, dim(grid_x, mg.kv_heads, r.rows), dim(blk, 1, 1), 0, s, &a);
 }
 
 /// Fused QK+KV+multi-chunk verify partials (4/8/16 waves, distinct sequences per group); followed by `mergeQ8For`.
