@@ -167,15 +167,18 @@ pub fn choose(m: usize, epi: Epi) Kind {
 /// Picks row-scaled FP8 WMMA kernel, specializing narrow non-pair projections for exact CU fill.
 pub fn chooseForK(m: usize, epi: Epi, tiles: u32, kdim: usize) Kind {
     if (epi != .swiglu) {
-        // Full-vocab lm_head (N=202048): f16/f32 hit a ~240 us post-kernel stall; w128 avoids it.
+        // Full-vocab lm_head (N=202048): f16/f32 hit a ~240 us post-kernel stall; w128/b144 avoid it.
         if (tiles > 8192) {
             if (m <= 32) return .f128_w128_16w;
             if (m <= 128) return .f128_w128;
+            if (m > 160 and m <= 192) return .f192_b144_12w;
+            if (m > 240 and m <= 256) return .f256_b144_16w;
         }
-        // Shortlist head (N=82176): streaming ONE_LOAD BN=128 at M=17..64, BN=144 at M=129..256.
+        // Shortlist head (N=82176): streaming ONE_LOAD at M=17..64, w256/b144 split at M=129..256.
         if (tiles > 2048 and tiles <= 8192) {
             if (m > 16 and m <= 64) return .f64_w128_16w;
-            if (m > 128 and m <= 256) return .f256_b144_16w;
+            if (m > 160 and m <= 192) return .f192_b144_12w;
+            if (m > 224 and m <= 256) return .f256_b144_16w;
         }
         // Drafter QKV (N=6144): narrow BN=32 beats f32 at M=17..32.
         if (m > 16 and m <= 32 and tiles <= 384) return .f64_w32;
@@ -541,9 +544,15 @@ test "nvfp4_fp8 chooses pipelined A-in-LDS and LUT DTVB across all row counts" {
     try std.testing.expectEqual(Kind.f64_w128_16w, chooseFor(64, .bf16, 5136));
     try std.testing.expectEqual(Kind.f128_w128_16w, chooseFor(16, .bf16, 12628));
     try std.testing.expectEqual(Kind.f128_w128_16w, chooseFor(32, .bf16, 12628));
+    try std.testing.expectEqual(Kind.f256_w128_16w, chooseFor(160, .bf16, 5136));
+    try std.testing.expectEqual(Kind.f192_b144_12w, chooseFor(192, .bf16, 5136));
+    try std.testing.expectEqual(Kind.f256_w128_16w, chooseFor(224, .bf16, 5136));
     try std.testing.expectEqual(Kind.f256_b144_16w, chooseFor(240, .bf16, 5136));
     try std.testing.expectEqual(Kind.f128_w128, chooseFor(64, .bf16, 12628));
     try std.testing.expectEqual(Kind.f128_w128, chooseFor(96, .f32, 12628));
+    try std.testing.expectEqual(Kind.f192_b144_12w, chooseFor(192, .bf16, 12628));
+    try std.testing.expectEqual(Kind.f256_w128_16w, chooseFor(240, .bf16, 12628));
+    try std.testing.expectEqual(Kind.f256_b144_16w, chooseFor(256, .bf16, 12628));
     try std.testing.expectEqual(Kind.f256_b144_16w, chooseFor(256, .bf16, 544));
     try std.testing.expectEqual(Kind.f256_w128_16w, chooseFor(1024, .bf16, 544));
     try std.testing.expectEqual(Kind.f16_b256, chooseBlk256(16));
@@ -552,6 +561,7 @@ test "nvfp4_fp8 chooses pipelined A-in-LDS and LUT DTVB across all row counts" {
     try std.testing.expectEqual(Kind.f224_b112_14w_b256, chooseBlk256(64));
     try std.testing.expectEqual(Kind.f224_b112_14w_b256, chooseBlk256(128));
     try std.testing.expectEqual(Kind.f224_b112_14w_b256, chooseBlk256(193));
+    try std.testing.expectEqual(Kind.f224_b112_14w_b256, chooseBlk256(224));
     try std.testing.expectEqual(Kind.f256_b112_16w_b256, chooseBlk256(256));
     try std.testing.expectEqual(Kind.f16_b256, chooseBlk256For(16, 4096));
     try std.testing.expectEqual(Kind.f64_w128_16w_b256, chooseBlk256For(32, 4096));

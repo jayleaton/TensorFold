@@ -5,8 +5,8 @@
 // and K order, so a row's bits never depend on how many rows share the launch.
 //
 // Record (tile t of 16 columns, block b of 256 K) at (t * k / 256 + b) * 2304 bytes: four 512-byte code pieces q, lane l
-// holding column 16t + l % 16's codes at K 256b + 128 (l / 16) + 32q .. +32 (16 bytes, checkpoint nibble order), then
-// 256 bytes of E4M3 scales, lane l's 8 for groups 16b + 8 (l / 16) .. +8. A wave reads each record as one stream.
+// holding column 16t + l % 16's codes at K 256b + 128 (l / 16) + 32q .. +32 (16 bytes, de-interleaved: low nibbles k0..k3,
+// high nibbles k4..k7 per word), then 256 bytes of E4M3 scales, lane l's 8 for groups 16b + 8 (l / 16) .. +8.
 
 #include <hip/hip_runtime.h>
 
@@ -91,13 +91,11 @@ __device__ __forceinline__ void nv4_four(const Nv4Table& t, unsigned s, unsigned
     d1 = __builtin_amdgcn_perm(hi, lo, 0x07030602u);
 }
 
-// Eight codes of one word as the B fragment's eight BF16, in K order.
+// Eight codes of one de-interleaved word (low nibbles k0..k3, high nibbles k4..k7) as the B fragment's eight BF16.
 __device__ __forceinline__ nv4_bf16x8 nv4_dequant(const Nv4Table& t, unsigned w) {
-    const unsigned e = w & 0x0f0f0f0fu;
-    const unsigned o = (w >> 4) & 0x0f0f0f0fu;
     unsigned d0, d1, d2, d3;
-    nv4_four(t, __builtin_amdgcn_perm(o, e, 0x05010400u), d0, d1);
-    nv4_four(t, __builtin_amdgcn_perm(o, e, 0x07030602u), d2, d3);
+    nv4_four(t, w & 0x0f0f0f0fu, d0, d1);
+    nv4_four(t, (w >> 4) & 0x0f0f0f0fu, d2, d3);
     return __builtin_bit_cast(nv4_bf16x8, nv4_u32x4{d0, d1, d2, d3});
 }
 
@@ -360,6 +358,14 @@ __device__ __forceinline__ void nv4_wmma_lds(const Nv4Wmma& a, const typename Ta
 // Wide rows: eight waves take MW * 16 rows (slice blockIdx.x % slices) of NT tiles a wave. Activations pass through
 // two LDS buffers of one record piece (64 K) with one barrier each, loaded one piece ahead, and a wave reloads each
 // record piece for the next block once it is used. Steps and their order match nv4_wmma_lds.
+// De-interleaves one checkpoint word [k1:k0, k3:k2, k5:k4, k7:k6] to [k4:k0, k5:k1, k6:k2, k7:k3].
+__device__ __forceinline__ unsigned nv4_deinterleave_word(unsigned w) {
+    const unsigned t1 = ((w >> 8) ^ w) & 0x0000ff00u;
+    w ^= t1 | (t1 << 8);
+    const unsigned t2 = ((w >> 4) ^ w) & 0x00f000f0u;
+    return w ^ t2 ^ (t2 << 4);
+}
+
 // The load-time repack: one thread a (tile, block, lane) moves its 64 code bytes and 8 scale bytes into the record.
 __device__ __forceinline__ void nv4_pack(const uint8_t* codes, const uint8_t* scales, uint8_t* pack, int n, int k) {
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -372,8 +378,13 @@ __device__ __forceinline__ void nv4_pack(const uint8_t* codes, const uint8_t* sc
     const int h = lane >> 4;
     const nv4_u32x4* src = reinterpret_cast<const nv4_u32x4*>(codes + col * (k / 2) + b * 128 + h * 64);
     nv4_u32x4* dst = reinterpret_cast<nv4_u32x4*>(pack + rec * kNv4Record) + lane;
+#pragma nounroll
+    for (int q = 0; q < 4; ++q) {
+        nv4_u32x4 v = src[q];
 #pragma unroll
-    for (int q = 0; q < 4; ++q) dst[q * 32] = src[q];
+        for (int j = 0; j < 4; ++j) v[j] = nv4_deinterleave_word(v[j]);
+        dst[q * 32] = v;
+    }
     const nv4_u32x2* ss = reinterpret_cast<const nv4_u32x2*>(scales + col * (k / 16) + b * 16 + h * 8);
     reinterpret_cast<nv4_u32x2*>(pack + rec * kNv4Record + 2048)[lane] = *ss;
 }

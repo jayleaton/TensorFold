@@ -78,6 +78,11 @@ __device__ __forceinline__ float nv4f_e4m3f(uint32_t b) {
     return __builtin_amdgcn_cvt_f32_fp8(static_cast<int>(b), 0);
 }
 
+template <int BYTE>
+__device__ __forceinline__ float nv4f_e4m3b(uint32_t rs) {
+    return __builtin_amdgcn_cvt_f32_fp8(static_cast<int>(rs), BYTE);
+}
+
 __device__ __forceinline__ uint32_t nv4f_swap16(uint32_t x) {
     return static_cast<uint32_t>(
         __builtin_amdgcn_permlanex16(static_cast<int>(x), static_cast<int>(x), 0x76543210, 0xfedcba98, false, false));
@@ -96,28 +101,26 @@ __device__ __forceinline__ Nv4Lut nv4f_make_lut(float s) {
     return Nv4Lut{t0, t1};
 }
 
-// 8 e2m1 codes times s via shared v_perm LUT (bit-exact with nv4f_dq8_fp8 including -0.0).
+// 8 de-interleaved e2m1 codes (low nibbles k0..k3, high nibbles k4..k7) times s via v_perm LUT.
 __device__ __forceinline__ nv4f_u32x2 nv4f_dq8_lut(unsigned v, const Nv4Lut& lut) {
-    const unsigned eb = __builtin_amdgcn_perm(lut.t1, lut.t0, v & 0x07070707u) | ((v << 4) & 0x80808080u);
-    const unsigned ob = __builtin_amdgcn_perm(lut.t1, lut.t0, (v >> 4) & 0x07070707u) | (v & 0x80808080u);
-    const unsigned lo = __builtin_amdgcn_perm(ob, eb, 0x05010400u);
-    const unsigned hi = __builtin_amdgcn_perm(ob, eb, 0x07030602u);
+    const unsigned lo = __builtin_amdgcn_perm(lut.t1, lut.t0, v & 0x07070707u) | ((v << 4) & 0x80808080u);
+    const unsigned hi = __builtin_amdgcn_perm(lut.t1, lut.t0, (v >> 4) & 0x07070707u) | (v & 0x80808080u);
     return nv4f_u32x2{lo, hi};
 }
 
-// 8 e2m1 codes of one word times s, rounded to 8 e4m3 bytes (2 u32 words) in K order.
+// 8 de-interleaved e2m1 codes of one word times s, rounded to 8 e4m3 bytes (2 u32 words) in K order.
 __device__ __forceinline__ nv4f_u32x2 nv4f_dq8_fp8(unsigned v, float s) {
     constexpr unsigned L0 = 0x3C383000u, L1 = 0x4C484440u;  // e2m1 magnitudes 0..7 as e4m3 bytes
-    const unsigned eb = __builtin_amdgcn_perm(L1, L0, v & 0x07070707u) | ((v << 4) & 0x80808080u);
-    const unsigned ob = __builtin_amdgcn_perm(L1, L0, (v >> 4) & 0x07070707u) | (v & 0x80808080u);
-    const nv4f_f32x2 e0 = __builtin_amdgcn_cvt_pk_f32_fp8(eb, false);
-    const nv4f_f32x2 e1 = __builtin_amdgcn_cvt_pk_f32_fp8(eb, true);
-    const nv4f_f32x2 o0 = __builtin_amdgcn_cvt_pk_f32_fp8(ob, false);
-    const nv4f_f32x2 o1 = __builtin_amdgcn_cvt_pk_f32_fp8(ob, true);
-    unsigned lo = __builtin_amdgcn_cvt_pk_fp8_f32(e0[0] * s, o0[0] * s, 0, false);
-    lo = __builtin_amdgcn_cvt_pk_fp8_f32(e0[1] * s, o0[1] * s, lo, true);
-    unsigned hi = __builtin_amdgcn_cvt_pk_fp8_f32(e1[0] * s, o1[0] * s, 0, false);
-    hi = __builtin_amdgcn_cvt_pk_fp8_f32(e1[1] * s, o1[1] * s, hi, true);
+    const unsigned lb = __builtin_amdgcn_perm(L1, L0, v & 0x07070707u) | ((v << 4) & 0x80808080u);
+    const unsigned hb = __builtin_amdgcn_perm(L1, L0, (v >> 4) & 0x07070707u) | (v & 0x80808080u);
+    const nv4f_f32x2 l0 = __builtin_amdgcn_cvt_pk_f32_fp8(lb, false);
+    const nv4f_f32x2 l1 = __builtin_amdgcn_cvt_pk_f32_fp8(lb, true);
+    const nv4f_f32x2 h0 = __builtin_amdgcn_cvt_pk_f32_fp8(hb, false);
+    const nv4f_f32x2 h1 = __builtin_amdgcn_cvt_pk_f32_fp8(hb, true);
+    unsigned lo = __builtin_amdgcn_cvt_pk_fp8_f32(l0[0] * s, l0[1] * s, 0, false);
+    lo = __builtin_amdgcn_cvt_pk_fp8_f32(l1[0] * s, l1[1] * s, lo, true);
+    unsigned hi = __builtin_amdgcn_cvt_pk_fp8_f32(h0[0] * s, h0[1] * s, 0, false);
+    hi = __builtin_amdgcn_cvt_pk_fp8_f32(h1[0] * s, h1[1] * s, hi, true);
     return nv4f_u32x2{lo, hi};
 }
 
@@ -171,8 +174,8 @@ __device__ __forceinline__ void nv4_col_fold(const uint8_t* pack, int n, int k, 
 #pragma unroll
             for (int w = 0; w < 2; ++w) {
                 const uint32_t word = sw[w];
-                mx = fmaxf(mx, fmaxf(nv4f_e4m3f(word & 0xffu), nv4f_e4m3f((word >> 8) & 0xffu)));
-                mx = fmaxf(mx, fmaxf(nv4f_e4m3f((word >> 16) & 0xffu), nv4f_e4m3f(word >> 24)));
+                mx = fmaxf(mx, fmaxf(nv4f_e4m3b<0>(word), nv4f_e4m3b<1>(word)));
+                mx = fmaxf(mx, fmaxf(nv4f_e4m3b<2>(word), nv4f_e4m3b<3>(word)));
             }
         }
     }
@@ -517,13 +520,8 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a, const Nv4Fp8
             w_nxt[0] = __builtin_nontemporal_load(wp + static_cast<long long>(b) * (kNv4Fp8Record / 16) + 2 * 32);
             w_nxt[1] = __builtin_nontemporal_load(wp + static_cast<long long>(b) * (kNv4Fp8Record / 16) + 3 * 32);
             const uint32_t sw = sc_cur[0];
-#pragma unroll
-            for (int ql_i = 0; ql_i < 2; ++ql_i) {
-                const int sh0 = ql_i * 16;
-                const float s0 = nv4f_e4m3f((sw >> sh0) & 0xffu) * inv_cfold;
-                const float s1 = nv4f_e4m3f((sw >> (sh0 + 8)) & 0xffu) * inv_cfold;
-                nv4f_step_q<MT, 2, USE_LUT>(w_cur[ql_i], s0, s1, h, c16, ql_i, xs[0], acc);
-            }
+            nv4f_step_q<MT, 2, USE_LUT>(w_cur[0], nv4f_e4m3b<0>(sw) * inv_cfold, nv4f_e4m3b<1>(sw) * inv_cfold, h, c16, 0, xs[0], acc);
+            nv4f_step_q<MT, 2, USE_LUT>(w_cur[1], nv4f_e4m3b<2>(sw) * inv_cfold, nv4f_e4m3b<3>(sw) * inv_cfold, h, c16, 1, xs[0], acc);
         }
         store_x(1);
         nv4f_lds_sync();
@@ -537,13 +535,8 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a, const Nv4Fp8
                 w_cur[1] = __builtin_nontemporal_load(wp + static_cast<long long>(b + 1) * (kNv4Fp8Record / 16) + 1 * 32);
             }
             const uint32_t sw = sc_cur[1];
-#pragma unroll
-            for (int ql_i = 0; ql_i < 2; ++ql_i) {
-                const int sh0 = ql_i * 16;
-                const float s0 = nv4f_e4m3f((sw >> sh0) & 0xffu) * inv_cfold;
-                const float s1 = nv4f_e4m3f((sw >> (sh0 + 8)) & 0xffu) * inv_cfold;
-                nv4f_step_q<MT, 2, USE_LUT>(w_nxt[ql_i], s0, s1, h, c16, ql_i, xs[1], acc);
-            }
+            nv4f_step_q<MT, 2, USE_LUT>(w_nxt[0], nv4f_e4m3b<0>(sw) * inv_cfold, nv4f_e4m3b<1>(sw) * inv_cfold, h, c16, 0, xs[1], acc);
+            nv4f_step_q<MT, 2, USE_LUT>(w_nxt[1], nv4f_e4m3b<2>(sw) * inv_cfold, nv4f_e4m3b<3>(sw) * inv_cfold, h, c16, 1, xs[1], acc);
             if constexpr (BLK256) {
 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
@@ -576,6 +569,7 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a, const Nv4Fp8
 }  // namespace rocm
 }  // namespace tf
 
+#include "quant/nvfp4_fp8_lut.hpp"
 #include "quant/nvfp4_fp8_dtvb.hpp"
 #include "quant/nvfp4_fp8_w128.hpp"
 #include "quant/nvfp4_fp8_k256.hpp"

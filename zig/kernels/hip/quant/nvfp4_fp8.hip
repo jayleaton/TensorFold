@@ -234,7 +234,7 @@ extern "C" __global__ __launch_bounds__(320) void tf_nv4_f160_b144_10w(tf::rocm:
 
 extern "C" __global__ __launch_bounds__(384) void tf_nv4_f192_b144_12w(tf::rocm::Nv4Fp8Args a) {
 #if TF_DEVICE_WMMA_GFX12
-    tf::rocm::nv4_fp8_wn1<9, 12, false, 4>(a);
+    tf::rocm::nv4_fp8_wn1<9, 12, false, 4, false, true, true>(a);
 #endif
 }
 
@@ -246,7 +246,7 @@ extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(448, 448), amdg
 
 extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(8, 8))) void tf_nv4_f256_b144_16w(tf::rocm::Nv4Fp8Args a) {
 #if TF_DEVICE_WMMA_GFX12
-    tf::rocm::nv4_fp8_wn1<9, 16, false, 4>(a);
+    tf::rocm::nv4_fp8_wn1<9, 16, false, 4, false, true, true>(a);
 #endif
 }
 
@@ -318,7 +318,7 @@ extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(448, 448), amdg
 
 extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(8, 8))) void tf_nv4_f256_b112_16w_b256(tf::rocm::Nv4Fp8Args a) {
 #if TF_DEVICE_WMMA_GFX12
-    tf::rocm::nv4_fp8_wn1<7, 16, true, 4>(a);
+    tf::rocm::nv4_fp8_wn1<7, 16, true, 4, false, true, true>(a);
 #endif
 }
 
@@ -382,7 +382,7 @@ extern "C" __global__ __launch_bounds__(512, 2) void tf_nv4_f64_w128_16w(tf::roc
 #endif
 }
 
-extern "C" __global__ __launch_bounds__(512, 2) void tf_nv4_f64_w128_16w_pair(tf::rocm::Nv4Fp8Args a) {
+extern "C" __global__ __launch_bounds__(512) void tf_nv4_f64_w128_16w_pair(tf::rocm::Nv4Fp8Args a) {
 #if TF_DEVICE_WMMA_GFX12
     tf::rocm::nv4_fp8_pair_ol64<4, 4, 4, 4, false>(a);
 #endif

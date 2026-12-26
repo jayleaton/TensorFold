@@ -22,6 +22,7 @@ __device__ __forceinline__ void nv4_fp8_pair_ol64(const Nv4Fp8Args& a) {
     static_assert(HALF_TILES == WN && WM * WN * 32 == BN * 4, "exact ONE_LOAD geometry required");
 
     __shared__ __attribute__((aligned(16))) nv4f_u32x2 ws[2][NK * SLICE];
+    __shared__ __attribute__((aligned(16))) nv4f_u32x2 lut_s[162];
 
     int bx, by;
     nv4f_band<BAND>(bx, by);
@@ -65,7 +66,7 @@ __device__ __forceinline__ void nv4_fp8_pair_ol64(const Nv4Fp8Args& a) {
         rs = *reinterpret_cast<const uint16_t*>(wptr + rb + sdelta + sub * 2);
     };
     auto stash_pair = [&](int buf, int idx0, int idx1, unsigned w0, unsigned w1, float sc) {
-        const Nv4Lut lut = nv4f_make_lut(sc);
+        const Nv4Lut lut = nv4f_make_lut_lds(sc, lut_s);
         ws[buf][idx0] = nv4f_dq8_lut(w0, lut);
         ws[buf][idx1] = nv4f_dq8_lut(w1, lut);
     };
@@ -79,9 +80,11 @@ __device__ __forceinline__ void nv4_fp8_pair_ol64(const Nv4Fp8Args& a) {
     nv4f_f32x8 acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
     const int steps = K / 128;
     if (steps > 0) {
+        nv4f_load_lut_lds(tid, lut_s);
         wfetch_rel(0);
-        stash_pair(0, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3f(rs & 0xffu) * cfold);
-        stash_pair(0, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3f((rs >> 8) & 0xffu) * cfold);
+        nv4f_lds_sync();
+        stash_pair(0, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3b<0>(rs) * cfold);
+        stash_pair(0, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3b<1>(rs) * cfold);
         nv4f_lds_sync();
         if (1 < steps) wfetch_rel(1);
 
@@ -94,8 +97,8 @@ __device__ __forceinline__ void nv4_fp8_pair_ol64(const Nv4Fp8Args& a) {
                 for (int kk = 0; kk < NK; ++kk) {
                     rx[kk] = *reinterpret_cast<const nv4f_i32x2*>(xrow + xoff(rel, kk));
                 }
-                stash_pair(buf ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3f(rs & 0xffu) * cfold);
-                stash_pair(buf ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3f((rs >> 8) & 0xffu) * cfold);
+                stash_pair(buf ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3b<0>(rs) * cfold);
+                stash_pair(buf ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3b<1>(rs) * cfold);
                 wfetch_rel(rel + 2);
 #pragma unroll
                 for (int kk = 0; kk < NK; ++kk) {
@@ -127,8 +130,8 @@ __device__ __forceinline__ void nv4_fp8_pair_ol64(const Nv4Fp8Args& a) {
                     acc1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx, b1, acc1);
                 }
                 if (hn) {
-                    stash_pair(buf ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3f(rs & 0xffu) * cfold);
-                    stash_pair(buf ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3f((rs >> 8) & 0xffu) * cfold);
+                    stash_pair(buf ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3b<0>(rs) * cfold);
+                    stash_pair(buf ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3b<1>(rs) * cfold);
                     if (hw2) wfetch_rel(t + 2);
                     nv4f_lds_sync();
                 }
@@ -137,8 +140,8 @@ __device__ __forceinline__ void nv4_fp8_pair_ol64(const Nv4Fp8Args& a) {
             int s = 0;
             for (; s + 2 <= steps - 2; s += 2) {
                 for (int u = 0; u < 2; ++u) {
-                    stash_pair((u & 1) ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3f(rs & 0xffu) * cfold);
-                    stash_pair((u & 1) ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3f((rs >> 8) & 0xffu) * cfold);
+                    stash_pair((u & 1) ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3b<0>(rs) * cfold);
+                    stash_pair((u & 1) ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3b<1>(rs) * cfold);
                     wfetch_rel(u + 2);
                     nv4f_lds_sync();
                 }
@@ -147,8 +150,8 @@ __device__ __forceinline__ void nv4_fp8_pair_ol64(const Nv4Fp8Args& a) {
             for (int t = 0; s + t < steps; ++t) {
                 if (s + t + 1 < steps) {
                     const int buf = (s + t) & 1;
-                    stash_pair(buf ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3f(rs & 0xffu) * cfold);
-                    stash_pair(buf ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3f((rs >> 8) & 0xffu) * cfold);
+                    stash_pair(buf ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3b<0>(rs) * cfold);
+                    stash_pair(buf ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3b<1>(rs) * cfold);
                     if (s + t + 2 < steps) wfetch_rel(t + 2);
                     nv4f_lds_sync();
                 }
@@ -282,8 +285,8 @@ __device__ __forceinline__ void nv4_fp8_ol64(const Nv4Fp8Args& a, const Nv4Fp8Po
     const int steps = K / 128;
     if (steps > 0) {
         wfetch_rel(0);
-        stash_pair(0, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3f(rs & 0xffu) * cfold);
-        stash_pair(0, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3f((rs >> 8) & 0xffu) * cfold);
+        stash_pair(0, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3b<0>(rs) * cfold);
+        stash_pair(0, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3b<1>(rs) * cfold);
         nv4f_lds_sync();
         if (1 < steps) wfetch_rel(1);
 
@@ -297,8 +300,8 @@ __device__ __forceinline__ void nv4_fp8_ol64(const Nv4Fp8Args& a, const Nv4Fp8Po
                     rx[kk] = *reinterpret_cast<const nv4f_i32x2*>(xrow + xoff(rel, kk));
                 }
                 if (do_stash) {
-                    stash_pair(buf ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3f(rs & 0xffu) * cfold);
-                    stash_pair(buf ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3f((rs >> 8) & 0xffu) * cfold);
+                    stash_pair(buf ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3b<0>(rs) * cfold);
+                    stash_pair(buf ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3b<1>(rs) * cfold);
                 }
                 if (do_fetch) wfetch_rel(rel + 2);
 #pragma unroll
@@ -331,8 +334,8 @@ __device__ __forceinline__ void nv4_fp8_ol64(const Nv4Fp8Args& a, const Nv4Fp8Po
             int s = 0;
             for (; s + 2 <= steps - 2; s += 2) {
                 for (int u = 0; u < 2; ++u) {
-                    stash_pair((u & 1) ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3f(rs & 0xffu) * cfold);
-                    stash_pair((u & 1) ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3f((rs >> 8) & 0xffu) * cfold);
+                    stash_pair((u & 1) ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3b<0>(rs) * cfold);
+                    stash_pair((u & 1) ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3b<1>(rs) * cfold);
                     wfetch_rel(u + 2);
                     nv4f_lds_sync();
                 }
@@ -341,8 +344,8 @@ __device__ __forceinline__ void nv4_fp8_ol64(const Nv4Fp8Args& a, const Nv4Fp8Po
             for (int t = 0; s + t < steps; ++t) {
                 if (s + t + 1 < steps) {
                     const int buf = (s + t) & 1;
-                    stash_pair(buf ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3f(rs & 0xffu) * cfold);
-                    stash_pair(buf ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3f((rs >> 8) & 0xffu) * cfold);
+                    stash_pair(buf ^ 1, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3b<0>(rs) * cfold);
+                    stash_pair(buf ^ 1, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3b<1>(rs) * cfold);
                     if (s + t + 2 < steps) wfetch_rel(t + 2);
                     nv4f_lds_sync();
                 }
@@ -418,10 +421,10 @@ __device__ __forceinline__ void nv4_fp8_f64_pair_dec(const Nv4Fp8Args& a) {
         ws[buf][idx1] = nv4f_dq8_lut(w1, lut);
     };
     auto stash_all = [&](int buf) {
-        stash_pair(buf, w_lds0, w_lds0 + 16, rw0[0], rw0[1], nv4f_e4m3f(rs & 0xffu) * cfold);
-        stash_pair(buf, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw0[2], rw0[3], nv4f_e4m3f((rs >> 8) & 0xffu) * cfold);
-        stash_pair(buf, w_lds1, w_lds1 + 16, rw1[0], rw1[1], nv4f_e4m3f((rs >> 16) & 0xffu) * cfold);
-        stash_pair(buf, w_lds1 + SLICE, w_lds1 + SLICE + 16, rw1[2], rw1[3], nv4f_e4m3f(rs >> 24) * cfold);
+        stash_pair(buf, w_lds0, w_lds0 + 16, rw0[0], rw0[1], nv4f_e4m3b<0>(rs) * cfold);
+        stash_pair(buf, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw0[2], rw0[3], nv4f_e4m3b<1>(rs) * cfold);
+        stash_pair(buf, w_lds1, w_lds1 + 16, rw1[0], rw1[1], nv4f_e4m3b<2>(rs) * cfold);
+        stash_pair(buf, w_lds1 + SLICE, w_lds1 + SLICE + 16, rw1[2], rw1[3], nv4f_e4m3b<3>(rs) * cfold);
     };
     auto xoff = [](int rel, int kk) {
         const int q_abs = rel * 2 + (kk >> 2), k4 = kk & 3;

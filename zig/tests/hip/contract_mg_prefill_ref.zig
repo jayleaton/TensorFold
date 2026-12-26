@@ -155,6 +155,15 @@ pub fn build(a: std.mem.Allocator, shape: c.Shape, arm: Arm, pair: bool, fill: g
     return h;
 }
 
+/// De-interleaves one checkpoint word [k1:k0, k3:k2, k5:k4, k7:k6] to [k4:k0, k5:k1, k6:k2, k7:k3].
+fn deinterleaveWord(w0: u32) u32 {
+    var w = w0;
+    const t1 = ((w >> 8) ^ w) & 0x0000ff00;
+    w ^= t1 | (t1 << 8);
+    const t2 = ((w >> 4) ^ w) & 0x00f000f0;
+    return w ^ t2 ^ (t2 << 4);
+}
+
 /// Decode-lane records: (t, b) at (t * k/256 + b) * 2304, four 512-byte code pieces then 256 bytes of scales.
 pub fn records(a: std.mem.Allocator, w: Weight, k: usize) ![]u8 {
     const out = try a.alloc(u8, w.n / 16 * k / 256 * 2304);
@@ -164,7 +173,12 @@ pub fn records(a: std.mem.Allocator, w: Weight, k: usize) ![]u8 {
             const col = 16 * t + l % 16;
             for (0..4) |q| {
                 const k0 = 256 * b + 128 * (l / 16) + 32 * q;
-                @memcpy(rec[512 * q + 16 * l ..][0..16], w.codes[col * k / 2 + k0 / 2 ..][0..16]);
+                const src = w.codes[col * k / 2 + k0 / 2 ..][0..16];
+                const dst = rec[512 * q + 16 * l ..][0..16];
+                for (0..4) |wi| {
+                    const word = std.mem.readInt(u32, src[4 * wi ..][0..4], .little);
+                    std.mem.writeInt(u32, dst[4 * wi ..][0..4], deinterleaveWord(word), .little);
+                }
             }
             const g0 = 16 * b + 8 * (l / 16);
             @memcpy(rec[2048 + 8 * l ..][0..8], w.scales[col * k / 16 + g0 ..][0..8]);
@@ -297,9 +311,12 @@ test "records hold each lane's 16 code bytes and 8 scale bytes where the kernel 
     const rec = try records(a, w, k);
     defer a.free(rec);
     try std.testing.expectEqual(@as(usize, 2 * 2 * 2304), rec.len);
-    // column 21, k 384..415: tile 1, block 1, lane 16 + 5, piece 0
+    // column 21, k 384..415: tile 1, block 1, lane 16 + 5, piece 0 (de-interleaved per u32 word)
     const at = (1 * 2 + 1) * 2304 + 16 * 21;
-    try std.testing.expectEqualSlices(u8, w.codes[21 * k / 2 + 384 / 2 ..][0..16], rec[at..][0..16]);
+    var want: [16]u8 = undefined;
+    const raw = w.codes[21 * k / 2 + 384 / 2 ..][0..16];
+    for (0..4) |wi| std.mem.writeInt(u32, want[4 * wi ..][0..4], deinterleaveWord(std.mem.readInt(u32, raw[4 * wi ..][0..4], .little)), .little);
+    try std.testing.expectEqualSlices(u8, &want, rec[at..][0..16]);
     // its scales: groups 16 + 8 on
     try std.testing.expectEqualSlices(u8, w.scales[21 * k / 16 + 24 ..][0..8], rec[(1 * 2 + 1) * 2304 + 2048 + 8 * 21 ..][0..8]);
 }
