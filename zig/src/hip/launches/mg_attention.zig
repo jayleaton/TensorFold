@@ -94,9 +94,15 @@ pub const MergeArgs = extern struct { part_o: u64, part_ml: u64, meta: u64, gate
 pub const MergeQ8Args = extern struct { part_o: u64, part_ml: u64, meta: u64, gate: u64 = 0, xq: u64, xsc: u64, g_ld: c_int, window: c_int, max_chunks: c_int, rows: c_int };
 
 const q8 = @import("mg_attention_q8.zig");
+const qk_mod = @import("mg_attention_qk.zig");
 pub const DecodeQ8Args = q8.DecodeQ8Args;
+pub const QkParams = qk_mod.QkParams;
 pub const decodeQ8 = q8.decodeQ8;
 pub const verifyQ8 = q8.verifyQ8;
+pub const decodeQ8Qk = qk_mod.decodeQ8Qk;
+pub const verifyQ8Qk = qk_mod.verifyQ8Qk;
+pub const decodeQk = qk_mod.decodeQk;
+pub const verifyForQk = qk_mod.verifyForQk;
 pub const verifySupersForGroups = q8.verifySupersForGroups;
 pub const maxGroupRows = q8.maxGroupRows;
 
@@ -158,6 +164,7 @@ pub const Kernels = struct {
     verify_i8_4w: Function,
     verify_i8_q8: Function,
     prefill_f8mm: Function,
+    qk: qk_mod.QkKernels,
     served: bool,
 
     pub fn load(m: Module) Error!Kernels {
@@ -188,6 +195,7 @@ pub const Kernels = struct {
             .verify_i8_4w = try m.function("tf_mg_attn_verify_i8_4w"),
             .verify_i8_q8 = try m.function("tf_mg_attn_verify_i8_q8"),
             .prefill_f8mm = try m.function("tf_mg_attn_prefill_f8mm"),
+            .qk = try qk_mod.QkKernels.load(m),
             .served = if (caps.Caps.of(kernels.arch)) |c| c.matrix == .wmma12 else false,
         };
     }
@@ -585,4 +593,5 @@ pub fn kvWriteWith(l: *const Launcher, f: Function, pool: Pool, w: Write, s: S) 
 
 test "mg attention workspace and ring sizes" {
     _ = q8;
+    _ = qk_mod;
 }

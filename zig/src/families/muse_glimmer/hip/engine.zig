@@ -289,7 +289,7 @@ pub const Engine = struct {
             return;
         }
         const n = try attn.buildGroups(m.rows[0..rows], m.groups);
-        e.round = .{ .groups = @intCast(n), .verify = n < rows };
+        e.round = .{ .groups = @intCast(n), .verify = n < rows, .distinct_seqs = n == segments.len };
         e.round.chunks, e.round.supers, e.round.max_group = plan.plansFor(m.rows[0..rows], m.groups[0..n]);
         e.round.split = rows * @max(e.round.chunks[0], e.round.chunks[1]) > Scratch.units(e.window);
         if (e.round.split) e.round.subs = try plan.splitRound(m.rows[0..rows], m.groups[0..n], Scratch.units(e.window), &e.round.parts);
@@ -317,8 +317,8 @@ pub const Engine = struct {
         }
     }
 
-    /// Prefill (one or several prompt segments) or decode/verify and merge over the pages qkKv filled.
-    fn attend(e: *Engine, li: usize, segments: []const Segment, rows: usize, prompt: bool, use_wide: bool) !void {
+    /// Prefill (one or several prompt segments) or decode/verify and merge over the pages qkKv filled (or fused QK).
+    fn attend(e: *Engine, li: usize, segments: []const Segment, rows: usize, prompt: bool, use_wide: bool, qk: ?attn.QkParams) !void {
         const d = e.scratch;
         const s = e.stream.handle;
         const kind = kv.kindOf(li);
@@ -340,21 +340,23 @@ pub const Engine = struct {
         }
         const ma = d.metaAddrs(false);
         const k = @backingInt(kind);
+        const q_src = if (qk != null) d.q else d.qn;
         const whole: Part = .{ .r0 = 0, .r1 = rows32, .g0 = 0, .g1 = e.round.groups, .max_group = e.round.max_group, .chunks = e.round.chunks, .supers = e.round.supers };
         // a round past the partials' rows times chunks runs as row parts, whole verify groups each, one after another
         for (if (e.round.split) e.round.parts[0..e.round.subs] else (&whole)[0..1]) |p| {
             const q = @as(u64, p.r0) * c.q_width * 2;
-            const r: attn.Rows = .{ .q = d.qn + q, .meta = ma.meta + @as(u64, p.r0) * 8, .tables = table, .table_ld = ld, .rows = p.r1 - p.r0, .window = window, .max_chunks = p.chunks[k], .part_o = d.part_o, .part_ml = d.part_ml };
+            const r: attn.Rows = .{ .q = q_src + q, .meta = ma.meta + @as(u64, p.r0) * 8, .tables = table, .table_ld = ld, .rows = p.r1 - p.r0, .window = window, .max_chunks = p.chunks[k], .part_o = d.part_o, .part_ml = d.part_ml };
             const mq8: attn.MergeQ8 = .{ .gate = d.g + q, .xq = d.xq + @as(u64, p.r0) * c.q_width, .xsc = d.xsc + @as(u64, p.r0) * (c.q_width / 256) * 4 };
             const is_verify = p.g1 - p.g0 < p.r1 - p.r0;
-            if (is_verify and p.chunks[k] == 1 and (pool.cache == .bf16 or pool.cache == .i8_wht) and (window == 0 or window >= 256)) {
-                try attn.verifyQ8(&e.launcher, pool, r, mq8, ma.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, softmax_scale, s);
-            } else if (!is_verify and p.chunks[k] >= 1 and p.chunks[k] <= 4 and (pool.cache == .bf16 or pool.cache == .i8_wht) and (window == 0 or window >= 256)) {
-                try attn.decodeQ8(&e.launcher, pool, r, mq8, softmax_scale, s);
+            const can_q8 = (pool.cache == .bf16 or pool.cache == .i8_wht) and (window == 0 or window >= 256);
+            if (is_verify and p.chunks[k] == 1 and can_q8) {
+                if (qk) |qp| try attn.verifyQ8Qk(&e.launcher, pool, r, mq8, qp, ma.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, softmax_scale, s) else try attn.verifyQ8(&e.launcher, pool, r, mq8, ma.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, softmax_scale, s);
+            } else if (!is_verify and p.chunks[k] >= 1 and p.chunks[k] <= 4 and can_q8) {
+                if (qk) |qp| try attn.decodeQ8Qk(&e.launcher, pool, r, mq8, qp, softmax_scale, s) else try attn.decodeQ8(&e.launcher, pool, r, mq8, softmax_scale, s);
             } else {
                 if (is_verify) {
-                    try attn.verifyFor(&e.launcher, pool, r, ma.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, p.supers[k], p.max_group, softmax_scale, s);
-                } else try attn.decode(&e.launcher, pool, r, softmax_scale, s);
+                    if (qk) |qp| try attn.verifyForQk(&e.launcher, pool, r, qp, ma.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, p.supers[k], p.max_group, softmax_scale, s) else try attn.verifyFor(&e.launcher, pool, r, ma.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, p.supers[k], p.max_group, softmax_scale, s);
+                } else if (qk) |qp| try attn.decodeQk(&e.launcher, pool, r, qp, softmax_scale, s) else try attn.decode(&e.launcher, pool, r, softmax_scale, s);
                 try attn.mergeQ8For(&e.launcher, pool.cache, r, mq8, s);
             }
         }
@@ -380,22 +382,13 @@ pub const Engine = struct {
 
     fn graphKey(e: *const Engine, rows: usize) GraphKey {
         const vw: u8 = if (!e.round.verify) 0 else if (e.round.max_group <= 4) 4 else if (e.round.max_group <= 8) 8 else 16;
-        return .{
-            .rows = @intCast(rows),
-            .groups = @intCast(e.round.groups),
-            .verify_w = vw,
-            .chunks = .{ @intCast(e.round.chunks[0]), @intCast(e.round.chunks[1]) },
-            .supers = .{ @intCast(e.round.supers[0]), @intCast(e.round.supers[1]) },
-            .taps = e.taps != null,
-        };
+        return .{ .rows = @intCast(rows), .groups = @intCast(e.round.groups), .verify_w = vw, .chunks = .{ @intCast(e.round.chunks[0]), @intCast(e.round.chunks[1]) }, .supers = .{ @intCast(e.round.supers[0]), @intCast(e.round.supers[1]) }, .taps = e.taps != null, .fused_qk = e.round.distinct_seqs };
     }
 
     const Capture = struct {
         e: *Engine,
         rows: usize,
-        fn run(x: Capture) anyerror!void {
-            return x.e.forwardLayers(&.{}, x.rows, false, false);
-        }
+        fn run(x: Capture) anyerror!void { return x.e.forwardLayers(&.{}, x.rows, false, false); }
     };
 
     /// The 52 decoder layers + taps: graph-capturable when `!prompt` and no vision splice.
@@ -421,8 +414,10 @@ pub const Engine = struct {
         for (e.w.layers, 0..) |l, li| {
             try e.project(hq.xq, hq.xsc, &.{ l.q, l.k, l.v, l.gate }, &.{ d.q, d.k, d.v, d.g }, hidden, rows, .bf16);
             const inv = if (l.sliding) e.w.inv else 0;
-            try e.qkKv(li, inv, rows, prompt, if (use_wide) segments[0].slot else null);
-            try e.attend(li, segments, rows, prompt, use_wide);
+            const cache = e.kv.pool(li, use_wide).cache;
+            const qk: ?attn.QkParams = if (!prompt and !e.round.split and e.round.distinct_seqs and (cache == .bf16 or cache == .i8_wht)) .{ .k = d.k, .v = d.v, .inv = inv, .qk_scale = cfg.qk_scale_factor, .eps = cfg.rms_norm_eps } else null;
+            if (qk == null) try e.qkKv(li, inv, rows, prompt, if (use_wide) segments[0].slot else null);
+            try e.attend(li, segments, rows, prompt, use_wide, qk);
             try e.projectAdd(d.att, oq, hq, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, !prompt);
             const fused_pair = rows > 64;
             if (fused_pair) try e.launcher.nvfp4_fp8.goPairQ256(&e.driver, hq.xq, hq.xsc, rows, hidden, .{ l.mlp_gate.partFp8(d.act), l.mlp_up.partFp8(d.act) }, .{ .xq = mq.xq, .xsc = mq.xsc, .ticket = d.pair_ticket }, s.handle) else try e.project(hq.xq, hq.xsc, &.{ l.mlp_gate, l.mlp_up }, &.{ d.act, d.act }, hidden, rows, .swiglu);
@@ -529,12 +524,12 @@ pub const Engine = struct {
 /// Max rows whose 52-CTA fused post-add tail can stay co-resident on the device (1 always safe: no spin-wait).
 fn postQ8Limit(r: *const hip.Runtime, ctx: *const hip.Context, k: *const hip.nvfp4_fp8.Kernels) usize {
     const mp: i64 = ctx.attribute(.multiprocessor_count) catch return 1;
+    const grid = hip.nvfp4_fp8.post_q8_grid;
     var b16: c_int = 0;
-    if (r.api.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&b16, k.f16_b256_post_q8_fn.handle, 256, 0) != 0) return 1;
-    if (mp * b16 < hip.nvfp4_fp8.post_q8_grid) return 1;
+    if (r.api.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&b16, k.f16_b256_post_q8_fn.handle, 256, 0) != 0 or mp * b16 < grid) return 1;
     var b64: c_int = 0;
-    if (r.api.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&b64, k.f64_w128_16w_b256_post_q8_fn.handle, 512, 0) != 0) return 16;
-    return if (mp * b64 >= hip.nvfp4_fp8.post_q8_grid) hip.nvfp4_fp8.post_q8_max_m else 16;
+    if (r.api.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&b64, k.f64_w128_16w_b256_post_q8_fn.handle, 512, 0) != 0 or mp * b64 < grid) return 16;
+    return hip.nvfp4_fp8.post_q8_max_m;
 }
 
 /// The global KV cache format TF_MG_HIP_KV names (i8_wht when unset).
@@ -553,7 +548,7 @@ pub fn cacheAsked(gib: ?f64) !?usize {
     return @intFromFloat(g * (1 << 30));
 }
 
-const GraphKey = struct { rows: u16, groups: u16, verify_w: u8, chunks: [2]u16, supers: [2]u16, taps: bool };
+const GraphKey = struct { rows: u16, groups: u16, verify_w: u8, chunks: [2]u16, supers: [2]u16, taps: bool, fused_qk: bool };
 const Graphs = hip.graph_cache.Cache(GraphKey, void);
 
 fn hasSplice(segments: []const Segment) bool {

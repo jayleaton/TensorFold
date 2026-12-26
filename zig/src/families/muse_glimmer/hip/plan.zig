@@ -167,6 +167,7 @@ pub const Round = struct {
     groups: u32 = 0,
     max_group: u32 = attn.group_rows,
     verify: bool = false,
+    distinct_seqs: bool = false,
     chunks: [2]u32 = .{ 1, 1 },
     supers: [2]u32 = .{ 1, 1 },
     /// Past the partials: the rows run as `parts[0..subs]` (not graphed); each part's groups' first rows are its own.

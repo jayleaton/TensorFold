@@ -112,6 +112,14 @@ struct KvWriteArgs {
     int rows, pad;
 };
 
+struct QkParams {
+    const __bf16* k;   // [rows][256], KV head h at h * 128
+    const __bf16* v;   // [rows][256], KV head h at h * 128
+    const float* inv;  // RoPE inv_freq [64] (sliding layers) or nullptr (global NoPE)
+    float qk_scale;
+    float eps;
+};
+
 constexpr int kPrefillWaves = 8;  // rows a prefill block
 constexpr int kVerifyWaves = 16;  // rows a verify group at most
 
