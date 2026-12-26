@@ -178,7 +178,7 @@ pub const W4a4 = struct {
         for ([_]u64{ nq, nk, rope_cos, rope_sin, q_out, gate_out, kr, vr }) |v| a.add(v);
         for ([_]usize{ p0, ring_len, rows, h, hk, w.k }) |v| a.add(int(v));
         a.add(eps);
-        a.add(int(@min(rows_t, band)));
+        a.add(int(chooseBand(rows_t, band)));
         a.add(int(@intFromBool(q_fp8)));
         try goDep(q.gemm2_qkvg_sliding, s, .{ rows_t * (w.n / 128), 1, 1 }, threads2, smem2, &a, false);
     }
@@ -196,7 +196,7 @@ pub const W4a4 = struct {
         a.add(@as(i64, @intCast(page_bytes)));
         for ([_]usize{ p0, rows, h, hk, w.k }) |v| a.add(int(v));
         a.add(eps);
-        a.add(int(@min(rows_t, band)));
+        a.add(int(chooseBand(rows_t, band)));
         a.add(int(@intFromBool(q_fp8)));
         try goDep(q.gemm2_qkvg_full, s, .{ rows_t * (w.n / 128), 1, 1 }, threads2, smem2, &a, false);
     }
@@ -270,6 +270,13 @@ pub const W4a4 = struct {
         try goDep(q.gemm2_swiglu_amax, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, threads2, smem2, &a, false);
     }
 
+    /// Pick M-band height up to `target`, stepping down by 2 when `rows_t % target == 1` to avoid a 1-tile tail band.
+    fn chooseBand(rows_t: usize, target: usize) usize {
+        if (rows_t <= target) return rows_t;
+        if (target > 2 and rows_t % target == 1) return target - 2;
+        return target;
+    }
+
     /// gateUp2Rows quantized directly into two-term NVFP4 tiles (codes_out, scales_out) under static scale g_out.
     pub fn gateUp2RowsQ2(q: *const W4a4, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, codes_out: u64, scales_out: u64, g_out: f32, codes: u64, sf: u64, inv: u64, rows: usize) !void {
         const rows_t = (rows + bm - 1) / bm;
@@ -280,7 +287,7 @@ pub const W4a4 = struct {
         a.add(up.scale);
         for ([_]u64{ codes_out, scales_out }) |v| a.add(v);
         a.add(g_out);
-        for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, band) }) |v| a.add(int(v));
+        for ([_]usize{ rows, gate.n, gate.k, chooseBand(rows_t, 12) }) |v| a.add(int(v));
         try goDep(q.gemm2_swiglu_q2, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, threads2, smem2, &a, false);
     }
 
@@ -322,8 +329,8 @@ pub const W4a4 = struct {
         const rows_t = (rows + bm - 1) / bm;
         const grp: usize = @min(rows_t, if (w.k > 8192) @as(usize, 4) else 2);
         const max_k: usize = if (q.sm_count < 12) 1 else @min(@as(usize, 24), (2 * q.sm_count - 16) / grp + 1);
-        const k_early: usize = @min(max_k, if (w.k > 8192) @as(usize, 2) else 12);
-        const k_mid: usize = @min(max_k, if (w.k > 8192) @as(usize, 3) else 14);
+        const k_early: usize = @min(max_k, if (w.k > 8192) @as(usize, 3) else 10);
+        const k_mid: usize = @min(max_k, if (w.k > 8192) @as(usize, 4) else 12);
         const k_last: usize = @min(max_k, if (w.k > 8192) @as(usize, 20) else 24);
         var a: Args = .{};
         for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);

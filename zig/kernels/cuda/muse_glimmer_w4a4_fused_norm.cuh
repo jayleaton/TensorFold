@@ -33,13 +33,29 @@ __device__ __forceinline__ float inv_rms_reg(float part, int width, float eps, f
     return __shfl_sync(0xFFFFFFFFu, s, 0);
 }
 
-// Bit-exact tf_mg4_rms_add_rms_quant2 (y == nullptr): reg x + private SMEM r, 3-slot ring, CS stores, dead-o discard.
+__device__ __forceinline__ void load8w_ldg(const float* p, float (&w)[8]) {
+    const float4 a = __ldg(reinterpret_cast<const float4*>(p));
+    const float4 b = __ldg(reinterpret_cast<const float4*>(p + 4));
+    w[0] = a.x;
+    w[1] = a.y;
+    w[2] = a.z;
+    w[3] = a.w;
+    w[4] = b.x;
+    w[5] = b.y;
+    w[6] = b.z;
+    w[7] = b.w;
+}
+
+// Bit-exact tf_mg4_rms_add_rms_quant2 (y == nullptr): reg x + TMA/CS SMEM r, CS stores, dead-o discard.
+template <bool USE_TMA>
 __device__ __forceinline__ void norm_row_256_reg_pp(__nv_bfloat16* __restrict__ o, const float* __restrict__ wb,
                                                     float eps_b, const __nv_bfloat16* __restrict__ r,
                                                     const float* __restrict__ w, __nv_bfloat16* __restrict__ h,
                                                     int width, float eps, uint8_t* __restrict__ codes,
                                                     uint8_t* __restrict__ scales, float* __restrict__ inv, int row,
-                                                    int tid, float* smem_red, uint4* s_rp, bool can_discard) {
+                                                    int tid, float* smem_red, uint4* s_rp, bool can_discard,
+                                                    uint32_t mbar_cur, int phase_cur, uint32_t s_rp_nxt_addr,
+                                                    const __nv_bfloat16* r_nxt, uint32_t mbar_nxt, uint64_t r_pol) {
     constexpr int NT = 256, MOST = 4;
     const int chunks = width >> 3;
     const int nblks = width >> 4;
@@ -51,7 +67,9 @@ __device__ __forceinline__ void norm_row_256_reg_pp(__nv_bfloat16* __restrict__ 
         const int c = tid + j * NT;
         if (c < chunks) {
             xp[j] = ld_cs_u4(reinterpret_cast<const uint4*>(o + at) + c);
-            s_rp[c] = ld_cs_u4(reinterpret_cast<const uint4*>(r + at) + c);
+            if constexpr (!USE_TMA) {
+                s_rp[c] = ld_cs_u4(reinterpret_cast<const uint4*>(r + at) + c);
+            }
             float xf[8];
             tf_common::unpack8(xp[j], xf);
 #pragma unroll
@@ -60,6 +78,9 @@ __device__ __forceinline__ void norm_row_256_reg_pp(__nv_bfloat16* __restrict__ 
     }
     const float rb = inv_rms_reg(part, width, eps_b, smem_red, tid);
     if (can_discard && tid < (width >> 6)) tf_common::discard_l2_128(o + at + tid * 64);
+    if constexpr (USE_TMA) {
+        mbar_wait(mbar_cur, phase_cur);
+    }
     part = 0.f;
 #pragma unroll
     for (int j = 0; j < MOST; ++j) {
@@ -67,7 +88,7 @@ __device__ __forceinline__ void norm_row_256_reg_pp(__nv_bfloat16* __restrict__ 
         if (c < chunks) {
             float xf[8], bv[8], b[8];
             tf_common::unpack8(xp[j], xf);
-            load8w(wb + 8 * c, bv);
+            load8w_ldg(wb + 8 * c, bv);
 #pragma unroll
             for (int i = 0; i < 8; ++i) b[i] = __fmul_rn(__fmul_rn(xf[i], rb), bv[i]);
             const uint4 bp = tf_common::pack8(b);
@@ -86,6 +107,13 @@ __device__ __forceinline__ void norm_row_256_reg_pp(__nv_bfloat16* __restrict__ 
         }
     }
     const float inv_rms = inv_rms_reg(part, width, eps, smem_red + 8, tid);
+    if constexpr (USE_TMA) {
+        if (r_nxt != nullptr && tid == 0) {
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+            mbar_expect(mbar_nxt, width * 2);
+            bulk(s_rp_nxt_addr, r_nxt, width * 2, mbar_nxt, r_pol);
+        }
+    }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t amax_b2 = 0u;
 #pragma unroll
@@ -94,7 +122,7 @@ __device__ __forceinline__ void norm_row_256_reg_pp(__nv_bfloat16* __restrict__ 
         if (c < chunks) {
             float hv[8], wv[8];
             tf_common::unpack8(xp[j], hv);
-            load8w(w + 8 * c, wv);
+            load8w_ldg(w + 8 * c, wv);
 #pragma unroll
             for (int i = 0; i < 8; ++i) hv[i] = __fmul_rn(__fmul_rn(hv[i], inv_rms), wv[i]);
             const uint4 yp = tf_common::pack8(hv);
@@ -118,7 +146,7 @@ __device__ __forceinline__ void norm_row_256_reg_pp(__nv_bfloat16* __restrict__ 
         if (c < chunks) {
             float hv[8], wv[8];
             tf_common::unpack8(xp[j], hv);
-            load8w(w + 8 * c, wv);
+            load8w_ldg(w + 8 * c, wv);
 #pragma unroll
             for (int i = 0; i < 8; ++i) hv[i] = __fmul_rn(__fmul_rn(hv[i], inv_rms), wv[i]);
             const uint4 yp = tf_common::pack8(hv);
@@ -222,7 +250,7 @@ __device__ __forceinline__ void gemm_rms_add_rms_quant2(
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
             const int r_loc = i * 16 + g + hh * 8, row = m0 + r_loc;
-            const float iv = (row < M && inv) ? inv[row] : 1.0f;
+            const float iv = (row < M && inv) ? __ldg(inv + row) : 1.0f;
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
                 const int col2 = (G::template frag<BF16>(warp, j) % (NB * 8)) * 4 + t;
@@ -294,16 +322,47 @@ __device__ __forceinline__ void gemm_rms_add_rms_quant2(
     const int rank = s_rank[0];
     if (rank >= 0) {
         float* smem_red = reinterpret_cast<float*>(smem_raw + 128);
-        uint4* s_rp = reinterpret_cast<uint4*>(smem_raw + 256);
+        uint4* s_rp0 = reinterpret_cast<uint4*>(smem_raw + 256);
+        uint4* s_rp1 = reinterpret_cast<uint4*>(smem_raw + 256 + 16384);
         const int row_end = min(m0 + 128, M);
         const int per = (128 + K_use - 1) / K_use;
         const int r0 = m0 + rank * per;
         const int r1 = min(r0 + per, row_end);
         const bool can_discard = ((reinterpret_cast<uintptr_t>(o) & 127) == 0) && ((N & 63) == 0);
+        const bool tma_ok = ((reinterpret_cast<uintptr_t>(r) & 15) == 0) && ((N & 7) == 0) && (N <= 8192);
+        if (tma_ok && r0 < r1) {
+            const uint32_t base = shared_of(smem_raw);
+            const uint32_t mbar0 = base + 80;
+            const uint32_t mbar1 = base + 88;
+            const uint32_t a0 = base + 256;
+            const uint32_t a1 = base + 256 + 16384;
+            const uint64_t r_pol = tf_common::l2_evict_first_policy();
+            if (tid == 0) {
+                mbar_init(mbar0, 1);
+                mbar_init(mbar1, 1);
+                asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+                mbar_expect(mbar0, N * 2);
+                bulk(a0, r + static_cast<int64_t>(r0) * N, N * 2, mbar0, r_pol);
+            }
+            asm volatile("bar.sync 1, 256;\n" ::: "memory");
+            int buf = 0, p0 = 0, p1 = 0;
 #pragma unroll 1
-        for (int row = r0; row < r1; ++row) {
-            norm_row_256_reg_pp(o, wb, eps_b, r, w_next, h, N, eps_next, codes_out, scales_out, inv_out, row, tid,
-                                smem_red, s_rp, can_discard);
+            for (int row = r0; row < r1; ++row) {
+                const int nxt = buf ^ 1;
+                const __nv_bfloat16* r_nxt = (row + 1 < r1) ? (r + static_cast<int64_t>(row + 1) * N) : nullptr;
+                norm_row_256_reg_pp<true>(o, wb, eps_b, r, w_next, h, N, eps_next, codes_out, scales_out, inv_out, row,
+                                          tid, smem_red, buf ? s_rp1 : s_rp0, can_discard, buf ? mbar1 : mbar0,
+                                          buf ? p1 : p0, nxt ? a1 : a0, r_nxt, nxt ? mbar1 : mbar0, r_pol);
+                if (buf) p1 ^= 1;
+                else p0 ^= 1;
+                buf = nxt;
+            }
+        } else {
+#pragma unroll 1
+            for (int row = r0; row < r1; ++row) {
+                norm_row_256_reg_pp<false>(o, wb, eps_b, r, w_next, h, N, eps_next, codes_out, scales_out, inv_out, row,
+                                           tid, smem_red, s_rp0, can_discard, 0, 0, 0, nullptr, 0, 0);
+            }
         }
     }
     tf_common::pdl_launch();

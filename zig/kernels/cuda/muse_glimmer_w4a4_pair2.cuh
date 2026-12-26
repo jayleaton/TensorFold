@@ -252,6 +252,40 @@ __device__ __forceinline__ void gemm_pair2(const uint8_t* __restrict__ codes, co
 #endif
 }
 
+// 16-input block quantization using precomputed 128-entry SMEM LUT for mul and deq (bit-exact to block4f).
+template <bool RES>
+__device__ __forceinline__ uint32_t block4f_lut(float (&f)[16], float g, uint2& w, const float* __restrict__ s_mul,
+                                                const float* __restrict__ s_deq) {
+    float amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) amax = max_nan(amax, fabsf(f[j]));
+    const __nv_fp8_storage_t sf8_s = __nv_cvt_float_to_fp8(g * (amax * (1.0f / 6.0f)), __NV_SATFINITE, __NV_E4M3);
+    const uint32_t sf8 = static_cast<uint32_t>(sf8_s);
+    const float mul = s_mul[sf8 & 127u];
+    uint32_t c[2] = {0u, 0u};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        c[0] |= cvt_e2m1x2(f[2 * j] * mul, f[2 * j + 1] * mul) << (8 * j);
+        c[1] |= cvt_e2m1x2(f[8 + 2 * j] * mul, f[8 + 2 * j + 1] * mul) << (8 * j);
+    }
+    c[0] = clear_neg_zero(c[0]);
+    c[1] = clear_neg_zero(c[1]);
+    w = make_uint2(c[0], c[1]);
+    if constexpr (RES) {
+        const float deq = s_deq[sf8 & 127u];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 d0 = cvt_f32x2_e2m1x2((c[0] >> (8 * j)) & 0xffu);
+            const float2 d1 = cvt_f32x2_e2m1x2((c[1] >> (8 * j)) & 0xffu);
+            f[2 * j] = __fsub_rn(f[2 * j], __fmul_rn(d0.x, deq));
+            f[2 * j + 1] = __fsub_rn(f[2 * j + 1], __fmul_rn(d0.y, deq));
+            f[8 + 2 * j] = __fsub_rn(f[8 + 2 * j], __fmul_rn(d1.x, deq));
+            f[8 + 2 * j + 1] = __fsub_rn(f[8 + 2 * j + 1], __fmul_rn(d1.y, deq));
+        }
+    }
+    return sf8;
+}
+
 // SwiGLU epilogue quantized directly into Pair2 (rt, kg) two-term NVFP4 tiles (hi + lo) under static scale g_out.
 template <class G, bool B1 = false>
 __device__ __forceinline__ void gemm_swiglu_q2(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
@@ -283,6 +317,15 @@ __device__ __forceinline__ void gemm_swiglu_q2(const uint8_t* __restrict__ codes
     asm volatile("bar.sync 1, 256;\n" ::: "memory");
     extern __shared__ __align__(128) unsigned char smem_raw[];
     uint32_t (*s_bf16)[36] = reinterpret_cast<uint32_t (*)[36]>(smem_raw);
+    float* s_mul = reinterpret_cast<float*>(smem_raw + 20480);
+    float* s_deq = reinterpret_cast<float*>(smem_raw + 20992);
+    if (tid < 128) {
+        const float sf =
+            __half2float(__half(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(tid), __NV_E4M3)));
+        const float mul = (sf != 0.0f) ? __fdiv_rn(g_out, sf) : 0.0f;
+        s_mul[tid] = mul;
+        s_deq[tid] = (mul != 0.0f) ? __fdiv_rn(1.0f, mul) : 0.0f;
+    }
     const int col_base = (G::template frag<SWIGLU_Q2>(warp, 0) % (NB * 4)) * 4 + t;
 #pragma unroll
     for (int i = 0; i < MT; ++i) {
@@ -292,7 +335,7 @@ __device__ __forceinline__ void gemm_swiglu_q2(const uint8_t* __restrict__ codes
             const int row = m0 + r_loc;
             uint32_t out2 = 0u;
             if (row < M && n0 + col_base * 2 < N) {
-                const float iv = inv ? inv[row] : 1.0f;
+                const float iv = inv ? __ldg(inv + row) : 1.0f;
                 float v[2];
 #pragma unroll
                 for (int e = 0; e < 2; ++e) {
@@ -308,6 +351,8 @@ __device__ __forceinline__ void gemm_swiglu_q2(const uint8_t* __restrict__ codes
     }
     asm volatile("bar.sync 1, 256;\n" ::: "memory");
     const int rt = m0 >> 7, kg = n0 >> 6, kg_total = N >> 6;
+    const int rows_t = (M + BM - 1) >> 7;
+    const bool use_cs = (rt < rows_t - 4);
     const size_t tile_hi = (static_cast<size_t>(rt) * (2 * kg_total) + 2 * kg) * 128;
     const size_t tile_lo = tile_hi + 128;
 #pragma unroll
@@ -322,8 +367,8 @@ __device__ __forceinline__ void gemm_swiglu_q2(const uint8_t* __restrict__ codes
             const uint4* p4 = reinterpret_cast<const uint4*>(&s_bf16[r_loc][c * 8]);
             unpack8(p4[0], *reinterpret_cast<float (*)[8]>(f));
             unpack8(p4[1], *reinterpret_cast<float (*)[8]>(f + 8));
-            sf0 = block4f<true>(f, g_out, q0);
-            sf1 = block4f<false>(f, g_out, q1);
+            sf0 = block4f_lut<true>(f, g_out, q0, s_mul, s_deq);
+            sf1 = block4f_lut<false>(f, g_out, q1, s_mul, s_deq);
         }
         const size_t base_hi = tile_hi + r_loc;
         const size_t base_lo = tile_lo + r_loc;
@@ -337,11 +382,24 @@ __device__ __forceinline__ void gemm_swiglu_q2(const uint8_t* __restrict__ codes
         const uint32_t sf1_23 = __shfl_down_sync(0xffffffffu, sf1_01, 2);
         if ((c & 1) == 0) {
             const int ch = mma4::chunk<mma4::A4>(r_loc, c >> 1);
-            reinterpret_cast<uint4*>(codes_out + base_hi * 32)[ch] = make_uint4(q0.x, q0.y, q0px, q0py);
-            reinterpret_cast<uint4*>(codes_out + base_lo * 32)[ch] = make_uint4(q1.x, q1.y, q1px, q1py);
-            if (c == 0) {
-                *reinterpret_cast<uint32_t*>(scales_out + base_hi * 4) = sf0_01 | (sf0_23 << 16);
-                *reinterpret_cast<uint32_t*>(scales_out + base_lo * 4) = sf1_01 | (sf1_23 << 16);
+            const uint4 vhi = make_uint4(q0.x, q0.y, q0px, q0py);
+            const uint4 vlo = make_uint4(q1.x, q1.y, q1px, q1py);
+            const uint32_t shi = sf0_01 | (sf0_23 << 16);
+            const uint32_t slo = sf1_01 | (sf1_23 << 16);
+            if (use_cs) {
+                st_cs_u4(reinterpret_cast<uint4*>(codes_out + base_hi * 32) + ch, vhi);
+                st_cs_u4(reinterpret_cast<uint4*>(codes_out + base_lo * 32) + ch, vlo);
+                if (c == 0) {
+                    st_cs_u32(reinterpret_cast<uint32_t*>(scales_out + base_hi * 4), shi);
+                    st_cs_u32(reinterpret_cast<uint32_t*>(scales_out + base_lo * 4), slo);
+                }
+            } else {
+                reinterpret_cast<uint4*>(codes_out + base_hi * 32)[ch] = vhi;
+                reinterpret_cast<uint4*>(codes_out + base_lo * 32)[ch] = vlo;
+                if (c == 0) {
+                    *reinterpret_cast<uint32_t*>(scales_out + base_hi * 4) = shi;
+                    *reinterpret_cast<uint32_t*>(scales_out + base_lo * 4) = slo;
+                }
             }
         }
     }
