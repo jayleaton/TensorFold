@@ -27,6 +27,7 @@ pub const Down4 = enum(u32) { off, one, two };
 /// muse_glimmer_w4a4.cu: the prompt MLP as trained, NVFP4 rows x NVFP4 weights on the block-scaled FP4 mma.
 pub const W4a4 = struct {
     mod: cuda.Module,
+    silu_lut: cuda.DeviceBuffer,
     quant: Function, quant_row: Function, quant_row_amax: Function,
     gemm: Function, gemm_narrow: Function, gemm_swiglu: Function,
     gemm_p1: Function, gemm_p1_fsk: Function, gemm_p1_ks2: Function, gemm_p1_ks2_fsk: Function,
@@ -45,6 +46,7 @@ pub const W4a4 = struct {
     gemm2_swiglu_d64_q2_pers: Function, gemm2_swiglu_d64_q2_cl: Function,
     gemm2_swiglu_d96_q2: Function, gemm2_swiglu_d256: Function,
     gemm2_d16: Function, gemm2_d64: Function, gemm2_d64w: Function, gemm2_ks2_pers_cl: Function,
+    gemm2_d64_pers_sc: Function, gemm2_d64_pers_cl_sc: Function,
     gemm2_d128_n64_ks2: Function, gemm2_d96: Function, gemm2_d96_sc: Function, gemm2_sc: Function, gemm2_ks2: Function,
     gemm2_d192_n192: Function,
     gate_quant2_head128: Function,
@@ -96,11 +98,12 @@ pub const W4a4 = struct {
     pub const smem2_d64: u32 = shared2BM(64, 5, 1, 2);
     pub const smem2_d64_pers: u32 = shared2BM(64, 5, 2, 2);
     pub const smem2_d64_pers_cl: u32 = smem2_d64_pers + 16;
-    pub const smem2_d64_swi_q2: u32 = smem2_d64_pers_cl + 64 * 2 * 4 * 9;
+    pub const smem2_d64_swi_cl: u32 = smem2_d64_pers_cl + 64 * 2 * 4 * 9;
+    pub const smem2_d64_swi_q2: u32 = smem2_d64_swi_cl + 1024;
     pub const smem2_d64_fsk_cl: u32 = shared2BM(64, 4, 1, 2);
     pub const smem2_d96: u32 = shared2BM(96, 4, 2, 2);
     pub const smem2_d96_pers: u32 = smem2_d96 + 16;
-    pub const smem2_d96_swi: u32 = smem2_d96_pers + 96 * 2 * 4 * 9;
+    pub const smem2_d96_swi: u32 = smem2_d96_pers + 96 * 2 * 4 * 9 + 1024;
     pub const smem2_lm64_argmax: u32 = 95216;
     pub const smem2_lm96_argmax: u32 = 96672;
     pub const smem2_lm128_argmax: u32 = 88912;
@@ -128,8 +131,17 @@ pub const W4a4 = struct {
     pub fn loadImage(d: *const cuda.Driver, image: []const u8) !W4a4 {
         var mod = try cuda.Module.load(d, image);
         errdefer mod.unload();
+        var silu_lut = try cuda.DeviceBuffer.alloc(d, 65536 * 4);
+        errdefer silu_lut.free();
+        const init_silu = try mod.function("tf_mg4_init_silu_lut");
+        var ia: Args = .{};
+        ia.add(silu_lut.ptr);
+        const init_s = Stream.borrowed(d, null);
+        try go(init_silu, init_s, .{ 256, 1, 1 }, 256, 0, &ia);
+        try init_s.synchronize();
         const q: W4a4 = .{
             .mod = mod,
+            .silu_lut = silu_lut,
             .quant = try mod.function("tf_mg4_quant"), .quant_row = try mod.function("tf_mg4_quant_row"),
             .quant_row_amax = try mod.function("tf_mg4_quant_row_amax"), .gemm = try mod.function("tf_mg4_gemm"),
             .gemm_narrow = try mod.function("tf_mg4_gemm_narrow"), .gemm_swiglu = try mod.function("tf_mg4_gemm_swiglu"),
@@ -161,6 +173,7 @@ pub const W4a4 = struct {
             .gemm2_swiglu_d96_q2 = try mod.function("tf_mg4_gemm2_swiglu_d96_q2"), .gemm2_swiglu_d256 = try mod.function("tf_mg4_gemm2_swiglu_d256"),
             .gemm2_d16 = try mod.function("tf_mg4_gemm2_d16"), .gemm2_d64 = try mod.function("tf_mg4_gemm2_d64"),
             .gemm2_d64w = try mod.function("tf_mg4_gemm2_d64w"), .gemm2_ks2_pers_cl = try mod.function("tf_mg4_gemm2_ks2_pers_cl"),
+            .gemm2_d64_pers_sc = try mod.function("tf_mg4_gemm2_d64_pers_sc"), .gemm2_d64_pers_cl_sc = try mod.function("tf_mg4_gemm2_d64_pers_cl_sc"),
             .gemm2_d128_n64_ks2 = try mod.function("tf_mg4_gemm2_d128_n64_ks2"),
             .gemm2_d96 = try mod.function("tf_mg4_gemm2_d96"), .gemm2_d96_sc = try mod.function("tf_mg4_gemm2_d96_sc"),
             .gemm2_sc = try mod.function("tf_mg4_gemm2_sc"), .gemm2_ks2 = try mod.function("tf_mg4_gemm2_ks2"),
@@ -196,9 +209,9 @@ pub const W4a4 = struct {
             .{ q.gemm2_swiglu_d16, smem2_d16 }, .{ q.gemm2_swiglu_d16_q2, smem2_d16 },
             .{ q.gemm2_swiglu_d64, smem2_d64 }, .{ q.gemm2_swiglu_d64_amax, smem2_d64 },
             .{ q.gemm2_swiglu_d64_q2, smem2_d64 }, .{ q.gemm2_swiglu_d64_q2_pers, smem2_d64_swi_q2 },
-            .{ q.gemm2_swiglu_d64_q2_cl, smem2_d64_swi_q2 }, .{ q.gemm2_swiglu_d96_q2, smem2_d96_swi }, .{ q.gemm2_swiglu_d256, smem2_d256 },
+            .{ q.gemm2_swiglu_d64_q2_cl, smem2_d64_swi_cl }, .{ q.gemm2_swiglu_d96_q2, smem2_d96_swi }, .{ q.gemm2_swiglu_d256, smem2_d256 },
             .{ q.gemm2_d16, smem2_d16n }, .{ q.gemm2_d64, smem2_d64n }, .{ q.gemm2_d64w, smem2_d64 },
-            .{ q.gemm2_ks2_pers_cl, smem2_ks2_pers },
+            .{ q.gemm2_ks2_pers_cl, smem2_ks2_pers }, .{ q.gemm2_d64_pers_sc, smem2_d64_pers_cl }, .{ q.gemm2_d64_pers_cl_sc, smem2_d64_pers_cl },
             .{ q.gemm2_d128_n64_ks2, smem2_d128_n64_ks2 }, .{ q.gemm2_d96, smem2_d96_pers },
             .{ q.gemm2_d96_sc, smem2_d96 }, .{ q.gemm2_sc, smem2 }, .{ q.gemm2_ks2, smem2_ks2 },
             .{ q.gemm2_d192_n192, smem2_d192_n192 }, .{ q.gemm2_head128_s3, smem2_h64s3 }, .{ q.gemm2_head128_s4, smem2_h64s4 },
@@ -212,6 +225,11 @@ pub const W4a4 = struct {
             .{ q.gemm2_argmax_sc_p2_cl, smem2_lm128_argmax },
         }) |entry| try entry[0].allowDynamicShared(entry[1]);
         return q;
+    }
+
+    pub fn unload(q: *W4a4) void {
+        q.silu_lut.free();
+        q.mod.unload();
     }
 
     /// Whether the MLP weights take this path: NVFP4 with input scales, 128-input stages, 128-feature tiles.
@@ -409,13 +427,15 @@ pub const W4a4 = struct {
         if (rows > 16 and rows <= 64 and k128) {
             const n_chunks: usize = @min(n_tiles, 48);
             for ([_]usize{ rows, gate.n, gate.k, n_chunks }) |v| a.add(int(v));
+            a.add(q.silu_lut.ptr);
             try goDep(q.gemm2_swiglu_d64_q2_pers, s, .{ n_chunks, 1, 1 }, threads2, smem2_d64_swi_q2, &a, true);
             return;
         } else if (rows > 64 and rows <= 192 and k128) {
             const n_chunks: usize = @min(n_tiles, 24);
             for ([_]usize{ rows, gate.n, gate.k, n_chunks }) |v| a.add(int(v));
+            a.add(q.silu_lut.ptr);
             const f = if (rows <= 128) q.gemm2_swiglu_d64_q2_cl else q.gemm2_swiglu_d96_q2;
-            const sm: u32 = if (rows <= 128) smem2_d64_swi_q2 else smem2_d96_swi;
+            const sm: u32 = if (rows <= 128) smem2_d64_swi_cl else smem2_d96_swi;
             try goCl2(f, s, 2 * n_chunks, threads2, sm, &a, true);
             return;
         }

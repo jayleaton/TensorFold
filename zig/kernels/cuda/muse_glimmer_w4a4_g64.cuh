@@ -32,8 +32,10 @@ constexpr int G64_PERS_SMEM = Geo64SwiKs2::SMEM + 16;
 constexpr int SWI64_REG_Q_OFF = G64_PERS_SMEM;
 constexpr int SWI64_REG_SF_OFF = SWI64_REG_Q_OFF + 64 * 2 * 4 * 8;
 constexpr int SWI64_REG_SMEM = SWI64_REG_SF_OFF + 64 * 2 * 4;
-static_assert(Geo64SwiKs2::SMEM == 92240 && G64_PERS_SMEM == 92256 && SWI64_REG_SMEM == 96864);
-static_assert(SWI64_REG_SMEM <= 101376);
+constexpr int SWI64_LUT_OFF = SWI64_REG_SMEM;
+constexpr int SWI64_LUT_SMEM = SWI64_LUT_OFF + static_cast<int>(sizeof(E4m3Lut));
+static_assert(Geo64SwiKs2::SMEM == 92240 && G64_PERS_SMEM == 92256 && SWI64_REG_SMEM == 96864 && SWI64_LUT_SMEM == 97888);
+static_assert(SWI64_LUT_SMEM <= 101376);
 
 #if TF_QMM_FRAG
 using Geo64OutKs1 = Geo<64, 128, 2, 4, 4, 1, 2, false, false, false>;
@@ -168,7 +170,7 @@ __device__ __forceinline__ void geo64_pers_kloop(const Geo64SwiKs2::Stage* st, i
     }
 }
 
-// Persistent Geo64SwiKs2 SwiGLU + 2-term NVFP4 quant via in-register warp shuffles (optional 2-CTA cluster lock).
+// Persistent Geo64SwiKs2 SwiGLU + 2-term NVFP4 quant (E4m3Lut + BF16 SiLU LUT when !CL, direct when CL).
 template <bool B1 = false, bool CL = false>
 __device__ __forceinline__ void gemm2_swiglu_d64_q2_pers(const uint8_t* __restrict__ codes,
                                                          const uint8_t* __restrict__ xs, const float* __restrict__ inv,
@@ -177,7 +179,7 @@ __device__ __forceinline__ void gemm2_swiglu_d64_q2_pers(const uint8_t* __restri
                                                          const uint8_t* __restrict__ ws2, float alpha2, float g_out,
                                                          uint8_t* __restrict__ codes_out,
                                                          uint8_t* __restrict__ scales_out, int M, int N, int K,
-                                                         int n_chunks) {
+                                                         int n_chunks, const float* __restrict__ silu_lut) {
     using G = Geo64SwiKs2;
     constexpr int BM = G::BM, STAGES = G::STAGES, MT = G::MT, NT = G::NT, WM = G::WM, WN = G::WN;
     extern __shared__ __align__(128) unsigned char smem_raw[];
@@ -192,6 +194,7 @@ __device__ __forceinline__ void gemm2_swiglu_d64_q2_pers(const uint8_t* __restri
     const int tile_beg = (chunk * n_tiles) / n_chunks, tile_end = ((chunk + 1) * n_tiles) / n_chunks;
     const uint32_t base = shared_of(smem_raw), full = base + G::BAR, empty = full + STAGES * 8;
     const uint32_t peer = empty + STAGES * 8;
+    E4m3Lut* e4_lut = reinterpret_cast<E4m3Lut*>(smem_raw + SWI64_LUT_OFF);
     if (tid == 0) {
 #pragma unroll
         for (int s = 0; s < STAGES; ++s) {
@@ -201,6 +204,7 @@ __device__ __forceinline__ void gemm2_swiglu_d64_q2_pers(const uint8_t* __restri
         if constexpr (CL) mbar_init(peer, 1);
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     }
+    if constexpr (!CL) init_e4m3_lut(e4_lut, g_out, tid);
     if constexpr (CL)
         cluster_sync();
     else
@@ -217,7 +221,7 @@ __device__ __forceinline__ void gemm2_swiglu_d64_q2_pers(const uint8_t* __restri
         const int tidx = tile_id - tile_beg;
         float acc[MT][NT][4];
         geo64_pers_kloop<SWIGLU, B1>(st, tidx * nsteps, nsteps, full, empty, acc);
-        if (tidx > 0) asm volatile("bar.sync 1, 256;\n" ::: "memory");
+        if (tidx > 0 && nsteps <= STAGES) asm volatile("bar.sync 1, 256;\n" ::: "memory");
         const int n0 = tile_id * 64;
 #pragma unroll
         for (int i = 0; i < MT; ++i)
@@ -231,24 +235,41 @@ __device__ __forceinline__ void gemm2_swiglu_d64_q2_pers(const uint8_t* __restri
                     for (int j = 0; j < 2; ++j)
 #pragma unroll
                         for (int e = 0; e < 2; ++e) {
-                            const float gt = __bfloat162float(__float2bfloat16_rn(acc[i][j][2 * h + e] * alpha * iv));
+                            const __nv_bfloat16 bf_gt = __float2bfloat16_rn(acc[i][j][2 * h + e] * alpha * iv);
                             const float u =
                                 __bfloat162float(__float2bfloat16_rn(acc[i][j + 2][2 * h + e] * alpha2 * iv));
-                            f[2 * j + e] = __bfloat162float(
-                                __float2bfloat16_rn(__fmul_rn(__fmul_rn(gt, tf_common::sigmoid_rn(gt)), u)));
+                            float silu;
+                            if constexpr (!CL) {
+                                silu = __ldg(silu_lut + __bfloat16_as_ushort(bf_gt));
+                            } else {
+                                const float gt = __bfloat162float(bf_gt);
+                                silu = __fmul_rn(gt, tf_common::sigmoid_rn(gt));
+                            }
+                            f[2 * j + e] = __bfloat162float(__float2bfloat16_rn(__fmul_rn(silu, u)));
                         }
                 }
                 float amax = max_nan(max_nan(fabsf(f[0]), fabsf(f[1])), max_nan(fabsf(f[2]), fabsf(f[3])));
                 amax = max_nan(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
                 amax = max_nan(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-                const nvfp4q::Scale sc0 = nvfp4q::block_scale(amax, g_out);
-                const uint32_t h0 = clear_neg_zero(cvt_e2m1x2(f[0] * sc0.mul, f[1] * sc0.mul));
-                const uint32_t h1 = clear_neg_zero(cvt_e2m1x2(f[2] * sc0.mul, f[3] * sc0.mul));
+                uint32_t sf0;
+                float m0_s, deq;
+                if constexpr (!CL) {
+                    sf0 = static_cast<uint32_t>(
+                        __nv_cvt_float_to_fp8(g_out * (amax * (1.0f / 6.0f)), __NV_SATFINITE, __NV_E4M3));
+                    m0_s = e4_lut->mul[sf0 & 127u];
+                    deq = e4_lut->deq[sf0 & 127u];
+                } else {
+                    const nvfp4q::Scale sc0 = nvfp4q::block_scale(amax, g_out);
+                    sf0 = sc0.sf8;
+                    m0_s = sc0.mul;
+                    deq = m0_s != 0.0f ? __fdiv_rn(1.0f, m0_s) : 0.0f;
+                }
+                const uint32_t h0 = clear_neg_zero(cvt_e2m1x2(f[0] * m0_s, f[1] * m0_s));
+                const uint32_t h1 = clear_neg_zero(cvt_e2m1x2(f[2] * m0_s, f[3] * m0_s));
                 uint32_t hx = h0 | (__shfl_xor_sync(0xffffffffu, h0, 1) << 8);
                 hx |= (__shfl_xor_sync(0xffffffffu, hx, 2) << 16);
                 uint32_t hy = h1 | (__shfl_xor_sync(0xffffffffu, h1, 1) << 8);
                 hy |= (__shfl_xor_sync(0xffffffffu, hy, 2) << 16);
-                const float deq = sc0.mul != 0.0f ? __fdiv_rn(1.0f, sc0.mul) : 0.0f;
                 const float2 d0 = cvt_e2m1x2_f32(h0), d1 = cvt_e2m1x2_f32(h1);
                 f[0] = __fsub_rn(f[0], __fmul_rn(d0.x, deq));
                 f[1] = __fsub_rn(f[1], __fmul_rn(d0.y, deq));
@@ -257,9 +278,19 @@ __device__ __forceinline__ void gemm2_swiglu_d64_q2_pers(const uint8_t* __restri
                 float rmax = max_nan(max_nan(fabsf(f[0]), fabsf(f[1])), max_nan(fabsf(f[2]), fabsf(f[3])));
                 rmax = max_nan(rmax, __shfl_xor_sync(0xffffffffu, rmax, 1));
                 rmax = max_nan(rmax, __shfl_xor_sync(0xffffffffu, rmax, 2));
-                const nvfp4q::Scale sc1 = nvfp4q::block_scale(rmax, g_out);
-                const uint32_t l0 = clear_neg_zero(cvt_e2m1x2(f[0] * sc1.mul, f[1] * sc1.mul));
-                const uint32_t l1 = clear_neg_zero(cvt_e2m1x2(f[2] * sc1.mul, f[3] * sc1.mul));
+                uint32_t sf1;
+                float m1_s;
+                if constexpr (!CL) {
+                    sf1 = static_cast<uint32_t>(
+                        __nv_cvt_float_to_fp8(g_out * (rmax * (1.0f / 6.0f)), __NV_SATFINITE, __NV_E4M3));
+                    m1_s = e4_lut->mul[sf1 & 127u];
+                } else {
+                    const nvfp4q::Scale sc1 = nvfp4q::block_scale(rmax, g_out);
+                    sf1 = sc1.sf8;
+                    m1_s = sc1.mul;
+                }
+                const uint32_t l0 = clear_neg_zero(cvt_e2m1x2(f[0] * m1_s, f[1] * m1_s));
+                const uint32_t l1 = clear_neg_zero(cvt_e2m1x2(f[2] * m1_s, f[3] * m1_s));
                 uint32_t lx = l0 | (__shfl_xor_sync(0xffffffffu, l0, 1) << 8);
                 lx |= (__shfl_xor_sync(0xffffffffu, lx, 2) << 16);
                 uint32_t ly = l1 | (__shfl_xor_sync(0xffffffffu, l1, 1) << 8);
@@ -267,8 +298,8 @@ __device__ __forceinline__ void gemm2_swiglu_d64_q2_pers(const uint8_t* __restri
                 if (t == 0) {
                     s_q[r_loc][0][wn] = make_uint2(hx, hy);
                     s_q[r_loc][1][wn] = make_uint2(lx, ly);
-                    s_sf[r_loc][0][wn] = static_cast<uint8_t>(sc0.sf8);
-                    s_sf[r_loc][1][wn] = static_cast<uint8_t>(sc1.sf8);
+                    s_sf[r_loc][0][wn] = static_cast<uint8_t>(sf0);
+                    s_sf[r_loc][1][wn] = static_cast<uint8_t>(sf1);
                 }
             }
         asm volatile("bar.sync 1, 256;\n" ::: "memory");
@@ -354,6 +385,70 @@ __device__ __forceinline__ void gemm2_d64_fsk_cl(const uint8_t* __restrict__ cod
                     if (col >= N) continue;
                     *reinterpret_cast<float2*>(dst_base + static_cast<size_t>(row) * split_w + (col - z_col)) =
                         make_float2(acc[i][j][2 * h], acc[i][j][2 * h + 1]);
+                }
+            }
+    }
+    tf_common::pdl_launch();
+}
+
+// Persistent Geo64SwiKs2 two-term BF16 GEMM + softcap(cap) (optional 2-CTA cluster lock for 65..128 rows); bit-exact.
+template <bool B1 = false, bool CL = false>
+__device__ __forceinline__ void gemm2_d64_pers_sc(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                                  const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                                  const uint8_t* __restrict__ ws, float alpha, float cap,
+                                                  __nv_bfloat16* __restrict__ out, int M, int N, int K, int n_chunks) {
+    using G = Geo64SwiKs2;
+    constexpr int BM = G::BM, BN = G::BN, STAGES = G::STAGES, MT = G::MT, NT = G::NT, WM = G::WM, WN = G::WN;
+    extern __shared__ __align__(128) unsigned char smem_raw[];
+    G::Stage* st = reinterpret_cast<G::Stage*>(smem_raw);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+    const int wm = warp / WN, wn = warp % WN, nsteps = K / 128;
+    const int rows_t = (M + BM - 1) / BM, rt_pairs = (rows_t + 1) >> 1;
+    const int cl_id = blockIdx.x >> 1, rank = blockIdx.x & 1;
+    const int rt = CL ? (cl_id % rt_pairs) * 2 + rank : blockIdx.x % rows_t;
+    const int chunk = CL ? cl_id / rt_pairs : blockIdx.x / rows_t;
+    const int m0 = rt * BM, n_tiles = (N + BN - 1) / BN;
+    const int tile_beg = (chunk * n_tiles) / n_chunks, tile_end = ((chunk + 1) * n_tiles) / n_chunks;
+    const uint32_t base = shared_of(smem_raw), full = base + G::BAR, empty = full + STAGES * 8;
+    const uint32_t peer = empty + STAGES * 8;
+    if (tid == 0) {
+#pragma unroll
+        for (int s = 0; s < STAGES; ++s) {
+            mbar_init(full + s * 8, 1);
+            mbar_init(empty + s * 8, G::WARPS);
+        }
+        if constexpr (CL) mbar_init(peer, 1);
+        asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+    }
+    if constexpr (CL)
+        cluster_sync();
+    else
+        __syncthreads();
+    tf_common::pdl_wait();
+    if (warp == G::WARPS) {
+        geo64_pers_producer<BF16, CL>(Operands{codes, xs, w, ws, nullptr, nullptr, M, N, K}, m0, rank, tile_beg,
+                                      tile_end, base, full, empty, peer);
+        return;
+    }
+    for (int tile_id = tile_beg; tile_id < tile_end; ++tile_id) {
+        float acc[MT][NT][4];
+        geo64_pers_kloop<BF16, B1>(st, (tile_id - tile_beg) * nsteps, nsteps, full, empty, acc);
+        const int n0 = tile_id * BN;
+#pragma unroll
+        for (int i = 0; i < MT; ++i)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int row = m0 + wm * (BM / WM) + i * 16 + g + h * 8;
+                if (row >= M) continue;
+                const float iv = inv ? inv[row] : 1.0f;
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    const int col = n0 + G::template frag<BF16>(wn, j) * 8 + t * 2;
+                    if (col >= N) continue;
+                    const float v0 = softcap_bf16(bf16_rn(acc[i][j][2 * h] * alpha * iv), cap);
+                    const float v1 = softcap_bf16(bf16_rn(acc[i][j][2 * h + 1] * alpha * iv), cap);
+                    *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(row) * N + col) =
+                        __floats2bfloat162_rn(v0, v1);
                 }
             }
     }

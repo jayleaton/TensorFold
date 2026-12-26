@@ -5,6 +5,21 @@
 
 namespace tf_mg4 {
 
+// 128-entry UE4M3 scale LUT (1024 B in SMEM): bit-exact to nvfp4q::block_scale + deq with zero fdiv in hot loops.
+struct E4m3Lut {
+    float mul[128];
+    float deq[128];
+};
+
+__device__ __forceinline__ void init_e4m3_lut(E4m3Lut* lut, float g, int tid) {
+    if (tid < 128) {
+        const float sf = __half2float(__half(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(tid), __NV_E4M3)));
+        const float m = sf != 0.0f ? __fdiv_rn(g, sf) : 0.0f;
+        lut->mul[tid] = m;
+        lut->deq[tid] = m != 0.0f ? __fdiv_rn(1.0f, m) : 0.0f;
+    }
+}
+
 // Coalesced 16B code + 4B scale store across 4 consecutive lanes (c = blk & 3); uniform across warp.
 __device__ __forceinline__ void put_coal(uint8_t* codes, uint8_t* scales, int row, int blk_group, int c, int kg,
                                          uint2 q, uint32_t sf, bool active) {
