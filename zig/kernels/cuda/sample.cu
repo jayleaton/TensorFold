@@ -213,18 +213,33 @@ __device__ Top top_keys(const RowT& r, unsigned want, Shared& s) {
 template <typename RowT>
 __device__ unsigned first_block(const RowT& r, float m, float top_p, float near, unsigned kw, float& z, Shared& s) {
     const unsigned t = r.t;
+    if (t == 0) s.fill[0] = 0u;
+    __syncthreads();
     float ls = 0.0f, lnear[3] = {0.0f, 0.0f, 0.0f};
     unsigned near_count[3] = {0u, 0u, 0u};
+    const float thr0 = m - near, thr1 = m - near * 0.5f, thr2 = m - near * 0.25f;
     for (unsigned i = t; i < r.V; i += TG) {
         const float v = r.v(i);
         const float e = expf(v - m);
         ls += e;
-#pragma unroll
-        for (int w = 0; w < 3; w++) {
-            if (v >= m - near / static_cast<float>(1 << w)) {
-                lnear[w] += e;
-                near_count[w]++;
+        if (v >= thr0) {
+            lnear[0] += e;
+            near_count[0]++;
+            if (s.fill[0] < C) {
+                const unsigned slot = atomicAdd(&s.fill[0], 1u);
+                if (slot < C) {
+                    s.ck[slot] = key(v);
+                    s.ci[slot] = i;
+                }
             }
+        }
+        if (v >= thr1) {
+            lnear[1] += e;
+            near_count[1]++;
+        }
+        if (v >= thr2) {
+            lnear[2] += e;
+            near_count[2]++;
         }
     }
     z = group_sum(ls, r, s);
@@ -256,48 +271,58 @@ __device__ unsigned first_block(const RowT& r, float m, float top_p, float near,
             n_near = count;
         }
     }
-    const float floor_v = window < 0 ? INFINITY : m - near / static_cast<float>(1 << window);
     unsigned n_cand = 0u;
     unsigned sort_n = C;
-    s.ck[t] = 0u;
-    s.ci[t] = 0xFFFFFFFFu;
-    __syncthreads();
-    if (window >= 0) {
-        unsigned at = offset;
-        for (unsigned i = t; i < r.V; i += TG) {
-            const float v = r.v(i);
-            if (v >= floor_v) {
-                s.ck[at] = key(v);
-                s.ci[at] = i;
-                at++;
-            }
+    if (window == 0) {
+        if (t >= n_near) {
+            s.ck[t] = 0u;
+            s.ci[t] = 0xFFFFFFFFu;
         }
         n_cand = n_near;
         sort_n = 32u;
         while (sort_n < n_near) sort_n <<= 1;
     } else {
-        const unsigned want = (kw == 0u || kw > C) ? C : kw; // pick() only reads the first top_k candidates
-        const Top top = top_keys(r, want, s);
-        if (t == 0) {
-            s.fill[0] = 0u;
-            s.fill[1] = 0u;
-        }
+        const float floor_v = window < 0 ? INFINITY : m - near / static_cast<float>(1 << window);
+        s.ck[t] = 0u;
+        s.ci[t] = 0xFFFFFFFFu;
         __syncthreads();
-        for (unsigned i = t; i < r.V; i += TG) {
-            const unsigned k = key(r.v(i));
-            if (k > top.key) {
-                const unsigned at = atomicAdd(&s.fill[0], 1u);
-                s.ck[at] = k;
-                s.ci[at] = i;
-            } else if (k == top.key && i <= top.idcut) {
-                const unsigned at = top.above + atomicAdd(&s.fill[1], 1u);
-                s.ck[at] = k;
-                s.ci[at] = i;
+        if (window > 0) {
+            unsigned at = offset;
+            for (unsigned i = t; i < r.V; i += TG) {
+                const float v = r.v(i);
+                if (v >= floor_v) {
+                    s.ck[at] = key(v);
+                    s.ci[at] = i;
+                    at++;
+                }
             }
+            n_cand = n_near;
+            sort_n = 32u;
+            while (sort_n < n_near) sort_n <<= 1;
+        } else {
+            const unsigned want = (kw == 0u || kw > C) ? C : kw; // pick() only reads the first top_k candidates
+            const Top top = top_keys(r, want, s);
+            if (t == 0) {
+                s.fill[0] = 0u;
+                s.fill[1] = 0u;
+            }
+            __syncthreads();
+            for (unsigned i = t; i < r.V; i += TG) {
+                const unsigned k = key(r.v(i));
+                if (k > top.key) {
+                    const unsigned at = atomicAdd(&s.fill[0], 1u);
+                    s.ck[at] = k;
+                    s.ci[at] = i;
+                } else if (k == top.key && i <= top.idcut) {
+                    const unsigned at = top.above + atomicAdd(&s.fill[1], 1u);
+                    s.ck[at] = k;
+                    s.ci[at] = i;
+                }
+            }
+            sort_n = 32u;
+            while (sort_n < want) sort_n <<= 1;
+            n_cand = top.above + top.need;
         }
-        sort_n = 32u;
-        while (sort_n < want) sort_n <<= 1;
-        n_cand = top.above + top.need;
     }
     __syncthreads();
     for (unsigned k = 2; k <= sort_n; k <<= 1) {
@@ -393,7 +418,12 @@ __device__ void gpu_sample(const __nv_bfloat16* L, unsigned V, const Rule& rl, u
                            unsigned* TOK, float* PROB, Shared& s) {
     const unsigned t = threadIdx.x, lane = t & 31u, sg = t >> 5;
     const Row r{L, V, rl.inv_t, t, lane, sg};
-    const float m = row_max(r, s);
+    float m = 0.0f;
+    if (rl.top_k != 0u && topk_fast(r, rl.top_k, m, s)) {
+        pick<MAP>(rl, m, 0.0f, rl.top_k, position, IDS, TOK, PROB, s);
+        return;
+    }
+    m = row_max(r, s);
     float z = 0.0f;
     const unsigned n_cand = first_block(r, m, rl.top_p, rl.near, rl.top_k, z, s);
     pick<MAP>(rl, m, z, n_cand, position, IDS, TOK, PROB, s);
@@ -403,11 +433,11 @@ __device__ void gpu_sample(const __nv_bfloat16* L, unsigned V, const Rule& rl, u
 template <bool MAP, typename RowT>
 __device__ void race(const RowT& r, float lo, Mark top, Mark cut, unsigned long long seed, unsigned position, const long long* IDS,
                      unsigned* TOK, Shared& s) {
-    float bs = -INFINITY;
+    float bs = -INFINITY, bcut = -INFINITY;
     unsigned bk = 0u, bi = 0xFFFFFFFFu;
     for (unsigned i = r.t; i < r.V; i += TG) {
         const float v = r.v(i);
-        if (!(v >= lo)) continue;
+        if (!(v >= lo) || v + 17.0f < bcut) continue;
         const unsigned k = key(v);
         if (!at_or_before(k, i, top) || !at_or_before(k, i, cut)) continue;
         const float score = v - logf(-logf(race_uniform(seed, position, MAP ? static_cast<unsigned>(IDS[i]) : i)));
@@ -415,37 +445,10 @@ __device__ void race(const RowT& r, float lo, Mark top, Mark cut, unsigned long 
             bs = score;
             bk = k;
             bi = i;
+            bcut = fmaxf(bcut, bs);
         }
     }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        const float os = __shfl_xor_sync(FULL, bs, off);
-        const unsigned ok = __shfl_xor_sync(FULL, bk, off), oi = __shfl_xor_sync(FULL, bi, off);
-        if (beats(os, ok, oi, bs, bk, bi)) {
-            bs = os;
-            bk = ok;
-            bi = oi;
-        }
-    }
-    __syncthreads();
-    if (r.lane == 0) {
-        s.fsh[r.sg] = bs;
-        s.ush[r.sg] = bk;
-        s.ush2[r.sg] = bi;
-    }
-    __syncthreads();
-    if (r.t == 0) {
-        for (unsigned g = 0; g < NSG; g++) {
-            if (beats(s.fsh[g], s.ush[g], s.ush2[g], bs, bk, bi)) {
-                bs = s.fsh[g];
-                bk = s.ush[g];
-                bi = s.ush2[g];
-            }
-        }
-        const unsigned pick = min(bi, r.V - 1u);
-        *TOK = MAP ? static_cast<unsigned>(IDS[pick]) : pick;
-        s.st[3] = bk;
-    }
+    race_finish<MAP>(r.V, bs, bk, bi, IDS, TOK, s);
 }
 
 // Full-row filters precede the keyed race; PROB reports the selected probability.
@@ -455,16 +458,23 @@ __device__ void sample_full(const __nv_bfloat16* L, unsigned V, const Rule& rl, 
     const unsigned t = threadIdx.x, lane = t & 31u, sg = t >> 5;
     const Row r{L, V, rl.inv_t, t, lane, sg};
     const unsigned kc = rl.top_k;
+    const bool whole = kc == 0u || kc >= V;
+    const bool has_p = rl.top_p > 0.0f && rl.top_p < 1.0f;
+    if (whole && !has_p && rl.min_log <= -INFINITY && !PROB) {
+        race_fast<MAP>(r, rl.seed, position, IDS, TOK, s);
+        return;
+    }
     const float m = row_max(r, s);
     const float lo = fmaxf(m + rl.min_log, m - NEVER);
-    const bool whole = kc == 0u || kc >= V;
     Mark top = end_mark();
     if (!whole) {
         const Top u = top_keys(r, kc, s);
         top = Mark{u.key, u.idcut};
     }
-    const Mark cut = (rl.top_p > 0.0f && rl.top_p < 1.0f) ? nucleus(r, m, lo, rl.top_p, rl.near, kc, whole, top, s) : end_mark();
-    race<MAP>(r, lo, top, cut, rl.seed, position, IDS, TOK, s);
+    unsigned kept = 0u;
+    const Mark cut = has_p ? nucleus(r, m, lo, rl.top_p, rl.near, kc, whole, top, s, &kept) : end_mark();
+    if (kept > 0u) race_cached<MAP>(V, kept, lo, top, rl.seed, position, IDS, TOK, s);
+    else race<MAP>(r, lo, top, cut, rl.seed, position, IDS, TOK, s);
     if (!PROB) return;
     __syncthreads();
     const float pick = val(s.st[3]);

@@ -34,7 +34,7 @@ pub fn rows1Pre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: 
     const b: usize = if (w.k > 8192) 4 else W4a4.band;
     if (w.k % 128 == 0 and (w.k > 8192 or w.n > 8192)) {
         try W4a4.productEx(s, q.gemm_narrow, W4a4.threads, W4a4.smem_narrow, 192, b, codes, sf, inv, w, alpha, null, 0, out, rows, rows <= 256);
-    } else if (w.k % 128 == 0 and w.n >= 1664) {
+    } else if (w.k % 128 == 0 and w.n >= 1664 and (rows <= 192 or w.n <= 2048)) {
         try W4a4.productEx(s, q.gemm_p1_ks2, W4a4.threads2, W4a4.smem_p1_ks2, 128, b, codes, sf, inv, w, alpha, null, 0, out, rows, rows <= 256);
     } else {
         try W4a4.productEx(s, q.gemm_p1, W4a4.threads2, W4a4.smem_p1, 128, b, codes, sf, inv, w, alpha, null, 0, out, rows, rows <= 256);
@@ -77,7 +77,7 @@ pub fn rows1SkPre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf
             a.add(o_ptr);
             a.add(partials);
             for ([_]usize{ n, w.n, w.k, z_col, splits }) |v| a.add(int(v));
-            const use_ks2 = n > 128 and w.k == 4096;
+            const use_ks2 = n > 128 and n <= 192 and w.k == 4096;
             const f = if (use_ks2) q.gemm_p1_ks2_fsk else q.gemm_p1_fsk;
             const sm: u32 = if (use_ks2) W4a4.smem_p1_ks2 else W4a4.smem_p1;
             try w4a4.goDep(f, s, .{ rows_t * (c0 + c1 * splits), 1, 1 }, W4a4.threads2, sm, &a, true);
@@ -172,7 +172,7 @@ pub fn rows1Topk16Pre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64
     if (rows == 0) return;
     const rows_t = (rows + 127) / 128;
     const n_tiles = (w.n + 127) / 128;
-    const use_ks2 = w.k % 128 == 0 and (rows_t == 1 or (rows & 127) == 0 or (rows & 127) >= 96);
+    const use_ks2 = w.k % 128 == 0 and rows_t == 1;
     const n_chunks: usize = @min(n_tiles, if (use_ks2) (if (rows_t == 1) @as(usize, 48) else @as(usize, 24)) else (if (rows_t == 1) @as(usize, 96) else @as(usize, 48)));
     const pv = scratch;
     const pi = std.mem.alignForward(usize, pv + rows * n_chunks * 16 * 4, 256);
