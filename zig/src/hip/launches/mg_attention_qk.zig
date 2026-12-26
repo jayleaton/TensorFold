@@ -30,6 +30,7 @@ comptime {
 /// Fused QK+attention entry points for BF16 and i8_wht caches (loaded as part of mg_attention.Kernels).
 pub const QkKernels = struct {
     decode_q8: Function,
+    decode_i8_q8: Function,
     decode_4c_q8: Function,
     decode_4c_i8_q8: Function,
     decode: Function,
@@ -45,6 +46,7 @@ pub const QkKernels = struct {
     pub fn load(m: Module) Error!QkKernels {
         return .{
             .decode_q8 = try m.function("tf_mg_attn_decode_bf16_q8_qk"),
+            .decode_i8_q8 = try m.function("tf_mg_attn_decode_i8_q8_qk"),
             .decode_4c_q8 = try m.function("tf_mg_attn_decode_4c_bf16_q8_qk"),
             .decode_4c_i8_q8 = try m.function("tf_mg_attn_decode_4c_i8_q8_qk"),
             .decode = try m.function("tf_mg_attn_decode_bf16_qk"),
@@ -120,8 +122,8 @@ pub fn decodeQ8Qk(l: *const Launcher, pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8, 
         return invalid("mg_attention decode_q8_qk");
     const k = l.mg_attention.qk;
     const f, const threads: u32 = switch (pool.cache) {
-        .bf16 => if (r.max_chunks == 1) .{ k.decode_q8, 32 } else .{ k.decode_4c_q8, 128 },
-        .i8_wht => .{ k.decode_4c_i8_q8, 128 },
+        .bf16 => if (r.max_chunks == 1) .{ k.decode_q8, 160 } else .{ k.decode_4c_q8, 128 },
+        .i8_wht => if (r.max_chunks == 1) .{ k.decode_i8_q8, 160 } else .{ k.decode_4c_i8_q8, 128 },
         .fp8 => return invalid("mg_attention decode_q8_qk"),
     };
     var a: Args = .{};

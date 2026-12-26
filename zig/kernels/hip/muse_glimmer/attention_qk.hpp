@@ -465,3 +465,5 @@ __device__ __forceinline__ void verify_qk(const DecodeArgs& a, const QkParams& q
 #endif  // TF_DEVICE_WMMA_GFX12
 
 }  // namespace mg_attn
+
+#include "muse_glimmer/attention_pc5.hpp"

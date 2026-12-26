@@ -216,7 +216,7 @@ extern "C" __global__ __launch_bounds__(576) void tf_nv4_f32_b144_18w(tf::rocm::
 
 extern "C" __global__ __launch_bounds__(576) void tf_nv4_f96_b144_18w(tf::rocm::Nv4Fp8Args a) {
 #if TF_DEVICE_WMMA_GFX12
-    tf::rocm::nv4_fp8_b144_18w<4, false>(a);
+    tf::rocm::nv4_fp8_b144_18w<4, true>(a);
 #endif
 }
 
@@ -423,7 +423,7 @@ extern "C" __global__ __launch_bounds__(512) void tf_nv4_f128_w128_16w_pair_q256
 extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f128_w128_8w_pair_q256(tf::rocm::Nv4Fp8Args a,
                                                                                    tf::rocm::Nv4Fp8PairQ256 q256) {
 #if TF_DEVICE_WMMA_GFX12
-    tf::rocm::nv4_fp8_w128_8w_tm2<true, 4, false, true>(a, &q256);
+    tf::rocm::nv4_fp8_w128_8w_tm2<true, 8, true, true>(a, &q256);
 #endif
 }
 

@@ -149,9 +149,15 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
 }
 
 // Fused QK norm + RoPE + optional WHT-128 + KV write inside decode/verify attention (distinct sequences per launch).
-extern "C" __global__ __launch_bounds__(32) void tf_mg_attn_decode_bf16_q8_qk(DecodeQ8Args a, QkParams qk) {
+extern "C" __global__ __launch_bounds__(160) void tf_mg_attn_decode_bf16_q8_qk(DecodeQ8Args a, QkParams qk) {
 #if TF_DEVICE_WMMA_GFX12
-    decode_q8_qk<Exact, CacheFmt::Bf16>(a, qk);
+    decode_pc5_q8_qk<Exact, CacheFmt::Bf16>(a, qk);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(160) void tf_mg_attn_decode_i8_q8_qk(DecodeQ8Args a, QkParams qk) {
+#if TF_DEVICE_WMMA_GFX12
+    decode_pc5_q8_qk<Exact, CacheFmt::I8>(a, qk);
 #endif
 }
 
@@ -187,7 +193,7 @@ extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_bf16_q8_qk(D
 
 extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_i8_q8_qk(DecodeQ8Args a, QkParams qk) {
 #if TF_DEVICE_WMMA_GFX12
-    verify_q8_qk<Exact, CacheFmt::I8>(a, qk);
+    verify_i8_q8_qk_sv<Exact>(a, qk);
 #endif
 }
 
