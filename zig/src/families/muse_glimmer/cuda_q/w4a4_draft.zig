@@ -105,10 +105,10 @@ pub fn rows1AmaxSk(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, row_a
     try rows1SkPre(q, s, w, codes, sf, inv, w.scale, out, partials, rows);
 }
 
-/// Pair1Ks2 SwiGLU + bit-exact per-row abs max into `row_amax` (u32[rows]) for 1-pass down quantization (rows > 128).
+/// Persistent / 2-CTA cluster-locked KS=2 SwiGLU + bit-exact per-row abs max into `row_amax` (u32[rows]).
 pub fn gateUp1PreAmax(q: *const W4a4, d: *const cuda.Driver, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, row_amax: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
     try d.check(d.api.cuMemsetD32Async(row_amax, 0, rows, s.handle), "cuMemsetD32Async");
-    const rows_t = (rows + 127) / 128;
+    const n_tiles = (gate.n + 63) / 64;
     var a: Args = .{};
     for ([_]u64{ codes, sf, inv, gate.codes, gate.scales }) |v| a.add(v);
     a.add(gate.scale);
@@ -116,9 +116,27 @@ pub fn gateUp1PreAmax(q: *const W4a4, d: *const cuda.Driver, s: Stream, gate: cu
     a.add(up.scales);
     a.add(up.scale);
     a.add(y);
-    for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, W4a4.band) }) |v| a.add(int(v));
-    a.add(row_amax);
-    try w4a4.goDep(q.gemm_swiglu_p1_ks2_amax, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, W4a4.threads2, W4a4.smem_p1_ks2, &a, rows <= 256);
+    if (rows <= 64) {
+        const n_chunks: usize = @min(n_tiles, 48);
+        for ([_]usize{ rows, gate.n, gate.k, n_chunks }) |v| a.add(int(v));
+        a.add(row_amax);
+        try w4a4.goDep(q.gemm_swiglu_p1_d64_amax, s, .{ n_chunks, 1, 1 }, W4a4.threads2, W4a4.smem_p1_d64_amax, &a, true);
+    } else if (rows <= 128) {
+        const n_chunks: usize = @min(n_tiles, 24);
+        for ([_]usize{ rows, gate.n, gate.k, n_chunks }) |v| a.add(int(v));
+        a.add(row_amax);
+        try w4a4.goCl2(q.gemm_swiglu_p1_d64_amax_cl, s, 2 * n_chunks, W4a4.threads2, W4a4.smem_p1_d64_amax, &a, true);
+    } else if (rows <= 256) {
+        const n_chunks: usize = @min(n_tiles, 24);
+        for ([_]usize{ rows, gate.n, gate.k, n_chunks }) |v| a.add(int(v));
+        a.add(row_amax);
+        try w4a4.goCl2(q.gemm_swiglu_p1_d128_amax_cl, s, 2 * n_chunks, W4a4.threads2, W4a4.smem_p1_d128_amax, &a, true);
+    } else {
+        const rows_t = (rows + 127) / 128;
+        for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, W4a4.band) }) |v| a.add(int(v));
+        a.add(row_amax);
+        try w4a4.goDep(q.gemm_swiglu_p1_ks2_amax, s, .{ rows_t * n_tiles, 1, 1 }, W4a4.threads2, W4a4.smem_p1_ks2, &a, false);
+    }
 }
 
 /// y [rows, inter] = swiglu(gate x, up x) on already-quantized one-term rows (drafter W4A4).
@@ -173,8 +191,9 @@ pub fn rows1Topk16Pre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64
     const rows_t = (rows + 127) / 128;
     const n_tiles = (w.n + 127) / 128;
     const use_ks2 = w.k % 128 == 0 and rows_t == 1;
-    const use_cl = rows > 128 and rows <= 176;
-    const n_chunks: usize = @min(n_tiles, if (use_ks2) (if (rows_t == 1) @as(usize, 48) else @as(usize, 24)) else (if (rows_t == 1) @as(usize, 96) else @as(usize, 48)));
+    const use_ks2_cl = w.k % 128 == 0 and rows > 128 and rows <= 256;
+    const use_cl = !use_ks2_cl and rows > 128 and rows <= 176;
+    const n_chunks: usize = @min(n_tiles, if (use_ks2) @as(usize, 48) else if (use_ks2_cl) @as(usize, 24) else if (rows_t == 1) @as(usize, 96) else @as(usize, 48));
     const pv = scratch;
     const pi = std.mem.alignForward(usize, pv + rows * n_chunks * 16 * 4, 256);
     const pbad = std.mem.alignForward(usize, pi + rows * n_chunks * 16 * 4, 256);
@@ -185,7 +204,9 @@ pub fn rows1Topk16Pre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64
     a.add(cap);
     for ([_]u64{ pv, pi, pbad }) |v| a.add(v);
     for ([_]usize{ rows, w.n, w.k, n_chunks }) |v| a.add(int(v));
-    if (use_cl) {
+    if (use_ks2_cl) {
+        try w4a4.goCl2(q.gemm_p1_topk16_ks2_cl, s, 2 * n_chunks, W4a4.threads2, W4a4.smem_p1_topk_ks2_cl, &a, pdl);
+    } else if (use_cl) {
         try w4a4.goCl2(q.gemm_p1_topk16_cl, s, 2 * n_chunks, W4a4.threads2, W4a4.smem_p1_topk, &a, pdl);
     } else {
         const f = if (use_ks2) q.gemm_p1_topk16_ks2 else q.gemm_p1_topk16;

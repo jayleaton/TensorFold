@@ -30,8 +30,9 @@ pub const W4a4 = struct {
     quant: Function, quant_row: Function, quant_row_amax: Function,
     gemm: Function, gemm_narrow: Function, gemm_swiglu: Function,
     gemm_p1: Function, gemm_p1_fsk: Function, gemm_p1_ks2: Function, gemm_p1_ks2_fsk: Function,
-    gemm_swiglu_p1_ks2_amax: Function, gemm_p1_topk16: Function, gemm_p1_topk16_cl: Function, gemm_p1_topk16_ks2: Function,
-    topk16_merge: Function, gemm_swiglu_p1: Function,
+    gemm_swiglu_p1_ks2_amax: Function, gemm_p1_topk16: Function, gemm_p1_topk16_cl: Function,
+    gemm_p1_topk16_ks2: Function, gemm_p1_topk16_ks2_cl: Function, topk16_merge: Function, gemm_swiglu_p1: Function,
+    gemm_swiglu_p1_d64_amax: Function, gemm_swiglu_p1_d64_amax_cl: Function, gemm_swiglu_p1_d128_amax_cl: Function,
     draft_conv_quant1: Function, draft_conv_add_norm_quant1: Function, draft_tail_dual_norm_quant1: Function,
     quant_row2: Function, quant_row2_amax: Function,
     gemm2: Function, gemm2_narrow: Function, gemm_swiglu_decode: Function,
@@ -73,6 +74,9 @@ pub const W4a4 = struct {
     pub const smem_p1_ks2: u32 = 5 * 2 * (bm * 32 + bm * 4 + 2 * (2048 + 256)) + 5 * 16;
     pub const smem_p1_topk: u32 = 48640;
     pub const smem_p1_topk_ks2: u32 = 96256;
+    pub const smem_p1_topk_ks2_cl: u32 = 96272;
+    pub const smem_p1_d64_amax: u32 = 97920;
+    pub const smem_p1_d128_amax: u32 = 94304;
     /// Two-term rows, stages of `ks` steps: 2 x `bm_t` rows (36 B/row), `tiles` weights (2304 B), 2 mbarriers.
     fn shared2BM(bm_t: u32, stages: u32, ks: u32, tiles: u32) u32 {
         return stages * ks * (2 * (bm_t * 32 + bm_t * 4) + tiles * (2048 + 256)) + stages * 16;
@@ -120,8 +124,10 @@ pub const W4a4 = struct {
             .gemm_p1_ks2 = try mod.function("tf_mg4_gemm_p1_ks2"), .gemm_p1_ks2_fsk = try mod.function("tf_mg4_gemm_p1_ks2_fsk"),
             .gemm_swiglu_p1_ks2_amax = try mod.function("tf_mg4_gemm_swiglu_p1_ks2_amax"),
             .gemm_p1_topk16 = try mod.function("tf_mg4_gemm_p1_topk16"), .gemm_p1_topk16_cl = try mod.function("tf_mg4_gemm_p1_topk16_cl"),
-            .gemm_p1_topk16_ks2 = try mod.function("tf_mg4_gemm_p1_topk16_ks2"),
+            .gemm_p1_topk16_ks2 = try mod.function("tf_mg4_gemm_p1_topk16_ks2"), .gemm_p1_topk16_ks2_cl = try mod.function("tf_mg4_gemm_p1_topk16_ks2_cl"),
             .topk16_merge = try mod.function("tf_mg4_topk16_merge"), .gemm_swiglu_p1 = try mod.function("tf_mg4_gemm_swiglu_p1"),
+            .gemm_swiglu_p1_d64_amax = try mod.function("tf_mg4_gemm_swiglu_p1_d64_amax"), .gemm_swiglu_p1_d64_amax_cl = try mod.function("tf_mg4_gemm_swiglu_p1_d64_amax_cl"),
+            .gemm_swiglu_p1_d128_amax_cl = try mod.function("tf_mg4_gemm_swiglu_p1_d128_amax_cl"),
             .draft_conv_quant1 = try mod.function("tf_mg4_draft_conv_quant1"),
             .draft_conv_add_norm_quant1 = try mod.function("tf_mg4_draft_conv_add_norm_quant1"),
             .draft_tail_dual_norm_quant1 = try mod.function("tf_mg4_draft_tail_dual_norm_quant1"),
@@ -158,7 +164,9 @@ pub const W4a4 = struct {
             .{ q.gemm_p1, smem_p1 }, .{ q.gemm_p1_fsk, smem_p1 }, .{ q.gemm_p1_ks2, smem_p1_ks2 },
             .{ q.gemm_p1_ks2_fsk, smem_p1_ks2 }, .{ q.gemm_swiglu_p1_ks2_amax, smem_p1_ks2 },
             .{ q.gemm_p1_topk16, smem_p1_topk }, .{ q.gemm_p1_topk16_cl, smem_p1_topk },
-            .{ q.gemm_p1_topk16_ks2, smem_p1_topk_ks2 }, .{ q.gemm_swiglu_p1, smem_p1_swi },
+            .{ q.gemm_p1_topk16_ks2, smem_p1_topk_ks2 }, .{ q.gemm_p1_topk16_ks2_cl, smem_p1_topk_ks2_cl },
+            .{ q.gemm_swiglu_p1, smem_p1_swi }, .{ q.gemm_swiglu_p1_d64_amax, smem_p1_d64_amax },
+            .{ q.gemm_swiglu_p1_d64_amax_cl, smem_p1_d64_amax }, .{ q.gemm_swiglu_p1_d128_amax_cl, smem_p1_d128_amax },
             .{ q.gemm2, smem2 }, .{ q.gemm2_narrow, smem2_narrow }, .{ q.gemm_swiglu_decode, smem_decode },
             .{ q.gemm2_swiglu, smem2 }, .{ q.gemm2_swiglu_amax, smem2 }, .{ q.gemm2_swiglu_q2, smem2 },
             .{ q.gemm2_swiglu_d16, smem2_d16 }, .{ q.gemm2_swiglu_d16_q2, smem2_d16 },

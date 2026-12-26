@@ -397,7 +397,7 @@ fn runConvAddNormProj(self: *const Drafter, use_dfuse: bool, y_in: u64, base: u6
     }
     if (y_in != 0) try launchConv(self, y_in, base, self.yc, rows, 1);
     try launchAddNorm(self, self.resid, if (y_in != 0) self.yc else 0, norm, self.x, rows);
-    if (rows > 32) {
+    if (rows >= 32) {
         try project1(self, proj, self.x, self.dyn, rows);
     } else try project(self, proj, self.x, self.dyn, rows, false);
 }
@@ -419,7 +419,7 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
     const chunks = cfg.attnChunks();
     const attn_scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
     const groups = cfg.hidden / cfg.conv_g;
-    const use_dfuse = rows > 32 and self.tk.w4a4 != null and cfg.hidden % 64 == 0 and cfg.conv_g % 8 == 0 and cfg.hidden <= 8192;
+    const use_dfuse = rows >= 32 and self.tk.w4a4 != null and cfg.hidden % 64 == 0 and cfg.conv_g % 8 == 0 and cfg.hidden <= 8192;
 
     for (0..cfg.layers) |i| {
         const L = &self.layers[i];
@@ -483,15 +483,15 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
             try cuda.launch.launch(self.dk.attn_merge, .{ .grid = .{ .x = ceil(rows * self.heads, 8) }, .block = .{ .x = 256 } }, self.s, &b);
         }
 
-        if (rows > 32) {
+        if (rows >= 32) {
             try project1(self, L.o, self.att, self.y, rows);
         } else try project(self, L.o, self.att, self.y, rows, false);
 
         try runConvAddNormProj(self, use_dfuse, self.y, L.aconv.base, L.post_norm, L.mconv.proj, rows, groups);
 
-        const gu_q1 = rows > 32 and L.gate == .nvfp4 and L.up == .nvfp4 and canW4a41(self, L.gate.nvfp4, rows) and canW4a41(self, L.up.nvfp4, rows) and L.gate.nvfp4.n == L.up.nvfp4.n and L.gate.nvfp4.n % 128 == 0;
-        const down_q1 = rows > 32 and L.down == .nvfp4 and canW4a41(self, L.down.nvfp4, rows);
-        const use_ks2_amax = use_dfuse and gu_q1 and down_q1 and rows > 128 and L.gate.nvfp4.k % 128 == 0;
+        const gu_q1 = rows >= 32 and L.gate == .nvfp4 and L.up == .nvfp4 and canW4a41(self, L.gate.nvfp4, rows) and canW4a41(self, L.up.nvfp4, rows) and L.gate.nvfp4.n == L.up.nvfp4.n and L.gate.nvfp4.n % 128 == 0;
+        const down_q1 = rows >= 32 and L.down == .nvfp4 and canW4a41(self, L.down.nvfp4, rows);
+        const use_ks2_amax = use_dfuse and gu_q1 and down_q1 and L.gate.nvfp4.k % 128 == 0;
         if (use_ks2_amax) {
             const ms = self.m.s;
             const q4 = &self.tk.w4a4.?;
@@ -527,7 +527,7 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
     }
 
     // Final residual add + dual norm (selector + scaled lm_head) + pack 15 draft rows + lm_head top-16
-    const head_topk = n1 > 30 and self.m.w.head == .nvfp4 and canW4a41(self, self.m.w.head.nvfp4, n1) and cfg.sel_top_k == 16;
+    const head_topk = n1 >= 30 and self.m.w.head == .nvfp4 and canW4a41(self, self.m.w.head.nvfp4, n1) and cfg.sel_top_k == 16;
     if (use_dfuse and head_topk) {
         const ms = self.m.s;
         const q4 = &self.tk.w4a4.?;

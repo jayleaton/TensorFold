@@ -7,6 +7,7 @@
 #include "muse_glimmer_w4a4_g96.cuh"
 #include "muse_glimmer_w4a4_pers.cuh"
 #include "muse_glimmer_w4a4_g64.cuh"
+#include "muse_glimmer_w4a4_p1p.cuh"
 #include "muse_glimmer_w4a4_topk.cuh"
 #include "muse_glimmer_w4a4_draft.cuh"
 
@@ -485,7 +486,45 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Pair1TopkKs2::THREADS, 1)
                               const float* __restrict__ inv, const uint32_t* __restrict__ w,
                               const uint8_t* __restrict__ ws, float alpha, float cap, float* __restrict__ pv,
                               int* __restrict__ pi, int* __restrict__ pbad, int M, int N, int K, int n_chunks) {
-    tf_mg4::gemm_p1_topk16_ks2(codes, xs, inv, w, ws, alpha, cap, pv, pi, pbad, M, N, K, n_chunks);
+    tf_mg4::gemm_p1_topk16_ks2<false, false>(codes, xs, inv, w, ws, alpha, cap, pv, pi, pbad, M, N, K, n_chunks);
+}
+
+extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(tf_mg4::Pair1TopkKs2::THREADS, 1)
+    tf_mg4_gemm_p1_topk16_ks2_cl(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                 const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                 const uint8_t* __restrict__ ws, float alpha, float cap, float* __restrict__ pv,
+                                 int* __restrict__ pi, int* __restrict__ pbad, int M, int N, int K, int n_chunks) {
+    tf_mg4::gemm_p1_topk16_ks2<false, true>(codes, xs, inv, w, ws, alpha, cap, pv, pi, pbad, M, N, K, n_chunks);
+}
+
+extern "C" __global__ void __launch_bounds__(tf_mg4::Geo64SwiP1Ks2::THREADS, 1)
+    tf_mg4_gemm_swiglu_p1_d64_amax(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                   const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                   const uint8_t* __restrict__ ws, float alpha, const uint32_t* __restrict__ w2,
+                                   const uint8_t* __restrict__ ws2, float alpha2, __nv_bfloat16* __restrict__ out,
+                                   int M, int N, int K, int n_chunks, uint32_t* __restrict__ row_amax) {
+    tf_mg4::gemm_swiglu_p1_amax<tf_mg4::Geo64SwiP1Ks2, false, false>(codes, xs, inv, w, ws, alpha, w2, ws2, alpha2, out,
+                                                                     M, N, K, n_chunks, row_amax);
+}
+
+extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(tf_mg4::Geo64SwiP1Ks2::THREADS, 1)
+    tf_mg4_gemm_swiglu_p1_d64_amax_cl(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                      const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                      const uint8_t* __restrict__ ws, float alpha, const uint32_t* __restrict__ w2,
+                                      const uint8_t* __restrict__ ws2, float alpha2, __nv_bfloat16* __restrict__ out,
+                                      int M, int N, int K, int n_chunks, uint32_t* __restrict__ row_amax) {
+    tf_mg4::gemm_swiglu_p1_amax<tf_mg4::Geo64SwiP1Ks2, false, true>(codes, xs, inv, w, ws, alpha, w2, ws2, alpha2, out,
+                                                                    M, N, K, n_chunks, row_amax);
+}
+
+extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(tf_mg4::Geo128SwiP1Ks2::THREADS, 1)
+    tf_mg4_gemm_swiglu_p1_d128_amax_cl(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                       const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                       const uint8_t* __restrict__ ws, float alpha, const uint32_t* __restrict__ w2,
+                                       const uint8_t* __restrict__ ws2, float alpha2, __nv_bfloat16* __restrict__ out,
+                                       int M, int N, int K, int n_chunks, uint32_t* __restrict__ row_amax) {
+    tf_mg4::gemm_swiglu_p1_amax<tf_mg4::Geo128SwiP1Ks2, false, true>(codes, xs, inv, w, ws, alpha, w2, ws2, alpha2, out,
+                                                                     M, N, K, n_chunks, row_amax);
 }
 
 extern "C" __global__ void __launch_bounds__(256)

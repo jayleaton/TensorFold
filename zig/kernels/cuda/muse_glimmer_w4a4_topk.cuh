@@ -22,8 +22,9 @@ struct TopkState {
 };
 constexpr int TOPK_SMEM = TOPK_TILE_BYTES + static_cast<int>(sizeof(TopkState));
 constexpr int TOPK_KS2_SMEM = Pair1TopkKs2::BAR + TOPK_KS2_TILE_BYTES + static_cast<int>(sizeof(TopkState));
+constexpr int TOPK_KS2_CL_SMEM = TOPK_KS2_SMEM + 16;
 static_assert(TOPK_TILE_BYTES == 34816 && TOPK_TILE_BYTES >= Pair1Topk::BAR && TOPK_SMEM == 48640 &&
-              TOPK_SMEM <= 49152 && TOPK_KS2_SMEM == 96256 && TOPK_KS2_SMEM <= 101376);
+              TOPK_SMEM <= 49152 && TOPK_KS2_SMEM == 96256 && TOPK_KS2_CL_SMEM == 96272 && TOPK_KS2_CL_SMEM <= 101376);
 
 __device__ __forceinline__ float bf16_u16_f32(uint16_t b) { return __uint_as_float(static_cast<uint32_t>(b) << 16); }
 __device__ __forceinline__ uint16_t f32_bf16_u16(float f) { return static_cast<uint16_t>(__float_as_uint(f) >> 16); }
@@ -338,11 +339,12 @@ __device__ __forceinline__ void gemm_p1_topk16(const uint8_t* __restrict__ codes
             if (k == 0) pbad[static_cast<size_t>(row) * n_chunks + chunk] = static_cast<int>(ts->bad[r_loc]);
         }
     }
+    asm volatile("bar.sync 1, 256;\n" ::: "memory");
     tf_common::pdl_launch();
 }
 
-// Persistent-chunk Pair1Ks2 (KS=2, 4 stages, non-overlaid tile[32][136], 1 blk/SM) GEMM + softcap + top-16.
-template <bool B1 = false>
+// Persistent-chunk Pair1Ks2 (KS=2, 4 stages, 1 blk/SM, optional 2-CTA cluster lock) GEMM + softcap + top-16.
+template <bool B1 = false, bool CL = false>
 __device__ __forceinline__ void gemm_p1_topk16_ks2(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
                                                    const float* __restrict__ inv, const uint32_t* __restrict__ w,
                                                    const uint8_t* __restrict__ ws, float alpha, float cap,
@@ -351,10 +353,12 @@ __device__ __forceinline__ void gemm_p1_topk16_ks2(const uint8_t* __restrict__ c
     using G = Pair1TopkKs2;
     constexpr int BM = G::BM, BN = G::BN, STAGES = G::STAGES, MT = G::MT, NT = G::NT, NB = G::NB, BYTES = G::BYTES;
     constexpr int STATE_OFF = G::BAR + TOPK_KS2_TILE_BYTES;
+    constexpr int PEER_OFF = STATE_OFF + static_cast<int>(sizeof(TopkState));
     using Stage = typename G::Stage;
     extern __shared__ __align__(128) unsigned char smem_raw[];
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+    const int rank = blockIdx.x & 1;
     if (tid == 0) {
         const uint32_t full0 = shared_of(smem_raw) + STATE_OFF;
         const uint32_t empty0 = full0 + STAGES * 8;
@@ -363,9 +367,12 @@ __device__ __forceinline__ void gemm_p1_topk16_ks2(const uint8_t* __restrict__ c
             mbar_init(full0 + s * 8, 1);
             mbar_init(empty0 + s * 8, G::WARPS);
         }
+        if constexpr (CL) mbar_init(shared_of(smem_raw) + PEER_OFF, 1);
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
-        const int rows_t = (M + BM - 1) / BM, n_tiles = (N + BN - 1) / BN;
-        const int rt0 = blockIdx.x % rows_t, chunk0 = blockIdx.x / rows_t;
+        const int rows_t = (M + BM - 1) / BM, rt_pairs = (rows_t + 1) >> 1, n_tiles = (N + BN - 1) / BN;
+        const int cl_id = blockIdx.x >> 1;
+        const int rt0 = CL ? (cl_id % rt_pairs) * 2 + rank : blockIdx.x % rows_t;
+        const int chunk0 = CL ? cl_id / rt_pairs : blockIdx.x / rows_t;
         const int tb0 = (chunk0 * n_tiles) / n_chunks, te0 = ((chunk0 + 1) * n_tiles) / n_chunks;
         TopkState* ts0 = reinterpret_cast<TopkState*>(smem_raw + STATE_OFF);
         ts0->meta[0] = rt0; ts0->meta[1] = chunk0; ts0->meta[2] = tb0; ts0->meta[3] = te0; ts0->meta[4] = tb0;
@@ -385,15 +392,16 @@ __device__ __forceinline__ void gemm_p1_topk16_ks2(const uint8_t* __restrict__ c
             ts0->bad[tid] = 0u;
         }
     }
-    __syncthreads();
+    if constexpr (CL) cluster_sync(); else __syncthreads();
     tf_common::pdl_wait();
 
     if (warp == G::WARPS) {
         constexpr int PIECES = 2 + 2 * NB;
         const TopkState* ts0 = reinterpret_cast<const TopkState*>(smem_raw + STATE_OFF);
-        const int rt = ts0->meta[0], tile_beg = ts0->meta[2], tile_end = ts0->meta[3];
+        const int rt = min(ts0->meta[0], (M - 1) >> 7), tile_beg = ts0->meta[2], tile_end = ts0->meta[3];
         const int KG = K / 64, steps = KG / 2, NBt = (N + 63) / 64;
         const uint32_t base = shared_of(smem_raw), full = base + STATE_OFF, empty = full + STAGES * 8;
+        const uint32_t peer = base + PEER_OFF;
         const uint32_t a_stride = lane == 0 ? 4096u : 512u, a_xfer = 2u * a_stride;
         const uint8_t* a_base = (lane == 0 ? codes : xs) + static_cast<size_t>(rt) * KG * a_stride;
         const uint32_t a_dst = lane == 0 ? offsetof(Stage, a) : offsetof(Stage, sa);
@@ -405,6 +413,13 @@ __device__ __forceinline__ void gemm_p1_topk16_ks2(const uint8_t* __restrict__ c
         const uint64_t pol_b = G::EVICT_B ? tf_common::l2_evict_first_policy() : l2_evict_normal();
         int gstep = 0;
         for (int tile_id = tile_beg; tile_id < tile_end; ++tile_id) {
+            const int tidx = tile_id - tile_beg;
+            if constexpr (CL) {
+                if (tidx > 0) {
+                    if (lane == 0) { mbar_arrive_peer(peer, static_cast<uint32_t>(rank ^ 1)); mbar_wait(peer, (tidx - 1) & 1); }
+                    __syncwarp();
+                }
+            }
             const int wtile = min(tile_id * 2 + bt, NBt - 1);
             const uint8_t* b_base = b_root + static_cast<size_t>(wtile) * KG * b_stride;
             for (int step = 0; step < steps; ++step, ++gstep) {
@@ -520,6 +535,7 @@ __device__ __forceinline__ void gemm_p1_topk16_ks2(const uint8_t* __restrict__ c
             if (k == 0) pbad[static_cast<size_t>(row) * n_chunks + chunk] = static_cast<int>(ts->bad[r_loc]);
         }
     }
+    asm volatile("bar.sync 1, 256;\n" ::: "memory");
     tf_common::pdl_launch();
 }
 
