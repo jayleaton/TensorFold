@@ -380,9 +380,9 @@ __device__ __forceinline__ void decode_pc5_partial_qk(const DecodeArgs& a, const
     }
 }
 
-// 16-wave 0-spill 32KB-LDS V-staged i8_wht 1-chunk verify (2 CTAs/WGP, eliminates 16x i8x8 V dequant).
-template <class F, int W = kVerifyWaves>
-__device__ __forceinline__ void verify_i8_q8_qk_sv(const DecodeQ8Args& a, const QkParams& qk) {
+// 16-wave 0-spill 32KB-LDS V-staged 1-chunk verify (2 CTAs/WGP, BF16 + i8_wht).
+template <class F, CacheFmt C = CacheFmt::I8, int W = kVerifyWaves>
+__device__ __forceinline__ void verify_q8_qk_sv(const DecodeQ8Args& a, const QkParams& qk) {
     __shared__ u32x4 sK[1024];
     __shared__ u32x4 sV[1024];
     const int kvh = blockIdx.y, wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -396,9 +396,9 @@ __device__ __forceinline__ void verify_i8_q8_qk_sv(const DecodeQ8Args& a, const 
     const unsigned* table = a.tables + static_cast<long long>(first.seq) * a.table_ld;
     float c0 = 0.f, s0 = 0.f, c1 = 0.f, s1 = 0.f;
     if (qk.inv) rope_cs(qk.inv, P, lane, c0, s0, c1, s1);
-    if (live) write_kv_fused<CacheFmt::I8, true>(a, qk, row, kvh, P, table, c0, s0, c1, s1);
+    if (live) write_kv_fused<C, true>(a, qk, row, kvh, P, table, c0, s0, c1, s1);
     bf16x8 qf[8];
-    load_q_qk<CacheFmt::I8>(a.q, a.q_ld, qk, row, kvh, c0, s0, c1, s1, qf);
+    load_q_qk<C>(a.q, a.q_ld, qk, row, kvh, c0, s0, c1, s1, qf);
     if (live) asm volatile("s_wait_storecnt 0" ::: "memory");
     __syncthreads();
     f32x8 o[8];
@@ -406,8 +406,8 @@ __device__ __forceinline__ void verify_i8_q8_qk_sv(const DecodeQ8Args& a, const 
     for (int jj = 0; jj < 8; ++jj) o[jj] = f32x8{};
     float m = -INFINITY, l = 0.f;
     const int t0 = glo >> 6, t1 = plast >> 6;
-    StageKNoScale<W * 32, CacheFmt::I8> stK;
-    StageVOnly<W * 32, CacheFmt::I8> stV;
+    StageKNoScale<W * 32, C> stK;
+    StageVOnly<W * 32, C> stV;
     long long base = page_base(page_of(table, a.wrap, t0 * 64), a.count, kvh);
     stK.fetch(a.kpool, base, threadIdx.x);
     stV.fetch(a.vpool, base, threadIdx.x);
@@ -426,9 +426,13 @@ __device__ __forceinline__ void verify_i8_q8_qk_sv(const DecodeQ8Args& a, const 
         if (!live || k0 + 63 < lo || k0 > P || t > tl) continue;
         const auto kf = [&](int b, int s) { return __builtin_bit_cast(bf16x8, sK[(8 * b + s) * 32 + lane]); };
         const auto vf = [&](int b, int j) { return __builtin_bit_cast(bf16x8, sV[(4 * j + b) * 32 + lane]); };
-        tile_lds_kv<F, true>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, PoolScale{a.kscale + sbase, a.vscale + sbase});
+        if constexpr (C != CacheFmt::Bf16) {
+            tile_lds_kv<F, true>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, PoolScale{a.kscale + sbase, a.vscale + sbase});
+        } else {
+            tile_lds_kv<F, false>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf);
+        }
     }
-    if (live) store_q8_1chunk<true>(a, row, kvh, o, m, l);
+    if (live) store_q8_1chunk<C == CacheFmt::I8>(a, row, kvh, o, m, l);
 }
 
 // 4/8/16-wave 0-spill 32KB-LDS V-staged i8_wht multi-chunk verify (2 CTAs/WGP, eliminates Wx i8x8 V dequant).

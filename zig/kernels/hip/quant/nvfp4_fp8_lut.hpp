@@ -79,6 +79,81 @@ __device__ __forceinline__ Nv4Lut nv4f_make_lut_lds(float s, const nv4f_u32x2* l
     return Nv4Lut{v[0], v[1]};
 }
 
+// 4-step 16-K WMMA on one 64-K record piece q: (0..15, 16..31, 128..143, 144..159), matching nv4_fp8_dtvb.
+template <int MT, int QSTRIDE, bool USE_LUT = false>
+__device__ __forceinline__ void nv4f_step_q(const nv4f_u32x4& w, float s0, float s1, int h, int c16, int q_idx,
+                                            const nv4f_u32x2* xs_buf, nv4f_f32x8 (&acc)[MT]) {
+    const unsigned sw0 = nv4f_swap16(w[0]);
+    const unsigned sw1 = nv4f_swap16(w[1]);
+    const unsigned sw2 = nv4f_swap16(w[2]);
+    const unsigned sw3 = nv4f_swap16(w[3]);
+    const unsigned ws[4] = {
+        h ? sw1 : w[0],
+        h ? sw3 : w[2],
+        h ? w[1] : sw0,
+        h ? w[3] : sw2,
+    };
+    if constexpr (USE_LUT) {
+        const Nv4Lut l0 = nv4f_make_lut(s0);
+        const Nv4Lut l1 = nv4f_make_lut(s1);
+        const Nv4Lut l0o{nv4f_swap16(l0.t0), nv4f_swap16(l0.t1)};
+        const Nv4Lut l1o{nv4f_swap16(l1.t0), nv4f_swap16(l1.t1)};
+        const Nv4Lut ls[4] = {h ? l0o : l0, h ? l1o : l1, h ? l0 : l0o, h ? l1 : l1o};
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const nv4f_i32x2 bf = __builtin_bit_cast(nv4f_i32x2, nv4f_dq8_lut(ws[kk], ls[kk]));
+            const int slot = h * 16 + (c16 ^ (q_idx * 4 + kk));
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const nv4f_i32x2 xa = __builtin_bit_cast(nv4f_i32x2, xs_buf[((mt * QSTRIDE + q_idx) * 4 + kk) * 32 + slot]);
+                acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(xa, bf, acc[mt]);
+            }
+        }
+    } else {
+        const float s0o = __uint_as_float(nv4f_swap16(__float_as_uint(s0)));
+        const float s1o = __uint_as_float(nv4f_swap16(__float_as_uint(s1)));
+        const float ss[4] = {h ? s0o : s0, h ? s1o : s1, h ? s0 : s0o, h ? s1 : s1o};
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const nv4f_i32x2 bf = __builtin_bit_cast(nv4f_i32x2, nv4f_dq8_fp8(ws[kk], ss[kk]));
+            const int slot = h * 16 + (c16 ^ (q_idx * 4 + kk));
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const nv4f_i32x2 xa = __builtin_bit_cast(nv4f_i32x2, xs_buf[((mt * QSTRIDE + q_idx) * 4 + kk) * 32 + slot]);
+                acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(xa, bf, acc[mt]);
+            }
+        }
+    }
+}
+
+// 0-priv 4-way unrolled 16-K WMMA step using LDS scale LUT (avoids Nv4Lut ls[4] stack allocation).
+template <int MT, int QSTRIDE>
+__device__ __forceinline__ void nv4f_step_q_lut_lds(const nv4f_u32x4& w, float s0, float s1, int h, int c16, int q_idx,
+                                                    const nv4f_u32x2* xs_buf, const nv4f_u32x2* lut_s,
+                                                    nv4f_f32x8 (&acc)[MT]) {
+    const unsigned sw0 = nv4f_swap16(w[0]);
+    const unsigned sw1 = nv4f_swap16(w[1]);
+    const unsigned sw2 = nv4f_swap16(w[2]);
+    const unsigned sw3 = nv4f_swap16(w[3]);
+    const Nv4Lut l0 = nv4f_make_lut_lds(s0, lut_s);
+    const Nv4Lut l1 = nv4f_make_lut_lds(s1, lut_s);
+    const Nv4Lut l0o{nv4f_swap16(l0.t0), nv4f_swap16(l0.t1)};
+    const Nv4Lut l1o{nv4f_swap16(l1.t0), nv4f_swap16(l1.t1)};
+    auto do_k = [&](int kk, unsigned word, const Nv4Lut& lut) {
+        const nv4f_i32x2 bf = __builtin_bit_cast(nv4f_i32x2, nv4f_dq8_lut(word, lut));
+        const int slot = h * 16 + (c16 ^ (q_idx * 4 + kk));
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            const nv4f_i32x2 xa = __builtin_bit_cast(nv4f_i32x2, xs_buf[((mt * QSTRIDE + q_idx) * 4 + kk) * 32 + slot]);
+            acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(xa, bf, acc[mt]);
+        }
+    };
+    do_k(0, h ? sw1 : w[0], h ? l0o : l0);
+    do_k(1, h ? sw3 : w[2], h ? l1o : l1);
+    do_k(2, h ? w[1] : sw0, h ? l0 : l0o);
+    do_k(3, h ? w[3] : sw2, h ? l1 : l1o);
+}
+
 #endif
 
 }  // namespace rocm

@@ -187,13 +187,13 @@ extern "C" __global__ __launch_bounds__(160) void tf_mg_attn_decode_i8_qk(Decode
 
 extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_bf16_q8_qk(DecodeQ8Args a, QkParams qk) {
 #if TF_DEVICE_WMMA_GFX12
-    verify_q8_qk<Exact, CacheFmt::Bf16>(a, qk);
+    verify_q8_qk_sv<Exact, CacheFmt::Bf16>(a, qk);
 #endif
 }
 
 extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_i8_q8_qk(DecodeQ8Args a, QkParams qk) {
 #if TF_DEVICE_WMMA_GFX12
-    verify_i8_q8_qk_sv<Exact>(a, qk);
+    verify_q8_qk_sv<Exact, CacheFmt::I8>(a, qk);
 #endif
 }
 

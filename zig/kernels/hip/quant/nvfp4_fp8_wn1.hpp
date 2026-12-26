@@ -325,8 +325,8 @@ __device__ __forceinline__ void nv4_fp8_wn1(const Nv4Fp8Args& a) {
     nv4f_store_row<BN_TILES, BLK256>(a, out_acc, bx * BN_TILES, BN_TILES, rbase, lane & 15);
 }
 
-// BM=96, BN=144, 128-K/sync, 576 threads (WM=6, WN=3, TM=1, TN=3), exact 1-load/thread, 36 KiB LDS.
-template <int BAND = 4, bool NT = false, bool RX2 = true>
+// BM=96, BN=144, 128-K/sync, 576 threads (WM=6, WN=3, TM=1, TN=3), exact 1-load/thread, 36-38 KiB LDS.
+template <int BAND = 4, bool NT = false, bool RX2 = true, bool LUT_LDS = false>
 __device__ __forceinline__ void nv4_fp8_b144_18w(const Nv4Fp8Args& a) {
     constexpr int BN_TILES = 9;
     constexpr int WN = 3;
@@ -335,6 +335,7 @@ __device__ __forceinline__ void nv4_fp8_b144_18w(const Nv4Fp8Args& a) {
     constexpr int SLICE = BN_TILES * 32;
 
     __shared__ __attribute__((aligned(16))) nv4f_u32x2 ws[2][NK * SLICE];
+    __shared__ __attribute__((aligned(16))) nv4f_u32x2 lut_s[LUT_LDS ? 162 : 1];
 
     int bx, by;
     nv4f_band<BAND>(bx, by);
@@ -376,7 +377,7 @@ __device__ __forceinline__ void nv4_fp8_b144_18w(const Nv4Fp8Args& a) {
         rs = *reinterpret_cast<const uint16_t*>(wptr + rb + sdelta + sub * 2);
     };
     auto stash_pair = [&](int buf, int idx0, int idx1, unsigned w0, unsigned w1, float sc) {
-        const Nv4Lut lut = nv4f_make_lut(sc);
+        const Nv4Lut lut = LUT_LDS ? nv4f_make_lut_lds(sc, lut_s) : nv4f_make_lut(sc);
         ws[buf][idx0] = nv4f_dq8_lut(w0, lut);
         ws[buf][idx1] = nv4f_dq8_lut(w1, lut);
     };
@@ -392,7 +393,9 @@ __device__ __forceinline__ void nv4_fp8_b144_18w(const Nv4Fp8Args& a) {
 
     const int steps = K / 128;
     if (steps > 0) {
+        if constexpr (LUT_LDS) nv4f_load_lut_lds(tid, lut_s);
         wfetch_rel(0);
+        if constexpr (LUT_LDS) nv4f_lds_sync();
         stash_pair(0, w_lds0, w_lds0 + 16, rw[0], rw[1], nv4f_e4m3b<0>(rs) * cfold);
         stash_pair(0, w_lds0 + SLICE, w_lds0 + SLICE + 16, rw[2], rw[3], nv4f_e4m3b<1>(rs) * cfold);
         nv4f_lds_sync();
