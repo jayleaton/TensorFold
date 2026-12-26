@@ -14,14 +14,14 @@ const tr = cuda.tree_round;
 const threads = contract.reference_threads;
 const fp4 = [16]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
 
-pub const FskKind = enum { d16, d64, d192, pair2 };
+pub const FskKind = enum { d16, d64, d64_cl, d192, pair2 };
 
-fn fskBm(kind: FskKind) usize { return switch (kind) { .d16 => 16, .d64 => 64, .d192 => 192, .pair2 => 128 }; }
+fn fskBm(kind: FskKind) usize { return switch (kind) { .d16 => 16, .d64, .d64_cl => 64, .d192 => 192, .pair2 => 128 }; }
 fn fskBn(kind: FskKind) usize { return if (kind == .d16 or kind == .d64) 64 else 128; }
-fn fskThreads(kind: FskKind) u32 { return switch (kind) { .d16, .d64 => 128, .pair2 => 288, .d192 => 416 }; }
-fn fskSmem(kind: FskKind) u32 { return switch (kind) { .d16, .d64 => 27712, .d192 => 92240, .pair2 => 41520 }; }
+fn fskThreads(kind: FskKind) u32 { return switch (kind) { .d16, .d64 => 128, .d64_cl => 256, .pair2 => 288, .d192 => 416 }; }
+fn fskSmem(kind: FskKind) u32 { return switch (kind) { .d16, .d64 => 27712, .d64_cl => 36928, .d192 => 92240, .pair2 => 41520 }; }
 fn fskSymbol(kind: FskKind) [:0]const u8 {
-    return switch (kind) { .d16 => "tf_mg4_gemm2_d16_fsk", .d64 => "tf_mg4_gemm2_d64_fsk", .d192 => "tf_mg4_gemm2_d192_fsk", .pair2 => "tf_mg4_gemm2_fsk" };
+    return switch (kind) { .d16 => "tf_mg4_gemm2_d16_fsk", .d64 => "tf_mg4_gemm2_d64_fsk", .d64_cl => "tf_mg4_gemm2_d64_fsk_cl", .d192 => "tf_mg4_gemm2_d192_fsk", .pair2 => "tf_mg4_gemm2_fsk" };
 }
 
 const FskPlan = struct { z_col: usize, splits: usize };
@@ -64,6 +64,7 @@ fn putNibble(codes: []u8, i: usize, v: u8) void {
 const fsk_rule = "FP4 codes hold no NaN: NaN, +Inf, -Inf in inv and 0x7f e4m3 scale in a row and weight column; output class matches float64";
 const fsk_d16_served = [_]c.Shape{ .{ .rows = 1, .n = 6656, .k = 19968 }, .{ .rows = 16, .n = 6656, .k = 19968 }, .{ .rows = 16, .n = 8704, .k = 6656 } };
 const fsk_d64_served = [_]c.Shape{ .{ .rows = 24, .n = 6656, .k = 19968 }, .{ .rows = 64, .n = 6656, .k = 19968 }, .{ .rows = 64, .n = 8704, .k = 6656 } };
+const fsk_d64_cl_served = [_]c.Shape{ .{ .rows = 65, .n = 6656, .k = 19968 }, .{ .rows = 96, .n = 6656, .k = 19968 }, .{ .rows = 128, .n = 6656, .k = 19968 } };
 const fsk_d192_served = [_]c.Shape{ .{ .rows = 129, .n = 8704, .k = 6656 }, .{ .rows = 192, .n = 8704, .k = 6656 }, .{ .rows = 160, .n = 8704, .k = 6656 } };
 const fsk_p2_served = [_]c.Shape{ .{ .rows = 128, .n = 6656, .k = 19968 }, .{ .rows = 192, .n = 6656, .k = 19968 }, .{ .rows = 256, .n = 8704, .k = 6656 } };
 
@@ -113,9 +114,10 @@ pub const FskCase = struct {
     const vt = g.hooks(FskCase);
 
     pub fn kernel(self: *FskCase) g.Kernel {
-        const names = [4][2][]const u8{
+        const names = [5][2][]const u8{
             .{ "cuda muse_glimmer tf_mg4_gemm2_d16_fsk (batch-invariant FSK 16x64)", "control: muse_glimmer tf_mg4_gemm2_d16_fsk missing last split" },
             .{ "cuda muse_glimmer tf_mg4_gemm2_d64_fsk (batch-invariant FSK 64x64)", "control: muse_glimmer tf_mg4_gemm2_d64_fsk missing last split" },
+            .{ "cuda muse_glimmer tf_mg4_gemm2_d64_fsk_cl (batch-invariant FSK 64x128 cl2)", "control: muse_glimmer tf_mg4_gemm2_d64_fsk_cl missing last split" },
             .{ "cuda muse_glimmer tf_mg4_gemm2_d192_fsk (batch-invariant FSK 192x128)", "control: muse_glimmer tf_mg4_gemm2_d192_fsk missing last split" },
             .{ "cuda muse_glimmer tf_mg4_gemm2_fsk (batch-invariant FSK Pair2 128x128)", "control: muse_glimmer tf_mg4_gemm2_fsk missing last split" },
         };
@@ -123,23 +125,12 @@ pub const FskCase = struct {
         return .{
             .spec = .{
                 .name = names[@intFromEnum(self.kind)][@intFromBool(self.control)],
-                .accum = .f32,
-                .depth = stepDepthFsk,
-                .ops = 2,
-                .out = .bf16,
-                .nan = .{ .stated = fsk_rule },
+                .accum = .f32, .depth = stepDepthFsk, .ops = 2, .out = .bf16, .nan = .{ .stated = fsk_rule },
                 .replaces = if (self.control) null else base_name,
                 .tiles = .{ .{ .size = fskBm(self.kind) }, .{ .size = fskBn(self.kind), .step = 64, .min = 64 }, .{ .size = 256, .step = 256, .min = 256 } },
-                .served = switch (self.kind) {
-                    .d16 => &fsk_d16_served,
-                    .d64 => &fsk_d64_served,
-                    .d192 => &fsk_d192_served,
-                    .pair2 => &fsk_p2_served,
-                },
+                .served = switch (self.kind) { .d16 => &fsk_d16_served, .d64 => &fsk_d64_served, .d64_cl => &fsk_d64_cl_served, .d192 => &fsk_d192_served, .pair2 => &fsk_p2_served },
             },
-            .ctx = self,
-            .vt = &vt,
-            .control = if (self.control) .shapes else null,
+            .ctx = self, .vt = &vt, .control = if (self.control) .shapes else null,
         };
     }
 
@@ -261,14 +252,16 @@ pub const FskCase = struct {
         const rows_t = (x.rows + bm_t - 1) / bm_t;
         const c0 = self.plan.z_col / bn_t;
         const c1 = (x.n - self.plan.z_col + bn_t - 1) / bn_t;
-        const grid: u32 = @intCast((c0 + self.plan.splits * c1) * rows_t);
         var a: cuda.Args = .{};
         for ([_]u64{ self.dev_xc, self.dev_xs, self.dev_inv, self.dev_w, self.dev_ws }) |p| a.add(p);
-        a.add(self.alpha);
-        a.add(out);
-        a.add(self.dev_part);
+        a.add(self.alpha); a.add(out); a.add(self.dev_part);
         for ([_]usize{ x.rows, x.n, x.k, self.plan.z_col, self.plan.splits }) |v| a.add(@as(c_int, @intCast(v)));
-        try cuda.launch.launch(f, .{ .grid = .{ .x = grid }, .block = .{ .x = fskThreads(kind) }, .shared = fskSmem(kind) }, self.rig.s, &a);
+        if (kind == .d64_cl) {
+            const rt_pairs = (rows_t + 1) / 2;
+            try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(2 * rt_pairs * (c0 + self.plan.splits * c1)) }, .block = .{ .x = fskThreads(kind) }, .shared = fskSmem(kind), .cluster = .{ .x = 2 } }, self.rig.s, &a);
+        } else {
+            try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast((c0 + self.plan.splits * c1) * rows_t) }, .block = .{ .x = fskThreads(kind) }, .shared = fskSmem(kind) }, self.rig.s, &a);
+        }
         const fix_splits = if (plant) self.plan.splits - 1 else self.plan.splits;
         const total_pairs = x.rows * ((x.n - self.plan.z_col) / 2);
         var fa: cuda.Args = .{};
@@ -527,7 +520,7 @@ pub const Set = struct {
     round_mod: ?cuda.Module = null,
     pack: ?cuda.modelopt.Packer = null,
     round_k: ?tr.Kernels = null,
-    fsk: [8]FskCase = undefined,
+    fsk: [10]FskCase = undefined,
     head_fsk: [8]head_fsk.HeadFskCase = undefined,
     argmax: [2]ArgmaxScCase = undefined,
     used: bool = false,

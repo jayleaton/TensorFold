@@ -105,13 +105,10 @@ pub fn rows1AmaxSk(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, row_a
     try rows1SkPre(q, s, w, codes, sf, inv, w.scale, out, partials, rows);
 }
 
-/// Persistent Pair1Ks2 SwiGLU + bit-exact per-row abs max into `row_amax` (u32[rows]); 2-CTA cluster when rows > 128.
+/// Pair1Ks2 SwiGLU + bit-exact per-row abs max into `row_amax` (u32[rows]) for 1-pass down quantization (rows > 128).
 pub fn gateUp1PreAmax(q: *const W4a4, d: *const cuda.Driver, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, row_amax: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
     try d.check(d.api.cuMemsetD32Async(row_amax, 0, rows, s.handle), "cuMemsetD32Async");
     const rows_t = (rows + 127) / 128;
-    const n_tiles = (gate.n + 63) / 64;
-    const use_cl = rows > 128;
-    const n_chunks: usize = @min(n_tiles, if (use_cl) @as(usize, 24) else @as(usize, 48));
     var a: Args = .{};
     for ([_]u64{ codes, sf, inv, gate.codes, gate.scales }) |v| a.add(v);
     a.add(gate.scale);
@@ -119,14 +116,9 @@ pub fn gateUp1PreAmax(q: *const W4a4, d: *const cuda.Driver, s: Stream, gate: cu
     a.add(up.scales);
     a.add(up.scale);
     a.add(y);
-    for ([_]usize{ rows, gate.n, gate.k, n_chunks }) |v| a.add(int(v));
+    for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, W4a4.band) }) |v| a.add(int(v));
     a.add(row_amax);
-    if (use_cl) {
-        const rt_pairs = (rows_t + 1) / 2;
-        try w4a4.goCl2(q.gemm_swiglu_p1_ks2_amax_cl, s, 2 * rt_pairs * n_chunks, W4a4.threads2, W4a4.smem_p1_ks2_pers, &a, rows <= 256);
-    } else {
-        try w4a4.goDep(q.gemm_swiglu_p1_ks2_amax, s, .{ rows_t * n_chunks, 1, 1 }, W4a4.threads2, W4a4.smem_p1_ks2_pers, &a, rows <= 256);
-    }
+    try w4a4.goDep(q.gemm_swiglu_p1_ks2_amax, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, W4a4.threads2, W4a4.smem_p1_ks2, &a, rows <= 256);
 }
 
 /// y [rows, inter] = swiglu(gate x, up x) on already-quantized one-term rows (drafter W4A4).

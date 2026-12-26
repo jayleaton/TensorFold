@@ -6,6 +6,7 @@
 #include "muse_glimmer_w4a4_fsk.cuh"
 #include "muse_glimmer_w4a4_g96.cuh"
 #include "muse_glimmer_w4a4_pers.cuh"
+#include "muse_glimmer_w4a4_g64.cuh"
 #include "muse_glimmer_w4a4_topk.cuh"
 #include "muse_glimmer_w4a4_draft.cuh"
 
@@ -196,11 +197,7 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Pair1Ks2::THREADS, 1) tf_mg
 }
 extern "C" __global__ void __launch_bounds__(tf_mg4::Pair1Ks2::THREADS, 1)
     tf_mg4_gemm_swiglu_p1_ks2_amax(TF_MG4_ARGS, uint32_t* __restrict__ row_amax) {
-    tf_mg4::gemm_swiglu_p1_ks2_amax_pers<false, false>(TF_MG4_PASS, row_amax);
-}
-extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(tf_mg4::Pair1Ks2::THREADS, 1)
-    tf_mg4_gemm_swiglu_p1_ks2_amax_cl(TF_MG4_ARGS, uint32_t* __restrict__ row_amax) {
-    tf_mg4::gemm_swiglu_p1_ks2_amax_pers<false, true>(TF_MG4_PASS, row_amax);
+    tf_mg4::gemm<tf_mg4::Pair1Ks2, tf_mg4::SWIGLU, false, true>(TF_MG4_PASS, row_amax);
 }
 
 // Decode and verify two-term tiles, 1 to 256 rows (kernels.zig rows2Pre, gateUp2Rows).
@@ -228,11 +225,11 @@ extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(tf_mg4::G
     (void)alpha2;
     tf_mg4::gemm2_d96_pers<false, false>(codes, xs, inv, w, ws, alpha, 0.0f, out, M, N, K, group);
 }
-extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(tf_mg4::Geo96Swi::THREADS, 1)
+extern "C" __global__ void __launch_bounds__(tf_mg4::Geo96Swi::THREADS, 1)
     tf_mg4_gemm2_d96_sc(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
                         const float* __restrict__ inv, const uint32_t* __restrict__ w, const uint8_t* __restrict__ ws,
                         float alpha, float cap, __nv_bfloat16* __restrict__ out, int M, int N, int K, int group) {
-    tf_mg4::gemm2_d96_pers<false, true>(codes, xs, inv, w, ws, alpha, cap, out, M, N, K, group);
+    tf_mg4::gemm2_d96<false, true>(codes, xs, inv, w, ws, alpha, cap, out, M, N, K, group);
 }
 extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
     tf_mg4_gemm2_sc(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs, const float* __restrict__ inv,
@@ -382,6 +379,26 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
     }
 TF_MG4_SWI_Q2(tf_mg4_gemm2_swiglu_q2, Pair2, 2)
 TF_MG4_SWI_Q2(tf_mg4_gemm2_swiglu_d64_q2, Dec2Swi64, 2)
+extern "C" __global__ void __launch_bounds__(tf_mg4::Geo64SwiKs2::THREADS, 1)
+    tf_mg4_gemm2_swiglu_d64_q2_pers(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                    const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                    const uint8_t* __restrict__ ws, float alpha, const uint32_t* __restrict__ w2,
+                                    const uint8_t* __restrict__ ws2, float alpha2, float g_out,
+                                    uint8_t* __restrict__ codes_out, uint8_t* __restrict__ scales_out, int M, int N,
+                                    int K, int group) {
+    tf_mg4::gemm2_swiglu_d64_q2_pers<false, false>(codes, xs, inv, w, ws, alpha, w2, ws2, alpha2, g_out, codes_out,
+                                                   scales_out, M, N, K, group);
+}
+extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(tf_mg4::Geo64SwiKs2::THREADS, 1)
+    tf_mg4_gemm2_swiglu_d64_q2_cl(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                  const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                  const uint8_t* __restrict__ ws, float alpha, const uint32_t* __restrict__ w2,
+                                  const uint8_t* __restrict__ ws2, float alpha2, float g_out,
+                                  uint8_t* __restrict__ codes_out, uint8_t* __restrict__ scales_out, int M, int N,
+                                  int K, int group) {
+    tf_mg4::gemm2_swiglu_d64_q2_pers<false, true>(codes, xs, inv, w, ws, alpha, w2, ws2, alpha2, g_out, codes_out,
+                                                  scales_out, M, N, K, group);
+}
 TF_MG4_SWI_Q2(tf_mg4_gemm2_swiglu_d16_q2, Dec2Swi16, 1)
 extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(tf_mg4::Geo96Swi::THREADS, 1)
     tf_mg4_gemm2_swiglu_d96_q2(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
@@ -435,6 +452,13 @@ extern "C" __global__ void __launch_bounds__(256, 4)
     }
 TF_MG4_FSK(tf_mg4_gemm2_d16_fsk, Dec2Out16, 1)
 TF_MG4_FSK(tf_mg4_gemm2_d64_fsk, Dec2Out64, 1)
+extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(tf_mg4::Geo64OutKs1::THREADS, 2)
+    tf_mg4_gemm2_d64_fsk_cl(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                            const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                            const uint8_t* __restrict__ ws, float alpha, __nv_bfloat16* __restrict__ out,
+                            float* __restrict__ partials, int M, int N, int K, int z_col, int splits) {
+    tf_mg4::gemm2_d64_fsk_cl<false>(codes, xs, inv, w, ws, alpha, out, partials, M, N, K, z_col, splits);
+}
 TF_MG4_FSK(tf_mg4_gemm2_d192_fsk, Dec2Out192, 1)
 TF_MG4_FSK(tf_mg4_gemm2_fsk, Pair2, 2)
 TF_MG4_FSK(tf_mg4_gemm_p1_fsk, Pair1, 2)
