@@ -12,8 +12,8 @@ namespace rocm {
 
 #if TF_DEVICE_WMMA_GFX12
 
-template <int HALF_TILES, int WM, int WN, int BAND = 4, bool NT = false>
-__device__ __forceinline__ void nv4_fp8_pair_ol64(const Nv4Fp8Args& a) {
+template <int HALF_TILES, int WM, int WN, int BAND = 4, bool NT = false, bool FUSE_Q256 = false>
+__device__ __forceinline__ void nv4_fp8_pair_ol64(const Nv4Fp8Args& a, const Nv4Fp8PairQ256* q256 = nullptr) {
     constexpr int BN_TILES = HALF_TILES * 2;
     constexpr int BN = BN_TILES * 16;
     constexpr int NK = 8;
@@ -156,29 +156,32 @@ __device__ __forceinline__ void nv4_fp8_pair_ol64(const Nv4Fp8Args& a) {
                     nv4f_lds_sync();
                 }
             }
-            return;
+            if constexpr (!FUSE_Q256) return;
         }
     }
 
-    if (!any_live) return;
-    const int t_out = bx * HALF_TILES + wn;
-    if (t_out >= a.tiles) return;
-    const int c16 = lane & 15;
-    const int f = t_out * 16 + c16;
-    const float fg = a.mem[0].cfold[f] * a.mem[0].global;
-    const float fu = a.mem[1].cfold[f] * a.mem[1].global;
-    uint16_t* out = static_cast<uint16_t*>(a.mem[0].out);
-    const int ldo = a.mem[0].ldo;
-    const int rbase = wrow0 + 8 * (lane >> 4);
+    if (any_live) {
+        const int t_out = bx * HALF_TILES + wn;
+        if (t_out < a.tiles) {
+            const int c16 = lane & 15;
+            const int f = t_out * 16 + c16;
+            const float fg = a.mem[0].cfold[f] * a.mem[0].global;
+            const float fu = a.mem[1].cfold[f] * a.mem[1].global;
+            uint16_t* out = static_cast<uint16_t*>(a.mem[0].out);
+            const int ldo = a.mem[0].ldo;
+            const int rbase = wrow0 + 8 * (lane >> 4);
 #pragma unroll
-    for (int e = 0; e < 8; ++e) {
-        const int row = rbase + e;
-        if (row >= a.m) continue;
-        const float xr = a.xsc[row];
-        const float gt = acc0[e] * xr * fg;
-        const float up = acc1[e] * xr * fu;
-        out[static_cast<long long>(row) * ldo + f] = nv4f_bf16_bits(gt / (1.0f + __expf(-gt)) * up);
+            for (int e = 0; e < 8; ++e) {
+                const int row = rbase + e;
+                if (row >= a.m) continue;
+                const float xr = a.xsc[row];
+                const float gt = acc0[e] * xr * fg;
+                const float up = acc1[e] * xr * fu;
+                out[static_cast<long long>(row) * ldo + f] = nv4f_bf16_bits(gt / (1.0f + __expf(-gt)) * up);
+            }
+        }
     }
+    if constexpr (FUSE_Q256) nv4f_pair_q256_tail<BM, WM * WN * 32>(a, q256, bx, by, &ws[0][0]);
 }
 
 template <int BN_TILES, int WM, int WN, int TN, bool BLK256, int BAND = 4, bool NT = false, bool FUSE_POST_Q8 = false>
@@ -494,7 +497,6 @@ __device__ __forceinline__ void nv4_fp8_f64_pair_dec(const Nv4Fp8Args& a) {
             return;
         }
     }
-    if (!any_live) return;
     const int c16 = lane & 15;
     uint16_t* out = static_cast<uint16_t*>(a.mem[0].out);
     const int ldo = a.mem[0].ldo;

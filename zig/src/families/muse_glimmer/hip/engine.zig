@@ -419,7 +419,7 @@ pub const Engine = struct {
             if (qk == null) try e.qkKv(li, inv, rows, prompt, if (use_wide) segments[0].slot else null);
             try e.attend(li, segments, rows, prompt, use_wide, qk);
             try e.projectAdd(d.att, oq, hq, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, !prompt);
-            const fused_pair = rows > 64;
+            const fused_pair = rows <= 20 or rows > 64;
             if (fused_pair) try e.launcher.nvfp4_fp8.goPairQ256(&e.driver, hq.xq, hq.xsc, rows, hidden, .{ l.mlp_gate.partFp8(d.act), l.mlp_up.partFp8(d.act) }, .{ .xq = mq.xq, .xsc = mq.xsc, .ticket = d.pair_ticket }, s.handle) else try e.project(hq.xq, hq.xsc, &.{ l.mlp_gate, l.mlp_up }, &.{ d.act, d.act }, hidden, rows, .swiglu);
             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
             try e.projectAdd(d.act, mq, hq, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, fused_pair);
