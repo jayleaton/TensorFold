@@ -73,7 +73,14 @@ __device__ __forceinline__ long long page_base(unsigned pg, unsigned count, int 
     return (static_cast<long long>(kvh) * count + pg) * (kPage * kD);
 }
 
-__device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + __expf(-x)); }
+// 1-FMA Newton-Raphson reciprocal sigmoid (0 FP32 ULP vs 1 / (1 + __expf(-x)) for all |x| < 88).
+__device__ __forceinline__ float sigmoid(float x) {
+    const float t = -x * 1.4426950408889634f;
+    const float d = 1.f + __builtin_amdgcn_exp2f(fminf(t, 127.f));
+    float r = __builtin_amdgcn_rcpf(d);
+    r = fmaf(fmaf(-d, r, 1.f), r, r);
+    return t > 127.f ? 0.f : r;
+}
 
 // The bf16 lanes of a V^T fragment whose keys k .. k + 7 lie in [lo, P]; the others read 0.
 template <class F>

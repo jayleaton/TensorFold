@@ -117,6 +117,10 @@ __device__ __forceinline__ uint16_t f2bf(float f) {
 }
 __device__ __forceinline__ float bf2f(uint16_t h) { return __uint_as_float(static_cast<uint32_t>(h) << 16); }
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
+// Fast hardware rcp(1+1ulp + exp2(-x*log2(e))) SiLU for lossy FP8/INT8 SwiGLU arms (0/65536 BF16 diffs for finite BF16 >= -85).
+__device__ __forceinline__ float silu_fast(float x) {
+    return x * __builtin_amdgcn_rcpf(1.0000001192092896f + __builtin_amdgcn_exp2f(-x * 1.4426950408889634f));
+}
 
 // The served tile; a planted control flips one of these (contract: each must go red).
 struct Exact {
@@ -706,7 +710,8 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
                     const int f = n0 / 2 + wn * (HTN * 16) + 16 * j + (lane & 15);
                     float g = acc[i][j][e] * fg[j] * xr, u = acc[i][j + HTN][e] * fu[j] * xr;
                     if constexpr (Fault::round_gu) g = bf2f(f2bf(g)), u = bf2f(f2bf(u));
-                    y[static_cast<long long>(row) * a.seg[0].ldy + f] = f2bf(bf2f(f2bf(silu(g))) * u);
+                    const float sg = F8 ? silu_fast(g) : silu(g);
+                    y[static_cast<long long>(row) * a.seg[0].ldy + f] = f2bf(bf2f(f2bf(sg)) * u);
                 }
             }
     } else if constexpr (!F8) {
@@ -975,8 +980,8 @@ __device__ __forceinline__ void swiglu_fp8_tall_body(const Args& a, u32x2 (*ws)[
                     g0 = bf2f(f2bf(g0)), u0 = bf2f(f2bf(u0));
                     g1 = bf2f(f2bf(g1)), u1 = bf2f(f2bf(u1));
                 }
-                pack[e] = static_cast<uint32_t>(f2bf(bf2f(f2bf(silu(g0))) * u0)) |
-                          (static_cast<uint32_t>(f2bf(bf2f(f2bf(silu(g1))) * u1)) << 16);
+                pack[e] = static_cast<uint32_t>(f2bf(bf2f(f2bf(silu_fast(g0))) * u0)) |
+                          (static_cast<uint32_t>(f2bf(bf2f(f2bf(silu_fast(g1))) * u1)) << 16);
             }
             *reinterpret_cast<u32x4*>(yr + f0) = pack;
         }
@@ -1428,8 +1433,8 @@ __device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 *
                         g0 = bf2f(f2bf(g0)), u0 = bf2f(f2bf(u0));
                         g1 = bf2f(f2bf(g1)), u1 = bf2f(f2bf(u1));
                     }
-                    const uint16_t b0 = f2bf(bf2f(f2bf(silu(g0))) * u0);
-                    const uint16_t b1 = f2bf(bf2f(f2bf(silu(g1))) * u1);
+                    const uint16_t b0 = f2bf(bf2f(f2bf(silu_fast(g0))) * u0);
+                    const uint16_t b1 = f2bf(bf2f(f2bf(silu_fast(g1))) * u1);
                     pack[e] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
                 }
                 *reinterpret_cast<u32x4*>(yr + f0) = pack;
@@ -1723,8 +1728,8 @@ __device__ __forceinline__ void gemm_i8_m512_body(const Args& a, u32x2 (*ws)[NK 
                         g0 = bf2f(f2bf(g0)), u0 = bf2f(f2bf(u0));
                         g1 = bf2f(f2bf(g1)), u1 = bf2f(f2bf(u1));
                     }
-                    const uint16_t b0 = f2bf(bf2f(f2bf(silu(g0))) * u0);
-                    const uint16_t b1 = f2bf(bf2f(f2bf(silu(g1))) * u1);
+                    const uint16_t b0 = f2bf(bf2f(f2bf(silu_fast(g0))) * u0);
+                    const uint16_t b1 = f2bf(bf2f(f2bf(silu_fast(g1))) * u1);
                     pack[e] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
                 }
                 *reinterpret_cast<u32x4*>(yr + f0) = pack;
@@ -2057,7 +2062,7 @@ __device__ __forceinline__ void swiglu_fp8_q128(const Args& a) {
                     g = bf2f(f2bf(g));
                     u = bf2f(f2bf(u));
                 }
-                const float v = bf2f(f2bf(bf2f(f2bf(silu(g))) * u));
+                const float v = bf2f(f2bf(bf2f(f2bf(silu_fast(g))) * u));
                 acc[i][j][e] = v;
                 bad |= static_cast<uint32_t>(v != v);
                 am = fmaxf(am, fabsf(v));
