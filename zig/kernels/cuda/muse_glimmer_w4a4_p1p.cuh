@@ -274,4 +274,166 @@ __device__ __forceinline__ void gemm_swiglu_p1_amax(const uint8_t* __restrict__ 
     tf_common::pdl_launch();
 }
 
+constexpr int P1KS2_PERS_SMEM = Pair1Ks2::SMEM + 16;
+static_assert(P1KS2_PERS_SMEM == 92256 && P1KS2_PERS_SMEM <= 101376);
+
+// Persistent 2-CTA cluster-locked one-term KS=2 BF16 GEMM (M=129..256, 0 spills); bit-exact to gemm_p1_ks2.
+template <bool B1 = false>
+__device__ __forceinline__ void gemm_p1_ks2_pers_cl(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                                    const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                                    const uint8_t* __restrict__ ws, float alpha,
+                                                    __nv_bfloat16* __restrict__ out, int M, int N, int K,
+                                                    int n_chunks) {
+    using G = Pair1Ks2;
+    constexpr int BM = G::BM, BN = G::BN, STAGES = G::STAGES, MT = G::MT, NT = G::NT, NB = G::NB;
+    constexpr int WM = G::WM, WN = G::WN, WARPS = G::WARPS, BYTES = G::BYTES;
+    using Stage = typename G::Stage;
+    extern __shared__ __align__(128) unsigned char smem_raw[];
+    Stage* st = reinterpret_cast<Stage*>(smem_raw);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+    const int wm = warp / WN, wn = warp % WN, KG = K / 64, nsteps = KG / 2, NBt = (N + 63) / 64;
+    const int rows_t = (M + BM - 1) / BM, rt_pairs = (rows_t + 1) >> 1;
+    const int cl_id = blockIdx.x >> 1, rank = blockIdx.x & 1;
+    const int rt = (cl_id % rt_pairs) * 2 + rank, chunk = cl_id / rt_pairs, m0 = rt * BM;
+    const int n_tiles = (N + BN - 1) / BN;
+    const int tile_beg = (chunk * n_tiles) / n_chunks, tile_end = ((chunk + 1) * n_tiles) / n_chunks;
+    const uint32_t base = shared_of(smem_raw), full = base + G::BAR, empty = full + STAGES * 8;
+    const uint32_t peer = empty + STAGES * 8;
+    if (tid == 0) {
+#pragma unroll
+        for (int s = 0; s < STAGES; ++s) {
+            mbar_init(full + s * 8, 1);
+            mbar_init(empty + s * 8, WARPS);
+        }
+        mbar_init(peer, 1);
+        asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+    }
+    cluster_sync();
+    tf_common::pdl_wait();
+    if (warp == WARPS) {
+        constexpr int total_pieces = 2 + 2 * NB;
+        const int rt_a = min(rt, (M - 1) >> 7);
+        const uint8_t* a_src = nullptr;
+        uint32_t dst = 0, stride = 0, xfer = 0;
+        uint64_t pol = 0;
+        int bt = 0, sc = 0;
+        if (lane < total_pieces) {
+            if (lane < 2) {
+                const bool is_sa = lane == 1;
+                stride = is_sa ? 1024 : 8192;
+                xfer = stride;
+                a_src = (is_sa ? xs : codes) + static_cast<size_t>(rt_a) * KG * (is_sa ? 512 : 4096);
+                dst = is_sa ? offsetof(Stage, sa) : offsetof(Stage, a);
+                pol = tf_common::l2_evict_last_policy();
+            } else {
+                const int bi = lane - 2;
+                bt = bi % NB;
+                sc = bi / NB;
+                stride = sc ? 512 : 4096;
+                xfer = stride;
+                dst = sc ? offsetof(Stage, sb) + bt * 512 : offsetof(Stage, b) + bt * 4096;
+                pol = l2_evict_normal();
+            }
+        }
+        const uint8_t* b_root = sc ? ws : reinterpret_cast<const uint8_t*>(w);
+        int gstep = 0;
+        for (int tile_id = tile_beg; tile_id < tile_end; ++tile_id) {
+            const int tidx = tile_id - tile_beg;
+            if (tidx > 0) {
+                if (lane == 0) {
+                    mbar_arrive_peer(peer, static_cast<uint32_t>(rank ^ 1));
+                    mbar_wait(peer, (tidx - 1) & 1);
+                }
+                __syncwarp();
+            }
+            const int wtile = min(tile_id * NB + bt, NBt - 1);
+            const uint8_t* b_src = b_root + static_cast<size_t>(wtile) * KG * (sc ? 256 : 2048);
+            const uint8_t* src = lane < 2 ? a_src : b_src;
+            for (int step = 0; step < nsteps; ++step, ++gstep) {
+                const int s = gstep % STAGES;
+                if (gstep >= STAGES) mbar_wait(empty + s * 8, (gstep / STAGES - 1) & 1);
+                const uint32_t bar = full + s * 8;
+                if (lane == 0) mbar_expect(bar, BYTES);
+                __syncwarp();
+                if (lane < total_pieces)
+                    bulk(base + s * BYTES + dst, src + static_cast<size_t>(step) * stride, xfer, bar, pol);
+            }
+        }
+        for (int ds = gstep > STAGES ? gstep - STAGES : 0; ds < gstep; ++ds)
+            mbar_wait(full + (ds % STAGES) * 8, (ds / STAGES) & 1);
+        return;
+    }
+    const int lrow = (lane & 7) + ((lane >> 3) & 1) * 8, lchunk = lane >> 4;
+#if !TF_QMM_FRAG
+    const uint32_t sel = 0x6420u + (t >> 1) * 0x1111u;
+    const int sh = 4 * (t & 1);
+#endif
+    for (int tile_id = tile_beg; tile_id < tile_end; ++tile_id) {
+        const int tidx = tile_id - tile_beg;
+        float acc[MT][NT][4];
+#pragma unroll
+        for (int i = 0; i < MT; ++i)
+#pragma unroll
+            for (int j = 0; j < NT; ++j)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+        for (int step = 0; step < nsteps; ++step) {
+            const int gstep = tidx * nsteps + step, s = gstep % STAGES;
+            mbar_wait(full + s * 8, (gstep / STAGES) & 1);
+            const Stage& p = st[s];
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                uint2 b[NT];
+                uint32_t sb[NT];
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    const int nt = wn * NT + j;
+#if TF_QMM_FRAG
+                    b[j] = p.b[nt >> 3][u][(nt & 7) * 32 + g * 4 + t];
+#else
+                    b[j] = B1 ? frag_b1(&p.b[nt >> 3][u][(nt & 7) * 32], g, t)
+                              : frag_b2(&p.b[nt >> 3][u][(nt & 7) * 32], g, sel, sh);
+#endif
+                    sb[j] = p.sb[nt >> 3][u][(nt & 7) * 8 + g];
+                }
+                uint32_t a[2][4], sa[2];
+                const int r0_0 = wm * (BM / WM), r_0 = r0_0 + lrow;
+                qmm_frag::ldmatrix4(a[0], &p.a[0][u][r_0][mma4::chunk<mma4::A4>(r_0, lchunk)]);
+                sa[0] = p.sa[0][u][r0_0 + g + (t & 1) * 8];
+#pragma unroll
+                for (int i = 0; i < MT; ++i) {
+                    const int cur = i & 1;
+                    if (i + 1 < MT) {
+                        const int nxt = cur ^ 1, nr0 = wm * (BM / WM) + (i + 1) * 16, nr = nr0 + lrow;
+                        qmm_frag::ldmatrix4(a[nxt], &p.a[0][u][nr][mma4::chunk<mma4::A4>(nr, lchunk)]);
+                        sa[nxt] = p.sa[0][u][nr0 + g + (t & 1) * 8];
+                    }
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) mma4::mma_fp4(acc[i][j], a[cur], b[j].x, b[j].y, sa[cur], sb[j]);
+                }
+            }
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+            __syncwarp();
+            if (lane == 0) mbar_arrive(empty + s * 8);
+        }
+        const int n0 = tile_id * BN;
+#pragma unroll
+        for (int i = 0; i < MT; ++i)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int row = m0 + wm * (BM / WM) + i * 16 + g + h * 8;
+                if (row >= M) continue;
+                const float iv = inv ? inv[row] : 1.0f;
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    const int col = n0 + (wn * NT + j) * 8 + t * 2;
+                    if (col >= N) continue;
+                    *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(row) * N + col) =
+                        __floats2bfloat162_rn(acc[i][j][2 * h] * alpha * iv, acc[i][j][2 * h + 1] * alpha * iv);
+                }
+            }
+    }
+    tf_common::pdl_launch();
+}
+
 }  // namespace tf_mg4

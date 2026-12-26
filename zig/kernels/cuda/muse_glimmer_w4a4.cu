@@ -11,6 +11,7 @@
 #include "muse_glimmer_w4a4_lm.cuh"
 #include "muse_glimmer_w4a4_p1p.cuh"
 #include "muse_glimmer_w4a4_topk.cuh"
+#include "muse_glimmer_w4a4_lm2_topk.cuh"
 #include "muse_glimmer_w4a4_draft.cuh"
 
 // Static scale rows (the serving package\x27s input_scale, g = 1 / input_scale), laid out by put() for the GEMMs.
@@ -197,6 +198,11 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Pair1Swi::THREADS, 2) tf_mg
 }
 extern "C" __global__ void __launch_bounds__(tf_mg4::Pair1Ks2::THREADS, 1) tf_mg4_gemm_p1_ks2(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Pair1Ks2, tf_mg4::BF16>(TF_MG4_PASS);
+}
+extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(tf_mg4::Pair1Ks2::THREADS, 1)
+    tf_mg4_gemm_p1_ks2_pers_cl(TF_MG4_ARGS) {
+    (void)w2; (void)ws2; (void)alpha2;
+    tf_mg4::gemm_p1_ks2_pers_cl<false>(codes, xs, inv, w, ws, alpha, out, M, N, K, group);
 }
 extern "C" __global__ void __launch_bounds__(tf_mg4::Pair1Ks2::THREADS, 1)
     tf_mg4_gemm_swiglu_p1_ks2_amax(TF_MG4_ARGS, uint32_t* __restrict__ row_amax) {
@@ -411,35 +417,40 @@ extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(tf_mg4::G
                                             M, N, K, group);
 }
 
-extern "C" __global__ void __launch_bounds__(256, 4)
-    tf_mg4_draft_conv_quant1(const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ D,
-                             const __nv_bfloat16* __restrict__ base, int rows, int width, int block, int groups,
-                             int side, int taps, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
-                             float* __restrict__ inv) {
-    tf_mg4::draft_conv_quant1(X, D, base, rows, width, block, groups, side, taps, codes, scales, inv);
-}
-
-extern "C" __global__ void __launch_bounds__(256, 4)
-    tf_mg4_draft_conv_add_norm_quant1(__nv_bfloat16* __restrict__ R, const __nv_bfloat16* __restrict__ Y_in,
-                                      const __nv_bfloat16* __restrict__ D, const __nv_bfloat16* __restrict__ base,
-                                      const __nv_bfloat16* __restrict__ w, __nv_bfloat16* __restrict__ X, int rows,
-                                      int width, int block, int groups, int side, int taps, float eps,
-                                      uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
-                                      float* __restrict__ inv) {
-    tf_mg4::draft_conv_add_norm_quant1(R, Y_in, D, base, w, X, rows, width, block, groups, side, taps, eps, codes,
-                                       scales, inv);
-}
-
-extern "C" __global__ void __launch_bounds__(256, 4)
-    tf_mg4_draft_tail_dual_norm_quant1(const __nv_bfloat16* __restrict__ R, const __nv_bfloat16* __restrict__ Y_in,
-                                       const __nv_bfloat16* __restrict__ D, const __nv_bfloat16* __restrict__ base,
-                                       const __nv_bfloat16* __restrict__ w_sel, const float* __restrict__ w_head,
-                                       __nv_bfloat16* __restrict__ tk_sel, int streams, int width, int block,
-                                       int groups, int side, int taps, float eps, uint8_t* __restrict__ codes,
-                                       uint8_t* __restrict__ scales, float* __restrict__ inv) {
-    tf_mg4::draft_tail_dual_norm_quant1(R, Y_in, D, base, w_sel, w_head, tk_sel, streams, width, block, groups, side,
-                                        taps, eps, codes, scales, inv);
-}
+#define TF_MG4_DRAFT_Q(sfx, TWO)                                                                                     \
+    extern "C" __global__ void __launch_bounds__(256, 4)                                                             \
+        tf_mg4_draft_conv_quant##sfx(const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ D,       \
+                                     const __nv_bfloat16* __restrict__ base, int rows, int width, int block,         \
+                                     int groups, int side, int taps, uint8_t* __restrict__ codes,                    \
+                                     uint8_t* __restrict__ scales, float* __restrict__ inv) {                        \
+        tf_mg4::draft_conv_quant<TWO>(X, D, base, rows, width, block, groups, side, taps, codes, scales, inv);       \
+    }                                                                                                                \
+    extern "C" __global__ void __launch_bounds__(256, 4)                                                             \
+        tf_mg4_draft_conv_add_norm_quant##sfx(__nv_bfloat16* __restrict__ R, const __nv_bfloat16* __restrict__ Y_in, \
+                                              const __nv_bfloat16* __restrict__ D,                                   \
+                                              const __nv_bfloat16* __restrict__ base,                                \
+                                              const __nv_bfloat16* __restrict__ w, __nv_bfloat16* __restrict__ X,    \
+                                              int rows, int width, int block, int groups, int side, int taps,        \
+                                              float eps, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,  \
+                                              float* __restrict__ inv) {                                             \
+        tf_mg4::draft_conv_add_norm_quant<TWO>(R, Y_in, D, base, w, X, rows, width, block, groups, side, taps, eps,  \
+                                               codes, scales, inv);                                                  \
+    }                                                                                                                \
+    extern "C" __global__ void __launch_bounds__(256, 4)                                                             \
+        tf_mg4_draft_tail_dual_norm_quant##sfx(const __nv_bfloat16* __restrict__ R,                                  \
+                                               const __nv_bfloat16* __restrict__ Y_in,                               \
+                                               const __nv_bfloat16* __restrict__ D,                                  \
+                                               const __nv_bfloat16* __restrict__ base,                               \
+                                               const __nv_bfloat16* __restrict__ w_sel,                              \
+                                               const float* __restrict__ w_head, __nv_bfloat16* __restrict__ tk_sel, \
+                                               int streams, int width, int block, int groups, int side, int taps,    \
+                                               float eps, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales, \
+                                               float* __restrict__ inv) {                                            \
+        tf_mg4::draft_tail_dual_norm_quant<TWO>(R, Y_in, D, base, w_sel, w_head, tk_sel, streams, width, block,      \
+                                                groups, side, taps, eps, codes, scales, inv);                        \
+    }
+TF_MG4_DRAFT_Q(1, false)
+TF_MG4_DRAFT_Q(2, true)
 
 // Batch-invariant Fixed-Zone Split-K two-term GEMMs and deterministic fixup.
 #define TF_MG4_FSK(name, G, B)                                                                                    \
@@ -476,6 +487,7 @@ TF_MG4_TOPK(tf_mg4_gemm_p1_topk16, (tf_mg4::gemm_p1_topk16<false, false>), Pair1
 TF_MG4_TOPK(tf_mg4_gemm_p1_topk16_cl, (tf_mg4::gemm_p1_topk16<false, true>), Pair1Topk, 2, __cluster_dims__(2, 1, 1))
 TF_MG4_TOPK(tf_mg4_gemm_p1_topk16_ks2, (tf_mg4::gemm_p1_topk16_ks2<false, false>), Pair1TopkKs2, 1, )
 TF_MG4_TOPK(tf_mg4_gemm_p1_topk16_ks2_cl, (tf_mg4::gemm_p1_topk16_ks2<false, true>), Pair1TopkKs2, 1, __cluster_dims__(2, 1, 1))
+TF_MG4_TOPK(tf_mg4_gemm2_d16_topk16, (tf_mg4::gemm2_d16_topk16<false>), Geo16LmKs2, 1, )
 
 #define TF_MG4_SWI_P1(name, G, CL, CL_ATTR)                                                                          \
     extern "C" __global__ void CL_ATTR __launch_bounds__(tf_mg4::G::THREADS, 1)                                      \

@@ -30,10 +30,13 @@ pub const W4a4 = struct {
     quant: Function, quant_row: Function, quant_row_amax: Function,
     gemm: Function, gemm_narrow: Function, gemm_swiglu: Function,
     gemm_p1: Function, gemm_p1_fsk: Function, gemm_p1_ks2: Function, gemm_p1_ks2_fsk: Function,
+    gemm_p1_ks2_pers_cl: Function,
     gemm_swiglu_p1_ks2_amax: Function, gemm_p1_topk16: Function, gemm_p1_topk16_cl: Function,
-    gemm_p1_topk16_ks2: Function, gemm_p1_topk16_ks2_cl: Function, topk16_merge: Function, gemm_swiglu_p1: Function,
+    gemm_p1_topk16_ks2: Function, gemm_p1_topk16_ks2_cl: Function, gemm2_d16_topk16: Function,
+    topk16_merge: Function, gemm_swiglu_p1: Function,
     gemm_swiglu_p1_d64_amax: Function, gemm_swiglu_p1_d64_amax_cl: Function, gemm_swiglu_p1_d128_amax_cl: Function,
     draft_conv_quant1: Function, draft_conv_add_norm_quant1: Function, draft_tail_dual_norm_quant1: Function,
+    draft_conv_quant2: Function, draft_conv_add_norm_quant2: Function, draft_tail_dual_norm_quant2: Function,
     quant_row2: Function, quant_row2_amax: Function,
     gemm2: Function, gemm2_narrow: Function, gemm_swiglu_decode: Function,
     gemm2_swiglu: Function, gemm2_swiglu_amax: Function, gemm2_swiglu_q2: Function,
@@ -74,9 +77,11 @@ pub const W4a4 = struct {
     pub const smem_p1: u32 = 5 * (bm * 32 + bm * 4 + 2 * (2048 + 256)) + 5 * 16;
     pub const smem_p1_swi: u32 = 4 * (bm * 32 + bm * 4 + 2 * (2048 + 256)) + 4 * 16;
     pub const smem_p1_ks2: u32 = 5 * 2 * (bm * 32 + bm * 4 + 2 * (2048 + 256)) + 5 * 16;
+    pub const smem_p1_ks2_pers: u32 = smem_p1_ks2 + 16;
     pub const smem_p1_topk: u32 = 48640;
     pub const smem_p1_topk_ks2: u32 = 96256;
     pub const smem_p1_topk_ks2_cl: u32 = 96272;
+    pub const smem2_d16_topk16: u32 = 75312;
     pub const smem_p1_d64_amax: u32 = 97920;
     pub const smem_p1_d128_amax: u32 = 94304;
     /// Two-term rows, stages of `ks` steps: 2 x `bm_t` rows (36 B/row), `tiles` weights (2304 B), 2 mbarriers.
@@ -130,15 +135,20 @@ pub const W4a4 = struct {
             .gemm_narrow = try mod.function("tf_mg4_gemm_narrow"), .gemm_swiglu = try mod.function("tf_mg4_gemm_swiglu"),
             .gemm_p1 = try mod.function("tf_mg4_gemm_p1"), .gemm_p1_fsk = try mod.function("tf_mg4_gemm_p1_fsk"),
             .gemm_p1_ks2 = try mod.function("tf_mg4_gemm_p1_ks2"), .gemm_p1_ks2_fsk = try mod.function("tf_mg4_gemm_p1_ks2_fsk"),
+            .gemm_p1_ks2_pers_cl = try mod.function("tf_mg4_gemm_p1_ks2_pers_cl"),
             .gemm_swiglu_p1_ks2_amax = try mod.function("tf_mg4_gemm_swiglu_p1_ks2_amax"),
             .gemm_p1_topk16 = try mod.function("tf_mg4_gemm_p1_topk16"), .gemm_p1_topk16_cl = try mod.function("tf_mg4_gemm_p1_topk16_cl"),
             .gemm_p1_topk16_ks2 = try mod.function("tf_mg4_gemm_p1_topk16_ks2"), .gemm_p1_topk16_ks2_cl = try mod.function("tf_mg4_gemm_p1_topk16_ks2_cl"),
+            .gemm2_d16_topk16 = try mod.function("tf_mg4_gemm2_d16_topk16"),
             .topk16_merge = try mod.function("tf_mg4_topk16_merge"), .gemm_swiglu_p1 = try mod.function("tf_mg4_gemm_swiglu_p1"),
             .gemm_swiglu_p1_d64_amax = try mod.function("tf_mg4_gemm_swiglu_p1_d64_amax"), .gemm_swiglu_p1_d64_amax_cl = try mod.function("tf_mg4_gemm_swiglu_p1_d64_amax_cl"),
             .gemm_swiglu_p1_d128_amax_cl = try mod.function("tf_mg4_gemm_swiglu_p1_d128_amax_cl"),
             .draft_conv_quant1 = try mod.function("tf_mg4_draft_conv_quant1"),
             .draft_conv_add_norm_quant1 = try mod.function("tf_mg4_draft_conv_add_norm_quant1"),
             .draft_tail_dual_norm_quant1 = try mod.function("tf_mg4_draft_tail_dual_norm_quant1"),
+            .draft_conv_quant2 = try mod.function("tf_mg4_draft_conv_quant2"),
+            .draft_conv_add_norm_quant2 = try mod.function("tf_mg4_draft_conv_add_norm_quant2"),
+            .draft_tail_dual_norm_quant2 = try mod.function("tf_mg4_draft_tail_dual_norm_quant2"),
             .quant_row2 = try mod.function("tf_mg4_quant_row2"), .quant_row2_amax = try mod.function("tf_mg4_quant_row2_amax"),
             .gemm2 = try mod.function("tf_mg4_gemm2"), .gemm2_narrow = try mod.function("tf_mg4_gemm2_narrow"),
             .gemm_swiglu_decode = try mod.function("tf_mg4_gemm_swiglu_decode"),
@@ -174,9 +184,11 @@ pub const W4a4 = struct {
         for ([_]struct { Function, u32 }{
             .{ q.gemm, smem }, .{ q.gemm_narrow, smem_narrow }, .{ q.gemm_swiglu, smem },
             .{ q.gemm_p1, smem_p1 }, .{ q.gemm_p1_fsk, smem_p1 }, .{ q.gemm_p1_ks2, smem_p1_ks2 },
-            .{ q.gemm_p1_ks2_fsk, smem_p1_ks2 }, .{ q.gemm_swiglu_p1_ks2_amax, smem_p1_ks2 },
+            .{ q.gemm_p1_ks2_fsk, smem_p1_ks2 }, .{ q.gemm_p1_ks2_pers_cl, smem_p1_ks2_pers },
+            .{ q.gemm_swiglu_p1_ks2_amax, smem_p1_ks2 },
             .{ q.gemm_p1_topk16, smem_p1_topk }, .{ q.gemm_p1_topk16_cl, smem_p1_topk },
             .{ q.gemm_p1_topk16_ks2, smem_p1_topk_ks2 }, .{ q.gemm_p1_topk16_ks2_cl, smem_p1_topk_ks2_cl },
+            .{ q.gemm2_d16_topk16, smem2_d16_topk16 },
             .{ q.gemm_swiglu_p1, smem_p1_swi }, .{ q.gemm_swiglu_p1_d64_amax, smem_p1_d64_amax },
             .{ q.gemm_swiglu_p1_d64_amax_cl, smem_p1_d64_amax }, .{ q.gemm_swiglu_p1_d128_amax_cl, smem_p1_d128_amax },
             .{ q.gemm2, smem2 }, .{ q.gemm2_narrow, smem2_narrow }, .{ q.gemm_swiglu_decode, smem_decode },
@@ -238,8 +250,9 @@ pub const W4a4 = struct {
     }
     /// Fixed-Zone Split-K plan: cols [0, z_col) full K, cols [z_col, N) split K (`splits` chunks); bit-exact across M.
     pub const FskPlan = struct { z_col: usize, splits: usize };
-    pub fn fskPlan(w: cuda.qmmf.Weight) ?FskPlan {
+    pub fn fskPlan(w: cuda.qmmf.Weight, rows: usize) ?FskPlan {
         if (w.n == 6656 and w.k == 19968) return .{ .z_col = 6144, .splits = 6 };
+        if (w.n == 1664 and w.k == 6656 and rows <= 16) return .{ .z_col = 0, .splits = 2 };
         return null;
     }
 
@@ -270,7 +283,7 @@ pub const W4a4 = struct {
 
     /// Two-term GEMM on quantized rows, using Fixed-Zone Split-K when `partials != 0` and shape has a plan.
     pub fn rows2PreSk(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, partials: u64, rows: usize) !void {
-        if (partials != 0) if (fskPlan(w)) |pl| {
+        if (partials != 0) if (fskPlan(w, rows)) |pl| {
             var r0: usize = 0;
             while (r0 < rows) : (r0 += 256) {
                 const n = @min(256, rows - r0);

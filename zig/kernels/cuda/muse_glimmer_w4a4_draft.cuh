@@ -30,10 +30,11 @@ __device__ __forceinline__ void conv_chunk8(const __nv_bfloat16* __restrict__ X,
     }
 }
 
-// Quantize one row staged in s_row[width / 8] using row amax; bit-exact to tf_mg4_quant_row.
-__device__ __forceinline__ void quant1_from_smem(const uint4* s_row, float amax, float* red, int row, int width,
-                                                 uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
-                                                 float* __restrict__ inv) {
+// Quantize one row staged in s_row[width / 8] using row amax; bit-exact to tf_mg4_quant_row / tf_mg4_quant_row2.
+template <bool TWO>
+__device__ __forceinline__ void quant_from_smem(const uint4* s_row, float amax, float* red, int row, int width,
+                                                uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                                                float* __restrict__ inv) {
 #pragma unroll
     for (int o = 16; o; o >>= 1) amax = max_nan(amax, __shfl_xor_sync(0xffffffffu, amax, o));
     if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = amax;
@@ -43,23 +44,38 @@ __device__ __forceinline__ void quant1_from_smem(const uint4* s_row, float amax,
     for (int w = 1; w < 8; ++w) amax = max_nan(amax, red[w]);
     const float g = 2688.0f / fmaxf(amax, 1e-12f);
     if (threadIdx.x == 0) inv[row] = 1.0f / g;
-    const int nb = width / 16, nb_up = (nb + 31) & ~31, kg = width / 64;
-    for (int blk = threadIdx.x; blk < nb_up; blk += 256) {
-        const bool act = blk < nb;
-        uint2 wq = make_uint2(0, 0);
-        uint32_t sf = 0;
-        if (act) sf = block4(s_row + 2 * blk, g, wq);
-        put_coal(codes, scales, row, blk >> 2, blk & 3, kg, wq, sf, act);
+    const int nb = width / 16, nb_up = (nb + 31) & ~31;
+    if constexpr (!TWO) {
+        const int kg = width / 64;
+        for (int blk = threadIdx.x; blk < nb_up; blk += 256) {
+            const bool act = blk < nb;
+            uint2 wq = make_uint2(0, 0);
+            uint32_t sf = 0;
+            if (act) sf = block4(s_row + 2 * blk, g, wq);
+            put_coal(codes, scales, row, blk >> 2, blk & 3, kg, wq, sf, act);
+        }
+    } else {
+        const int kg2 = width / 32;
+        for (int blk = threadIdx.x; blk < nb_up; blk += 256) {
+            const bool act = blk < nb;
+            uint2 q0 = make_uint2(0, 0), q1 = make_uint2(0, 0);
+            uint32_t sf0 = 0, sf1 = 0;
+            if (act) block4_2term_smem(s_row + 2 * blk, g, q0, sf0, q1, sf1);
+            const int g2 = (blk >> 2) * 2, c = blk & 3;
+            put_coal(codes, scales, row, g2, c, kg2, q0, sf0, act);
+            put_coal(codes, scales, row, g2 + 1, c, kg2, q1, sf1, act);
+        }
     }
 }
 
-// Fused conv_vec8(side) + tf_mg4_quant_row: 1 CTA/row, dynamic SMEM width*2 B, bit-exact to the two launches.
-__device__ __forceinline__ void draft_conv_quant1(const __nv_bfloat16* __restrict__ X,
-                                                  const __nv_bfloat16* __restrict__ D,
-                                                  const __nv_bfloat16* __restrict__ base, int rows, int width,
-                                                  int block, int groups, int side, int taps,
-                                                  uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
-                                                  float* __restrict__ inv) {
+// Fused conv_vec8(side) + quant1/quant2: 1 CTA/row, dynamic SMEM width*2 B, bit-exact to the two launches.
+template <bool TWO>
+__device__ __forceinline__ void draft_conv_quant(const __nv_bfloat16* __restrict__ X,
+                                                 const __nv_bfloat16* __restrict__ D,
+                                                 const __nv_bfloat16* __restrict__ base, int rows, int width,
+                                                 int block, int groups, int side, int taps,
+                                                 uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                                                 float* __restrict__ inv) {
     tf_common::pdl_wait();
     tf_common::pdl_launch();
     const int r = blockIdx.x;
@@ -82,11 +98,12 @@ __device__ __forceinline__ void draft_conv_quant1(const __nv_bfloat16* __restric
 #pragma unroll
         for (int e = 0; e < 8; ++e) amax = max_nan(amax, fabsf(yf[e]));
     }
-    quant1_from_smem(s_row, amax, red, r, width, codes, scales, inv);
+    quant_from_smem<TWO>(s_row, amax, red, r, width, codes, scales, inv);
 }
 
-// Fused optional conv_vec8(Y_in, side) + tf_rcd_add_norm(R, yc, w, X) + optional tf_mg4_quant_row(X); bit-exact.
-__device__ __forceinline__ void draft_conv_add_norm_quant1(
+// Fused optional conv_vec8(Y_in, side) + tf_rcd_add_norm(R, yc, w, X) + optional quant1/quant2; bit-exact.
+template <bool TWO>
+__device__ __forceinline__ void draft_conv_add_norm_quant(
     __nv_bfloat16* __restrict__ R, const __nv_bfloat16* __restrict__ Y_in, const __nv_bfloat16* __restrict__ D,
     const __nv_bfloat16* __restrict__ base, const __nv_bfloat16* __restrict__ w, __nv_bfloat16* __restrict__ X,
     int rows, int width, int block, int groups, int side, int taps, float eps, uint8_t* __restrict__ codes,
@@ -152,11 +169,12 @@ __device__ __forceinline__ void draft_conv_add_norm_quant1(
             for (int e = 0; e < 8; ++e) amax = max_nan(amax, fabsf(xf[e]));
         }
     }
-    if (do_q) quant1_from_smem(s_row, amax, part, r, width, codes, scales, inv);
+    if (do_q) quant_from_smem<TWO>(s_row, amax, part, r, width, codes, scales, inv);
 }
 
-// Fused drafter tail: conv(Y_in) + R -> pack rows 1..block-1 -> tk_sel (bf16 norm) + head (f32 norm) -> quant1.
-__device__ __forceinline__ void draft_tail_dual_norm_quant1(
+// Fused drafter tail: conv(Y_in) + R -> pack rows 1..block-1 -> tk_sel (bf16 norm) + head (f32 norm) -> quant1/quant2.
+template <bool TWO>
+__device__ __forceinline__ void draft_tail_dual_norm_quant(
     const __nv_bfloat16* __restrict__ R, const __nv_bfloat16* __restrict__ Y_in,
     const __nv_bfloat16* __restrict__ D, const __nv_bfloat16* __restrict__ base,
     const __nv_bfloat16* __restrict__ w_sel, const float* __restrict__ w_head, __nv_bfloat16* __restrict__ tk_sel,
@@ -210,7 +228,7 @@ __device__ __forceinline__ void draft_tail_dual_norm_quant1(
 #pragma unroll
         for (int e = 0; e < 8; ++e) amax = max_nan(amax, fabsf(hf[e]));
     }
-    quant1_from_smem(s_row, amax, part, b, width, codes, scales, inv);
+    quant_from_smem<TWO>(s_row, amax, part, b, width, codes, scales, inv);
 }
 
 }  // namespace tf_mg4
