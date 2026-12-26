@@ -36,6 +36,8 @@ pub const Weights = struct {
     selector: Projection = undefined, // hidden_projection: hidden -> rank
     predecessor: []u16 = &.{}, // codebooks (vocab, rank) bf16, on the host
     successor: []u16 = &.{},
+    predecessor_dev: u64 = 0, // optional device copies of the bf16 codebooks for in-graph greedy selection
+    successor_dev: u64 = 0,
     layers: []Layer = &.{},
 
     pub fn deinit(w: *Weights) void {
@@ -288,6 +290,21 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []co
     w.selector = try l.linear("candidate_selector.hidden_projection.weight", s.rank, s.hidden);
     w.predecessor = try l.hostBf16("candidate_selector.predecessor_codebook", &.{ s.vocab, s.rank });
     w.successor = try l.hostBf16("candidate_selector.successor_codebook", &.{ s.vocab, s.rank });
+    const cb_bytes = s.vocab * s.rank * 2;
+    if (cb_bytes > 0 and cb_bytes * 2 <= 512 * 1024 * 1024) {
+        var pb = try hip.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(w.predecessor));
+        w.buffers.append(gpa, pb) catch |err| {
+            pb.free();
+            return err;
+        };
+        w.predecessor_dev = pb.base();
+        var sb = try hip.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(w.successor));
+        w.buffers.append(gpa, sb) catch |err| {
+            sb.free();
+            return err;
+        };
+        w.successor_dev = sb.base();
+    }
     w.layers = try gpa.alloc(Layer, s.layers);
     for (w.layers, 0..) |*layer, i| {
         var buf: [96]u8 = undefined;

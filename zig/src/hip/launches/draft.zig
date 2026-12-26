@@ -95,6 +95,9 @@ pub const Fns = struct {
     bf16_gemm_128x64: Function,
     bf16_gemm_128x64_k128: Function,
     bf16_gemm_128x128: Function,
+    bf16_gemm_16x16_wk8: Function,
+    bf16_gemm_32x16_wk8: Function,
+    chain_probs: Function,
 
     pub fn load(m: Module, wmma: Module) Error!Fns {
         return .{
@@ -122,6 +125,9 @@ pub const Fns = struct {
             .bf16_gemm_128x64 = try wmma.function("tf_draft_bf16_gemm_128x64"),
             .bf16_gemm_128x64_k128 = try wmma.function("tf_draft_bf16_gemm_128x64_k128"),
             .bf16_gemm_128x128 = try wmma.function("tf_draft_bf16_gemm_128x128"),
+            .bf16_gemm_16x16_wk8 = try wmma.function("tf_draft_bf16_gemm_16x16_wk8"),
+            .bf16_gemm_32x16_wk8 = try wmma.function("tf_draft_bf16_gemm_32x16_wk8"),
+            .chain_probs = try m.function("tf_draft_chain_probs"),
         };
     }
 };
@@ -428,6 +434,46 @@ pub fn attentionQ8(l: *const Launcher, q: u64, kb: u64, vb: u64, mask: u64, segm
     try l.go(l.draft.attn_merge_q8, dim(at.rows, 1, 1), dim(256, 1, 1), 0, s, &b);
 }
 
+/// In-graph DFlash2 greedy chain selector over BF16 codebooks (`topk <= 20`).
+pub fn chainProbs(
+    l: *const Launcher,
+    frame_ids: u64,
+    top_ids: u64,
+    top_vals: u64,
+    hp: u64,
+    pred_book: u64,
+    succ_book: u64,
+    streams: usize,
+    block_rows: usize,
+    per: usize,
+    topk: usize,
+    rank: usize,
+    vocab: usize,
+    out_ids: u64,
+    out_probs: u64,
+    status: u64,
+    s: S,
+) Error!void {
+    if (streams == 0 or per == 0) return;
+    if (topk == 0 or topk > 20 or rank == 0 or vocab == 0 or block_rows < 2) return invalid("draft chain probs");
+    var a: Args = .{};
+    try a.add(frame_ids);
+    try a.add(top_ids);
+    try a.add(top_vals);
+    try a.add(hp);
+    try a.add(pred_book);
+    try a.add(succ_book);
+    try a.add(@as(c_int, @intCast(block_rows)));
+    try a.add(@as(c_int, @intCast(per)));
+    try a.add(@as(c_int, @intCast(topk)));
+    try a.add(@as(c_int, @intCast(rank)));
+    try a.add(@as(c_int, @intCast(vocab)));
+    try a.add(out_ids);
+    try a.add(out_probs);
+    try a.add(status);
+    try l.go(l.draft.chain_probs, dim(streams, 1, 1), dim(640, 1, 1), 0, s, &a);
+}
+
 /// Whether gfx12 batch-invariant BF16 WMMA GEMM takes `(m, n, k)` and pointers.
 pub fn bf16GemmFits(l: *const Launcher, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize) bool {
     return l.dense.wmma12 and m != 0 and n != 0 and k != 0 and k % 64 == 0 and (x | w | out) % 16 == 0 and
@@ -446,9 +492,15 @@ pub fn bf16Gemm(l: *const Launcher, x: u64, w: u64, out: u64, m: usize, n: usize
         .n = @intCast(n),
         .k = @intCast(k),
     });
-    if (k % 256 == 0 and (n <= 512 or m <= 32)) {
+    if (n <= 512 and m <= 128) {
+        try l.go(l.draft.bf16_gemm_16x16_wk8, dim(cdiv(n, 16), cdiv(m, 16), 1), dim(256, 1, 1), 0, s, &a);
+    } else if (n <= 512) {
+        try l.go(l.draft.bf16_gemm_32x16_wk8, dim(cdiv(n, 16), cdiv(m, 32), 1), dim(256, 1, 1), 0, s, &a);
+    } else if (m <= 16) {
+        try l.go(l.draft.bf16_gemm_16x16_wk8, dim(cdiv(n, 16), 1, 1), dim(256, 1, 1), 0, s, &a);
+    } else if (k % 256 == 0 and m <= 32) {
         try l.go(l.draft.bf16_gemm_32x32_k256, dim(cdiv(n, 32), cdiv(m, 32), 1), dim(128, 1, 1), 0, s, &a);
-    } else if (k % 128 == 0 and (n <= 512 or m <= 32)) {
+    } else if (k % 128 == 0 and m <= 32) {
         try l.go(l.draft.bf16_gemm_32x32_k128, dim(cdiv(n, 32), cdiv(m, 32), 1), dim(128, 1, 1), 0, s, &a);
     } else if (k % 128 == 0 and m <= 128) {
         try l.go(l.draft.bf16_gemm_64x64_k128, dim(cdiv(n, 64), cdiv(m, 64), 1), dim(256, 1, 1), 0, s, &a);

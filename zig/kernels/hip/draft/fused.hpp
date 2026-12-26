@@ -3,8 +3,25 @@
 
 namespace {
 
+__device__ __forceinline__ float draft_rne_bf16_f(float f) {
+    uint32_t u = __float_as_uint(f);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return __uint_as_float(u & 0xffff0000u);
+}
+
+__device__ __forceinline__ uint32_t draft_pack2_bf16(float a, float b) {
+#if TF_DEVICE_WMMA_GFX12
+    uint32_t ua = __float_as_uint(a), ub = __float_as_uint(b);
+    ua += 0x7fffu + ((ua >> 16) & 1u);
+    ub += 0x7fffu + ((ub >> 16) & 1u);
+    return __builtin_amdgcn_perm(ub, ua, 0x07060302u);
+#else
+    return static_cast<uint32_t>(float_to_bf16(a)) | (static_cast<uint32_t>(float_to_bf16(b)) << 16);
+#endif
+}
+
 __device__ __forceinline__ float draft_bf_step(float acc, float a, float b) {
-    return bf16_to_float(float_to_bf16(acc + bf16_to_float(float_to_bf16(a * b))));
+    return draft_rne_bf16_f(acc + draft_rne_bf16_f(a * b));
 }
 
 __device__ __forceinline__ float draft_block_sum(float v, float* red) {
@@ -70,7 +87,7 @@ __device__ __forceinline__ void draft_dyn_conv8(const uint16_t* x16, const uint1
     const uint16_t* x0 = reinterpret_cast<const uint16_t*>(&x0v);
     const uint16_t* x1 = reinterpret_cast<const uint16_t*>(&x1v);
     const uint16_t* rp = reinterpret_cast<const uint16_t*>(&rv);
-    uint16_t ov[8];
+    float vf[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const float xf0 = bf16_to_float(x0[j]);
@@ -79,14 +96,13 @@ __device__ __forceinline__ void draft_dyn_conv8(const uint16_t* x16, const uint1
             const float xf1 = bf16_to_float(x1[j]);
             tot = draft_bf_step(draft_bf_step(tot, b1[j], xf1), dyn1, xf1);
         }
-        if (r16 != nullptr) tot = bf16_to_float(float_to_bf16(tot + bf16_to_float(rp[j])));
-        ov[j] = float_to_bf16(tot);
+        if (r16 != nullptr) tot = draft_rne_bf16_f(tot + bf16_to_float(rp[j]));
+        vf[j] = tot;
     }
-    const uint32_t* p = reinterpret_cast<const uint32_t*>(ov);
-    out4[0] = p[0];
-    out4[1] = p[1];
-    out4[2] = p[2];
-    out4[3] = p[3];
+    out4[0] = draft_pack2_bf16(vf[0], vf[1]);
+    out4[1] = draft_pack2_bf16(vf[2], vf[3]);
+    out4[2] = draft_pack2_bf16(vf[4], vf[5]);
+    out4[3] = draft_pack2_bf16(vf[6], vf[7]);
 }
 
 #if TF_DEVICE_WMMA_GFX12
@@ -102,26 +118,51 @@ __device__ __forceinline__ void draft_attn_merge_q8_impl(const float* PM, const 
     for (int hi = 0; hi < kHpw; ++hi) {
         const int h = wave * kHpw + hi;
         const long long base = (static_cast<long long>(m) * heads + h) * kChunks;
-        float mx = -INFINITY, sum = 0.0f, out[kDpl];
-#pragma unroll
-        for (int i = 0; i < kDpl; ++i) out[i] = 0.0f;
-        for (int chunk = 0; chunk < kChunks; ++chunk) {
-            const long long slot = base + chunk;
-            const float pl = PL[slot];
-            if (pl == 0.0f) continue;
-            const float pm = PM[slot];
-            const float next = fmaxf(mx, pm), a = expf(mx - next), b = expf(pm - next);
-            sum = sum * a + pl * b;
-            const float4 po = *reinterpret_cast<const float4*>(PO + slot * kHead + lane * kDpl);
-            out[0] = fmaf(b, po.x, out[0] * a);
-            out[1] = fmaf(b, po.y, out[1] * a);
-            out[2] = fmaf(b, po.z, out[2] * a);
-            out[3] = fmaf(b, po.w, out[3] * a);
-            mx = next;
+        float out[kDpl];
+        const float pl0 = PL[base];
+        const float pl1 = PL[base + 1];
+        if (pl1 == 0.0f) {
+            if (pl0 != 0.0f) {
+                const float inv = 1.0f / pl0;
+                const float4 po = *reinterpret_cast<const float4*>(PO + base * kHead + lane * kDpl);
+                out[0] = po.x * inv;
+                out[1] = po.y * inv;
+                out[2] = po.z * inv;
+                out[3] = po.w * inv;
+            } else {
+                out[0] = out[1] = out[2] = out[3] = 0.0f / 0.0f;
+            }
+        } else {
+            float mx = -INFINITY, sum = 0.0f;
+            out[0] = out[1] = out[2] = out[3] = 0.0f;
+            for (int chunk = 0; chunk < kChunks; ++chunk) {
+                const long long slot = base + chunk;
+                const float pl = (chunk == 0) ? pl0 : ((chunk == 1) ? pl1 : PL[slot]);
+                if (pl == 0.0f) {
+                    if (chunk > 0) break;
+                    continue;
+                }
+                const float pm = PM[slot];
+                const float next = fmaxf(mx, pm);
+                const float a = __builtin_amdgcn_exp2f((mx - next) * 1.4426950408889634f);
+                const float b = __builtin_amdgcn_exp2f((pm - next) * 1.4426950408889634f);
+                sum = sum * a + pl * b;
+                const float4 po = *reinterpret_cast<const float4*>(PO + slot * kHead + lane * kDpl);
+                out[0] = fmaf(b, po.x, out[0] * a);
+                out[1] = fmaf(b, po.y, out[1] * a);
+                out[2] = fmaf(b, po.z, out[2] * a);
+                out[3] = fmaf(b, po.w, out[3] * a);
+                mx = next;
+            }
+            const float inv = 1.0f / sum;
+            out[0] *= inv;
+            out[1] *= inv;
+            out[2] *= inv;
+            out[3] *= inv;
         }
 #pragma unroll
         for (int i = 0; i < kDpl; ++i) {
-            const float v = bf16_to_float(float_to_bf16(out[i] / sum));
+            const float v = bf16_to_float(float_to_bf16(out[i]));
             vals[hi][i] = v;
             amax = fmaxf(amax, fabsf(v));
         }
@@ -198,7 +239,9 @@ tf_draft_dyn_conv_q8(const uint16_t* X, const uint16_t* DYN, const float* BASE, 
 #if TF_DEVICE_WMMA_GFX12
     __shared__ float red[8];
     const int t = blockIdx.x;
-    const int groups = D / group;
+    const bool pow2 = (group & (group - 1)) == 0;
+    const int g_shift = __ffs(group) - 1;
+    const int groups = pow2 ? (D >> g_shift) : (D / group);
     const bool has_l1 = (t % block_rows) > 0;
     const long long row0 = static_cast<long long>(t) * D, row1 = row0 - D;
     const long long dyn_row = static_cast<long long>(t) * (4 * groups);
@@ -212,7 +255,8 @@ tf_draft_dyn_conv_q8(const uint16_t* X, const uint16_t* DYN, const float* BASE, 
         const int c8 = threadIdx.x + it * 256;
         if (c8 < n8) {
             const int c = c8 << 3;
-            draft_dyn_conv8(X, DYN, base0, base1, nullptr, row0, row1, dyn_row, groups, c, c / group, has_l1, sv[it]);
+            const int g = pow2 ? (c >> g_shift) : (c / group);
+            draft_dyn_conv8(X, DYN, base0, base1, nullptr, row0, row1, dyn_row, groups, c, g, has_l1, sv[it]);
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
                 amax = fmaxf(amax, fabsf(bf16_to_float(static_cast<uint16_t>(sv[it][w] & 0xffffu))));
@@ -243,7 +287,9 @@ tf_draft_dyn_conv_rms(const uint16_t* X, const uint16_t* DYN, const float* BASE,
                       uint16_t* H_OUT, uint16_t* X_OUT, int D, int group, int block_rows, float eps) {
     __shared__ float red[8];
     const int t = blockIdx.x;
-    const int groups = D / group;
+    const bool pow2 = (group & (group - 1)) == 0;
+    const int g_shift = __ffs(group) - 1;
+    const int groups = pow2 ? (D >> g_shift) : (D / group);
     const bool has_l1 = (t % block_rows) > 0;
     const long long row0 = static_cast<long long>(t) * D, row1 = row0 - D;
     const long long dyn_row = static_cast<long long>(t) * (4 * groups) + 2 * groups;
@@ -257,7 +303,8 @@ tf_draft_dyn_conv_rms(const uint16_t* X, const uint16_t* DYN, const float* BASE,
         const int c8 = threadIdx.x + it * 256;
         if (c8 < n8) {
             const int c = c8 << 3;
-            draft_dyn_conv8(X, DYN, base0, base1, RES, row0, row1, dyn_row, groups, c, c / group, has_l1, sv[it]);
+            const int g = pow2 ? (c >> g_shift) : (c / group);
+            draft_dyn_conv8(X, DYN, base0, base1, RES, row0, row1, dyn_row, groups, c, g, has_l1, sv[it]);
             *reinterpret_cast<uint4*>(H_OUT + row0 + c) = make_uint4(sv[it][0], sv[it][1], sv[it][2], sv[it][3]);
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
@@ -277,12 +324,12 @@ tf_draft_dyn_conv_rms(const uint16_t* X, const uint16_t* DYN, const float* BASE,
             const int c = c8 << 3;
             const float4 wa = *reinterpret_cast<const float4*>(W + c);
             const float4 wb = *reinterpret_cast<const float4*>(W + c + 4);
-            const float ws[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
             const uint16_t* h = reinterpret_cast<const uint16_t*>(sv[it]);
-            uint16_t ov[8];
-#pragma unroll
-            for (int j = 0; j < 8; ++j) ov[j] = float_to_bf16(bf16_to_float(h[j]) * inv * ws[j]);
-            *reinterpret_cast<uint4*>(xr + c) = *reinterpret_cast<const uint4*>(ov);
+            *reinterpret_cast<uint4*>(xr + c) = make_uint4(
+                draft_pack2_bf16(bf16_to_float(h[0]) * inv * wa.x, bf16_to_float(h[1]) * inv * wa.y),
+                draft_pack2_bf16(bf16_to_float(h[2]) * inv * wa.z, bf16_to_float(h[3]) * inv * wa.w),
+                draft_pack2_bf16(bf16_to_float(h[4]) * inv * wb.x, bf16_to_float(h[5]) * inv * wb.y),
+                draft_pack2_bf16(bf16_to_float(h[6]) * inv * wb.z, bf16_to_float(h[7]) * inv * wb.w));
         }
     }
 }
@@ -295,7 +342,9 @@ tf_draft_dyn_conv_mask_rms_q8(const uint16_t* X, const uint16_t* DYN, const floa
     __shared__ float red[8];
     const int out_r = blockIdx.x;
     const int t = (out_r / (block_rows - 1)) * block_rows + 1 + (out_r % (block_rows - 1));
-    const int groups = D / group;
+    const bool pow2 = (group & (group - 1)) == 0;
+    const int g_shift = __ffs(group) - 1;
+    const int groups = pow2 ? (D >> g_shift) : (D / group);
     const long long row0 = static_cast<long long>(t) * D, row1 = row0 - D;
     const long long out_off = static_cast<long long>(out_r) * D;
     const long long dyn_row = static_cast<long long>(t) * (4 * groups) + 2 * groups;
@@ -309,7 +358,8 @@ tf_draft_dyn_conv_mask_rms_q8(const uint16_t* X, const uint16_t* DYN, const floa
         const int c8 = threadIdx.x + it * 256;
         if (c8 < n8) {
             const int c = c8 << 3;
-            draft_dyn_conv8(X, DYN, base0, base1, RES, row0, row1, dyn_row, groups, c, c / group, true, sv[it]);
+            const int g = pow2 ? (c >> g_shift) : (c / group);
+            draft_dyn_conv8(X, DYN, base0, base1, RES, row0, row1, dyn_row, groups, c, g, true, sv[it]);
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
                 const float a = bf16_to_float(static_cast<uint16_t>(sv[it][w] & 0xffffu));
@@ -390,21 +440,22 @@ tf_draft_qk_rope(const uint16_t* Q, const uint16_t* K, const float* QW, const fl
     const float v2 = bf16_to_float(src[lane + 64]);
     const float v3 = bf16_to_float(src[lane + 96]);
     const float sq = ((v0 * v0 + v1 * v1) + v2 * v2) + v3 * v3;
-    const float inv = rsqrtf(wave_sum(sq) / 128.0f + eps);
-    const float x0 = bf16_to_float(float_to_bf16(v0 * inv * w[lane]));
-    const float x1 = bf16_to_float(float_to_bf16(v1 * inv * w[lane + 32]));
-    const float x2 = bf16_to_float(float_to_bf16(v2 * inv * w[lane + 64]));
-    const float x3 = bf16_to_float(float_to_bf16(v3 * inv * w[lane + 96]));
+    const float inv = rsqrtf(wave_sum(sq) * (1.0f / 128.0f) + eps);
+    const float x0 = draft_rne_bf16_f(v0 * inv * w[lane]);
+    const float x1 = draft_rne_bf16_f(v1 * inv * w[lane + 32]);
+    const float x2 = draft_rne_bf16_f(v2 * inv * w[lane + 64]);
+    const float x3 = draft_rne_bf16_f(v3 * inv * w[lane + 96]);
     const float p = static_cast<float>(pos[r]);
-    const float f0 = 1.0f / powf(theta, static_cast<float>(lane) / 64.0f);
-    const float f1 = 1.0f / powf(theta, static_cast<float>(lane + 32) / 64.0f);
-    const float a0 = p * f0, a1 = p * f1;
-    const float cs0 = cosf(a0), sn0 = sinf(a0);
-    const float cs1 = cosf(a1), sn1 = sinf(a1);
-    dst[lane] = bf16_to_float(float_to_bf16(x0 * cs0 - x2 * sn0));
-    dst[lane + 64] = bf16_to_float(float_to_bf16(x0 * sn0 + x2 * cs0));
-    dst[lane + 32] = bf16_to_float(float_to_bf16(x1 * cs1 - x3 * sn1));
-    dst[lane + 96] = bf16_to_float(float_to_bf16(x1 * sn1 + x3 * cs1));
+    const float neg_l2 = -log2f(theta) * (1.0f / 64.0f);
+    const float f0 = exp2f(neg_l2 * static_cast<float>(lane));
+    const float f1 = exp2f(neg_l2 * static_cast<float>(lane + 32));
+    float sn0, cs0, sn1, cs1;
+    __sincosf(p * f0, &sn0, &cs0);
+    __sincosf(p * f1, &sn1, &cs1);
+    dst[lane] = draft_rne_bf16_f(x0 * cs0 - x2 * sn0);
+    dst[lane + 64] = draft_rne_bf16_f(x0 * sn0 + x2 * cs0);
+    dst[lane + 32] = draft_rne_bf16_f(x1 * cs1 - x3 * sn1);
+    dst[lane + 96] = draft_rne_bf16_f(x1 * sn1 + x3 * cs1);
 }
 
 // Fused attn_merge + per-row E4M3 quantization for o_proj (heads in {8, 16, 32, 64}, BF16 rounding). Grid (rows).

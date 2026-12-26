@@ -3,6 +3,7 @@
 #include "common/arch.hpp"
 #include "ops/common.hpp"
 #include "tiles/wmma12_gemm.hpp"
+#include "draft/bf16_direct.hpp"
 
 struct DraftSegment {
     unsigned long long ring;
@@ -55,19 +56,47 @@ struct DraftW12GeoSwiz {
     static_assert(2 * (BM + BN) * Ld * 2 <= 64 * 1024);
 };
 
+typedef float d_f32x8 __attribute__((ext_vector_type(8)));
+
+// Cold non-finite V fallback (returned by value to keep the caller at priv=0, spill=0).
+__device__ __attribute__((noinline)) d_f32x8 draft_v_bad_tile(const uint16_t (*sv)[32], uint4 pb0_u, uint4 pb1_u, int h,
+                                                              int do_t, d_f32x8 acc) {
+    const int d0 = do_t * 16 + h * 8;
+#pragma unroll 1
+    for (int kt = 0; kt < 2; ++kt) {
+        const uint4 pbu = (kt == 0) ? pb0_u : pb1_u;
+#pragma unroll 1
+        for (int hk = 0; hk < 2; ++hk) {
+#pragma unroll 1
+            for (int e = 0; e < 8; ++e) {
+                const int k = kt * 16 + hk * 8 + e;
+                const float pm = unpack_u4(pbu, e);
+                const float pm_other = __shfl_xor(pm, 16, 32);
+                const float p = (hk == h) ? pm : pm_other;
+                if (p == 0.0f) continue;
+#pragma unroll
+                for (int jj = 0; jj < 8; ++jj) {
+                    const int d = d0 + jj;
+                    acc[jj] = fmaf(p, bf16_to_float(sv[d][sv_k_swiz(d, k)]), acc[jj]);
+                }
+            }
+        }
+    }
+    return acc;
+}
+
 }  // namespace
 
 extern "C" {
 
-// 4 waves = 4 GQA heads of one (stream, kv_head) over a 256-key chunk; grid (streams, kv_heads, 9).
-__global__ void __launch_bounds__(128, 3)
+// 4 waves = 4 GQA heads of one (stream, kv_head) over a 256-key chunk; grid (streams, kv_heads, active_chunks).
+__global__ void __launch_bounds__(128, 4)
 tf_draft_attn_partial_wmma(const float* __restrict__ Q, const float* __restrict__ KB, const uint16_t* __restrict__ VB,
                            const unsigned* __restrict__ mask, const DraftSegment* __restrict__ segments, int kind,
                            int block_rows, int heads, int kv_heads, int W, int window, int layer,
                            float* __restrict__ PM, float* __restrict__ PL, float* __restrict__ PO) {
 #if TF_DEVICE_WMMA_GFX12
     typedef __bf16 d_bf16x8 __attribute__((ext_vector_type(8)));
-    typedef float d_f32x8 __attribute__((ext_vector_type(8)));
     __shared__ alignas(16) uint16_t sk[kKTile][kStride16];
     __shared__ alignas(16) uint16_t sv[kHead][kKTile];
     __shared__ int v_bad[2];
@@ -118,7 +147,8 @@ tf_draft_attn_partial_wmma(const float* __restrict__ Q, const float* __restrict_
 #pragma unroll
     for (int do_t = 0; do_t < 8; ++do_t) acc_o[do_t] = d_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
     float mx = -INFINITY, sum = 0.0f;
-    const float inv_sqrt_d = rsqrtf(static_cast<float>(kHead));
+    constexpr float kInvSqrtDLog2 = 0.08838834764831844f * 1.4426950408889634f;
+    constexpr float kLn2 = 0.6931471805599453f;
     const int st_k = tid >> 4, st_c16 = (tid & 15) * 8;
     const int k_even_base = st_k & ~1;
     const uint16_t* __restrict__ RK_c = RK + st_c16;
@@ -131,49 +161,54 @@ tf_draft_attn_partial_wmma(const float* __restrict__ Q, const float* __restrict_
 
     for (int t0 = 0; t0 < chunk_n; t0 += kKTile) {
         const int tn = min(kKTile, chunk_n - t0), t_base = chunk_start + t0;
-        uint4 v_reg[4];
+        int local_bad = 0;
 #pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const int k = it * 8 + st_k;
-            uint4 kv = make_uint4(0, 0, 0, 0);
-            uint4 vv = make_uint4(0, 0, 0, 0);
-            if (k < tn) {
-                const int idx = t_base + k;
-                if (idx < ring_total) {
-                    int rslot = tile_w + k;
-                    if (rslot >= W) rslot -= W;
-                    const long long roff = static_cast<long long>(rslot) * width;
-                    kv = *reinterpret_cast<const uint4*>(RK_c + roff);
-                    vv = *reinterpret_cast<const uint4*>(RV_c + roff);
-                } else {
-                    const long long boff = static_cast<long long>(idx - ring_total) * width;
-                    const float* kp = KB_c + boff;
-                    kv = pack8_f4(*reinterpret_cast<const float4*>(kp), *reinterpret_cast<const float4*>(kp + 4));
-                    vv = *reinterpret_cast<const uint4*>(VB_c + boff);
+        for (int half = 0; half < 2; ++half) {
+            uint4 v_reg[2];
+#pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                const int it = half * 2 + sub;
+                const int k = it * 8 + st_k;
+                uint4 kv = make_uint4(0, 0, 0, 0);
+                uint4 vv = make_uint4(0, 0, 0, 0);
+                if (k < tn) {
+                    const int idx = t_base + k;
+                    if (idx < ring_total) {
+                        int rslot = tile_w + k;
+                        if (rslot >= W) rslot -= W;
+                        const long long roff = static_cast<long long>(rslot) * width;
+                        kv = *reinterpret_cast<const uint4*>(RK_c + roff);
+                        vv = *reinterpret_cast<const uint4*>(RV_c + roff);
+                    } else {
+                        const long long boff = static_cast<long long>(idx - ring_total) * width;
+                        const float* kp = KB_c + boff;
+                        kv = pack8_f4(*reinterpret_cast<const float4*>(kp), *reinterpret_cast<const float4*>(kp + 4));
+                        vv = *reinterpret_cast<const uint4*>(VB_c + boff);
+                    }
+                }
+                *reinterpret_cast<uint4*>(&sk[k][st_c16]) = kv;
+                v_reg[sub] = vv;
+            }
+#pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                const int it = half * 2 + sub;
+                const uint32_t ws[4] = {v_reg[sub].x, v_reg[sub].y, v_reg[sub].z, v_reg[sub].w};
+                const int k_even = it * 8 + k_even_base;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t w = ws[j];
+                    local_bad |= (((w & 0x7f80u) == 0x7f80u) | (((w >> 16) & 0x7f80u) == 0x7f80u));
+                    const uint32_t o = __shfl_xor(w, 16, 32);
+                    const uint32_t packed = h ? __builtin_amdgcn_perm(w, o, 0x07060302u)
+                                              : __builtin_amdgcn_perm(o, w, 0x05040100u);
+                    const int d = st_c16 + j * 2 + h;
+                    const int kp = sv_k_swiz(d, k_even);
+                    *reinterpret_cast<uint32_t*>(&sv[d][kp]) = packed;
                 }
             }
-            *reinterpret_cast<uint4*>(&sk[k][st_c16]) = kv;
-            v_reg[it] = vv;
         }
         tile_w += kKTile;
         if (tile_w >= W) tile_w -= W;
-        int local_bad = 0;
-#pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const uint32_t ws[4] = {v_reg[it].x, v_reg[it].y, v_reg[it].z, v_reg[it].w};
-            const int k_even = it * 8 + k_even_base;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t w = ws[j];
-                local_bad |= (((w & 0x7f80u) == 0x7f80u) | (((w >> 16) & 0x7f80u) == 0x7f80u));
-                const uint32_t o = __shfl_xor(w, 16, 32);
-                const uint32_t packed = h ? __builtin_amdgcn_perm(w, o, 0x07060302u)
-                                          : __builtin_amdgcn_perm(o, w, 0x05040100u);
-                const int d = st_c16 + j * 2 + h;
-                const int kp = sv_k_swiz(d, k_even);
-                *reinterpret_cast<uint32_t*>(&sv[d][kp]) = packed;
-            }
-        }
         if (local_bad) v_bad[parity] = 1;
         __syncthreads();
         if (tid == 0) v_bad[parity ^ 1] = 0;
@@ -195,12 +230,12 @@ tf_draft_attn_partial_wmma(const float* __restrict__ Q, const float* __restrict_
             const int k0 = h * 8 + e, idx0 = t_base + k0;
             const bool v0 =
                 k0 < tn && (idx0 < ring_total ? (idx0 >= q_skip) : (!mask || ((q_seen >> (idx0 - ring_total)) & 1u)));
-            s0[e] = v0 ? s0[e] * inv_sqrt_d : -INFINITY;
+            s0[e] = v0 ? s0[e] * kInvSqrtDLog2 : -INFINITY;
             local_mx = fmaxf(local_mx, s0[e]);
             const int k1 = 16 + h * 8 + e, idx1 = t_base + k1;
             const bool v1 =
                 k1 < tn && (idx1 < ring_total ? (idx1 >= q_skip) : (!mask || ((q_seen >> (idx1 - ring_total)) & 1u)));
-            s1[e] = v1 ? s1[e] * inv_sqrt_d : -INFINITY;
+            s1[e] = v1 ? s1[e] * kInvSqrtDLog2 : -INFINITY;
             local_mx = fmaxf(local_mx, s1[e]);
         }
         const float tmx = fmaxf(local_mx, __shfl_xor(local_mx, 16, 32));
@@ -208,8 +243,8 @@ tf_draft_attn_partial_wmma(const float* __restrict__ Q, const float* __restrict_
         uint4 pb0_u = make_uint4(0, 0, 0, 0), pb1_u = make_uint4(0, 0, 0, 0);
         if (tile_has) {
             const float new_mx = fmaxf(mx, tmx);
-            const float alpha = mx > -INFINITY ? expf(mx - new_mx) : 0.0f;
-            auto ex = [&](float s) { return s > -INFINITY ? expf(s - new_mx) : 0.0f; };
+            const float alpha = __builtin_amdgcn_exp2f(mx - new_mx);
+            auto ex = [&](float s) { return __builtin_amdgcn_exp2f(s - new_mx); };
             pb0_u = make_uint4(pack2(ex(s0[0]), ex(s0[1])), pack2(ex(s0[2]), ex(s0[3])),
                                pack2(ex(s0[4]), ex(s0[5])), pack2(ex(s0[6]), ex(s0[7])));
             pb1_u = make_uint4(pack2(ex(s1[0]), ex(s1[1])), pack2(ex(s1[2]), ex(s1[3])),
@@ -218,10 +253,10 @@ tf_draft_attn_partial_wmma(const float* __restrict__ Q, const float* __restrict_
 #pragma unroll
             for (int e = 0; e < 8; ++e) local_sum += unpack_u4(pb0_u, e) + unpack_u4(pb1_u, e);
             sum = fmaf(sum, alpha, local_sum + __shfl_xor(local_sum, 16, 32));
+            if (__builtin_amdgcn_ballot_w32(alpha != 1.0f)) {
 #pragma unroll
-            for (int do_t = 0; do_t < 8; ++do_t)
-#pragma unroll
-                for (int e = 0; e < 8; ++e) acc_o[do_t][e] *= alpha;
+                for (int do_t = 0; do_t < 8; ++do_t) acc_o[do_t] *= alpha;
+            }
             mx = new_mx;
         }
 
@@ -241,37 +276,16 @@ tf_draft_attn_partial_wmma(const float* __restrict__ Q, const float* __restrict_
                 }
             }
         } else {
-#pragma unroll 1
-            for (int kt = 0; kt < 2; ++kt) {
-                const uint4 pbu = (kt == 0) ? pb0_u : pb1_u;
-#pragma unroll 1
-                for (int hk = 0; hk < 2; ++hk) {
-#pragma unroll 1
-                    for (int e = 0; e < 8; ++e) {
-                        const int k = kt * 16 + hk * 8 + e;
-                        const float pm = unpack_u4(pbu, e);
-                        const float pm_other = __shfl_xor(pm, 16, 32);
-                        const float p = (hk == h) ? pm : pm_other;
-                        if (p == 0.0f) continue;
 #pragma unroll
-                        for (int do_t = 0; do_t < 8; ++do_t) {
-                            const int d0 = do_t * 16 + h * 8;
-#pragma unroll
-                            for (int jj = 0; jj < 8; ++jj) {
-                                const int d = d0 + jj;
-                                acc_o[do_t][jj] = fmaf(p, bf16_to_float(sv[d][sv_k_swiz(d, k)]), acc_o[do_t][jj]);
-                            }
-                        }
-                    }
-                }
-            }
+            for (int do_t = 0; do_t < 8; ++do_t)
+                acc_o[do_t] = draft_v_bad_tile(sv, pb0_u, pb1_u, h, do_t, acc_o[do_t]);
         }
         if (t0 + kKTile < chunk_n) __syncthreads();
         parity ^= 1;
     }
 
     if (h == 0) {
-        PM[slot] = sum > 0.0f ? mx : -INFINITY;
+        PM[slot] = sum > 0.0f ? mx * kLn2 : -INFINITY;
         PL[slot] = sum;
     }
     float* po_dst = PO + slot * kHead;
@@ -527,6 +541,14 @@ __global__ void __launch_bounds__(256) tf_draft_bf16_gemm_128x128(DraftBf16Args 
 #else
     (void)a;
 #endif
+}
+
+__global__ void __launch_bounds__(256) tf_draft_bf16_gemm_16x16_wk8(DraftBf16Args a) {
+    draft_bf16_direct_ksplit<1, 1, 8, DraftBf16Args, DraftBf16Epi>(a);
+}
+
+__global__ void __launch_bounds__(256) tf_draft_bf16_gemm_32x16_wk8(DraftBf16Args a) {
+    draft_bf16_direct_ksplit<2, 1, 8, DraftBf16Args, DraftBf16Epi>(a);
 }
 
 }  // extern "C"

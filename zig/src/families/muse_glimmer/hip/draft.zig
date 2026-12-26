@@ -210,13 +210,18 @@ const Rig = struct {
             rows += w;
         }
         const n = serve.costs.runs(rows);
-        var spent: u64 = 0;
-        for (0..n.warm + n.reps) |i| {
+        const warm = @max(n.warm, 2);
+        const reps = @max(n.reps, 3);
+        var quickest: u64 = std.math.maxInt(u64);
+        for (0..warm + reps) |i| {
             const t0 = std.Io.Clock.awake.now(r.e.io).toNanoseconds();
             try once(.{ .e = r.e, .segments = segments[0..widths.len], .rows = rows });
-            if (i >= n.warm) spent += @intCast(std.Io.Clock.awake.now(r.e.io).toNanoseconds() - t0);
+            if (i >= warm) {
+                const dt: u64 = @intCast(std.Io.Clock.awake.now(r.e.io).toNanoseconds() - t0);
+                quickest = @min(quickest, dt);
+            }
         }
-        return @as(f64, @floatFromInt(spent)) / @as(f64, @floatFromInt(n.reps)) / 1e6;
+        return @as(f64, @floatFromInt(quickest)) / 1e6;
     }
 };
 

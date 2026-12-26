@@ -60,7 +60,7 @@ pub const PairQ256 = extern struct {
 };
 
 pub const post_q8_width: usize = 6656;
-pub const post_q8_max_m: usize = 48;
+pub const post_q8_max_m: usize = 64;
 pub const post_q8_grid: u32 = 52;
 
 comptime {
@@ -335,7 +335,7 @@ pub const Kernels = struct {
         try go_(r, k.fns.get(kind), g, blk, s, &la);
     }
 
-    /// Block-256 FP8 WMMA (`n = ldo = 6656`, `m <= 48`) with fused sandwich post_add_rms + E4M3 quantization tail.
+    /// Block-256 FP8 WMMA (`n = ldo = 6656`, `m <= 64`) with fused sandwich post_add_rms + E4M3 quantization tail.
     pub fn goBlk256PostQ8(k: *const Kernels, r: *const runtime.Runtime, x: u64, xsc: u64, m: usize, kdim: usize, part: Part, post: PostQ8, s: abi.Stream) Error!void {
         if (!k.wmma12 or m == 0 or m > post_q8_max_m or part.n != post_q8_width or part.ldo != post_q8_width) return error.Invalid;
         if (post.h % 4 != 0 or post.pw % 4 != 0 or post.nw % 4 != 0 or post.xq % 16 != 0 or post.xsc % 4 != 0 or post.ticket % 8 != 0) return error.Invalid;

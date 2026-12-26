@@ -236,7 +236,7 @@ pub const Engine = struct {
         const d = e.scratch;
         const cfg = &e.w.config;
         if (!prequant) try e.launcher.nvfp4_fp8.quantXBlk256(&e.driver, x, k, rows, k, in_q8.xq, in_q8.xsc, e.stream.handle);
-        if (rows <= e.post_q8_max_m and p.n == hip.nvfp4_fp8.post_q8_width) {
+        if (rows <= e.post_q8_max_m and (k <= 8192 or rows <= 48) and p.n == hip.nvfp4_fp8.post_q8_width) {
             return e.launcher.nvfp4_fp8.goBlk256PostQ8(&e.driver, in_q8.xq, in_q8.xsc, rows, k, p.partFp8(d.o), .{
                 .h = d.h,
                 .pw = pw,
@@ -349,7 +349,7 @@ pub const Engine = struct {
             const mq8: attn.MergeQ8 = .{ .gate = d.g + q, .xq = d.xq + @as(u64, p.r0) * c.q_width, .xsc = d.xsc + @as(u64, p.r0) * (c.q_width / 256) * 4 };
             const is_verify = p.g1 - p.g0 < p.r1 - p.r0;
             const can_q8 = (pool.cache == .bf16 or pool.cache == .i8_wht) and (window == 0 or window >= 256);
-            if (is_verify and p.chunks[k] == 1 and can_q8) {
+            if (is_verify and p.chunks[k] == 1 and can_q8 and (pool.cache != .i8_wht or p.g1 - p.g0 > 8)) {
                 if (qk) |qp| try attn.verifyQ8Qk(&e.launcher, pool, r, mq8, qp, ma.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, softmax_scale, s) else try attn.verifyQ8(&e.launcher, pool, r, mq8, ma.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, softmax_scale, s);
             } else if (!is_verify and p.chunks[k] >= 1 and p.chunks[k] <= 4 and can_q8) {
                 if (qk) |qp| try attn.decodeQ8Qk(&e.launcher, pool, r, mq8, qp, softmax_scale, s) else try attn.decodeQ8(&e.launcher, pool, r, mq8, softmax_scale, s);

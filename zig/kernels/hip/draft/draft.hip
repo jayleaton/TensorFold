@@ -482,7 +482,7 @@ tf_draft_attn_partial(const float* Q, const float* KB, const uint16_t* VB, const
     }
 }
 
-// Row m's nine partials for head h merged and normalized into OUT (rows, heads, 128) of `kind`. Grid (rows, heads).
+// Row m's partials for head h merged and normalized into OUT (rows, heads, 128) of `kind`. Grid (rows, heads).
 __global__ void __launch_bounds__(32)
 tf_draft_attn_merge(const float* PM, const float* PL, const float* PO, int heads, int kind, void* OUT) {
     const int lane = threadIdx.x, m = blockIdx.x, h = blockIdx.y;
@@ -492,9 +492,13 @@ tf_draft_attn_merge(const float* PM, const float* PL, const float* PO, int heads
     for (int i = 0; i < kDpl; ++i) out[i] = 0.0f;
     for (int chunk = 0; chunk < kChunks; ++chunk) {
         const long long slot = base + chunk;
-        if (PL[slot] == 0.0f) continue;
+        const float pl = PL[slot];
+        if (pl == 0.0f) {
+            if (chunk > 0) break;
+            continue;
+        }
         const float next = fmaxf(mx, PM[slot]), a = expf(mx - next), b = expf(PM[slot] - next);
-        sum = sum * a + PL[slot] * b;
+        sum = sum * a + pl * b;
 #pragma unroll
         for (int i = 0; i < kDpl; ++i) out[i] = fmaf(b, PO[slot * kHead + lane * kDpl + i], out[i] * a);
         mx = next;
@@ -507,3 +511,4 @@ tf_draft_attn_merge(const float* PM, const float* PL, const float* PO, int heads
 }  // extern "C"
 
 #include "draft/fused.hpp"
+#include "draft/chain.hpp"
