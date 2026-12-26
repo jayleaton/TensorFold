@@ -152,7 +152,7 @@ __device__ __forceinline__ void q2_unpack16_gated(const uint4* ysrc, const uint4
 }
 
 // Coalesced gate load, sigmoid, BF16 rounding, and two-term NVFP4 quant from SMEM (bit-exact with gqa_gate_pack).
-template <int ROWS>
+template <int ROWS, bool EVL_OUT = false>
 __device__ __forceinline__ void store_q2_smem_gated(const uint2* __restrict__ smem_y,
                                                     const __nv_bfloat16* __restrict__ gate, int gate_ld, int row_base,
                                                     int head0, int W_, int H_, float g_out,
@@ -175,18 +175,24 @@ __device__ __forceinline__ void store_q2_smem_gated(const uint2* __restrict__ sm
     uint4* c_hi = reinterpret_cast<uint4*>(codes_out + base_hi * 32);
     uint4* c_lo = reinterpret_cast<uint4*>(codes_out + base_lo * 32);
     uint32_t sf_hi = 0u, sf_lo = 0u;
+    const uint64_t pol = EVL_OUT ? tf_common::l2_evict_last_policy() : 0ull;
 #pragma unroll 1
     for (int half = 0; half < 2; ++half) {
         float f[16];
         uint2 qh0, ql0, qh1, ql1;
         q2_unpack16_gated(ysrc + half * 4, gsrc + half * 4, f);
-        sf_hi |= q2_block4f<true>(f, g_out, qh0) << (16 * half);
-        sf_lo |= q2_block4f<false>(f, g_out, ql0) << (16 * half);
+        sf_hi |= q2_block4f<true, EVL_OUT>(f, g_out, qh0) << (16 * half);
+        sf_lo |= q2_block4f<false, EVL_OUT>(f, g_out, ql0) << (16 * half);
         q2_unpack16_gated(ysrc + half * 4 + 2, gsrc + half * 4 + 2, f);
-        sf_hi |= q2_block4f<true>(f, g_out, qh1) << (16 * half + 8);
-        sf_lo |= q2_block4f<false>(f, g_out, ql1) << (16 * half + 8);
-        c_hi[ch0 ^ half] = make_uint4(qh0.x, qh0.y, qh1.x, qh1.y);
-        c_lo[ch0 ^ half] = make_uint4(ql0.x, ql0.y, ql1.x, ql1.y);
+        sf_hi |= q2_block4f<true, EVL_OUT>(f, g_out, qh1) << (16 * half + 8);
+        sf_lo |= q2_block4f<false, EVL_OUT>(f, g_out, ql1) << (16 * half + 8);
+        if constexpr (EVL_OUT) {
+            tf_common::st_global_l2(&c_hi[ch0 ^ half], make_uint4(qh0.x, qh0.y, qh1.x, qh1.y), pol);
+            tf_common::st_global_l2(&c_lo[ch0 ^ half], make_uint4(ql0.x, ql0.y, ql1.x, ql1.y), pol);
+        } else {
+            c_hi[ch0 ^ half] = make_uint4(qh0.x, qh0.y, qh1.x, qh1.y);
+            c_lo[ch0 ^ half] = make_uint4(ql0.x, ql0.y, ql1.x, ql1.y);
+        }
     }
     *reinterpret_cast<uint32_t*>(scales_out + base_hi * 4) = sf_hi;
     *reinterpret_cast<uint32_t*>(scales_out + base_lo * 4) = sf_lo;
@@ -197,7 +203,7 @@ __device__ __forceinline__ void store_q2_smem_gated(const uint2* __restrict__ sm
 static constexpr int Q2_SMEM_STRIDE_U2 = 130;
 template <int ROWS, bool EVL_OUT = false>
 __device__ __forceinline__ void store_q2_smem(const uint2*, int, int, int, int, float, uint8_t*, uint8_t*) {}
-template <int ROWS>
+template <int ROWS, bool EVL_OUT = false>
 __device__ __forceinline__ void store_q2_smem_gated(const uint2*, const __nv_bfloat16*, int, int, int, int, int, float,
                                                     uint8_t*, uint8_t*) {}
 

@@ -352,18 +352,8 @@ gqa_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kc, con
             fs0[24] = ll[3];
         }
         __syncthreads();
-        if constexpr (Q2) {
-            __syncthreads();
-            if constexpr (FUSED_GT) {
-                store_q2_smem_gated<32>(reinterpret_cast<const uint2*>(smem), gate, gate_ld, row0, head - hw, W_, H_,
-                                        g_out, codes_out, scales_out);
-            } else {
-                store_q2_smem<32>(reinterpret_cast<const uint2*>(smem), row0, head - hw, W_, H_, g_out, codes_out,
-                                  scales_out);
-            }
-        }
-        return;
-    }
+        if constexpr (!Q2) return;
+    } else {
 
     const int cr = tid >> 3, at = fp8_sw64(cr, tid & 7);
     const uint32_t at_bytes = static_cast<uint32_t>(at) * 16u;
@@ -575,12 +565,15 @@ gqa_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kc, con
                 }
             }
     }
+    }
     if constexpr (Q2) {
         __syncthreads();
         if constexpr (FUSED_GT) {
-            store_q2_smem_gated<32>(smem_y, gate, gate_ld, row0, head - hw, W_, H_, g_out, codes_out, scales_out);
+            store_q2_smem_gated<32, true>(reinterpret_cast<const uint2*>(smem), gate, gate_ld, row0, head - hw, W_, H_,
+                                          g_out, codes_out, scales_out);
         } else {
-            store_q2_smem<32>(smem_y, row0, head - hw, W_, H_, g_out, codes_out, scales_out);
+            store_q2_smem<32, true>(reinterpret_cast<const uint2*>(smem), row0, head - hw, W_, H_, g_out, codes_out,
+                                    scales_out);
         }
     }
 }

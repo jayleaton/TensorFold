@@ -15,7 +15,7 @@ constexpr int WATTN_HEADS = 4;
 constexpr int WATTN_THREADS = 128;
 constexpr int WATTN_TILE_U4 = 512;  // 64 keys * 128 bytes / 16 B
 constexpr int WATTN_SMEM_KV = 4 * WATTN_TILE_U4 * 16;  // 32,768 bytes (K0, V0, K1, V1)
-constexpr int WATTN_SMEM = WATTN_SMEM_KV + 32;  // 32,800 bytes (+ 2 TMA mbarriers -> 3 blocks/SM)
+constexpr int WATTN_SMEM = WATTN_SMEM_KV + 16;  // 32,784 bytes (+ 2 TMA mbarriers -> 3 blocks/SM)
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
 
@@ -37,11 +37,6 @@ __device__ __forceinline__ void wattn_tma_16k(uint32_t dst, const void* src, uin
         "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], 16384, [%2];\n" ::"r"(dst), "l"(src),
         "r"(bar)
         : "memory");
-}
-__device__ __forceinline__ uint32_t wattn_done_add(uint32_t smem_addr) {
-    uint32_t old;
-    asm volatile("atom.acq_rel.cta.shared::cta.add.u32 %0, [%1], 1;\n" : "=r"(old) : "r"(smem_addr) : "memory");
-    return old;
 }
 #endif
 
@@ -168,7 +163,7 @@ wattn_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kv_bu
     const int groups = G_ / WATTN_HEADS, bid = blockIdx.x + gridDim.x * blockIdx.y;
     const int hy = bid % gridDim.y, rt = bid / gridDim.y;
     const int hk = hy / groups, head = hk * G_ + (hy % groups) * WATTN_HEADS + hw;
-    const int row0 = (gridDim.x - 1 - rt) * WATTN_ROWS, last = min(row0 + WATTN_ROWS, W_) - 1;
+    const int row0 = (win > 0 && p0 >= win ? rt : gridDim.x - 1 - rt) * WATTN_ROWS, last = min(row0 + WATTN_ROWS, W_) - 1;
     const int t0 = win > 0 ? max(p0 + row0 - win + 1, 0) / WATTN_BK : 0;
     const int tend = (p0 + last) / WATTN_BK + 1, ntiles = tend - t0;
     const int r0 = row0 + g;
@@ -176,15 +171,11 @@ wattn_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kv_bu
 
 #if __CUDA_ARCH__ >= 900
     const uint32_t bar0 = sbase + static_cast<uint32_t>(WATTN_SMEM_KV);
-    const uint32_t done0 = bar0 + 16u;
     if (tid == 0) {
         const uint32_t tile_stride = static_cast<uint32_t>(HK_) * (2u * WATTN_BK * D);
         const uint8_t* kb0 = kv_buf + static_cast<size_t>(t_base * HK_ + hk) * (2u * WATTN_BK * D);
         wattn_mbar_init(bar0, 1);
         wattn_mbar_init(bar0 + 8u, 1);
-        uint32_t* s_done = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(smem) + WATTN_SMEM_KV + 16);
-        s_done[0] = 0u;
-        s_done[1] = 0u;
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
         wattn_mbar_expect(bar0, 16384u);
         wattn_tma_16k(sbase, kb0, bar0);
@@ -410,16 +401,13 @@ wattn_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kv_bu
         }
         if (ti + 2 < ntiles) {
 #if __CUDA_ARCH__ >= 900
-            __syncwarp();
-            if (lane == 0) {
-                const uint32_t old = wattn_done_add(done0 + static_cast<uint32_t>(slot * 4));
-                if ((old & 3u) == 3u) {
-                    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-                    const uint32_t bar = bar0 + static_cast<uint32_t>(slot * 8);
-                    const uint8_t* src = kv_buf + static_cast<size_t>((t_base + ti + 2) * HK_ + hk) * (2u * WATTN_BK * D);
-                    wattn_mbar_expect(bar, 16384u);
-                    wattn_tma_16k(sbase + static_cast<uint32_t>(slot * 16384), src, bar);
-                }
+            __syncthreads();
+            if (tid == 0) {
+                asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+                const uint32_t bar = bar0 + static_cast<uint32_t>(slot * 8);
+                const uint8_t* src = kv_buf + static_cast<size_t>((t_base + ti + 2) * HK_ + hk) * (2u * WATTN_BK * D);
+                wattn_mbar_expect(bar, 16384u);
+                wattn_tma_16k(sbase + static_cast<uint32_t>(slot * 16384), src, bar);
             }
 #else
             __syncthreads();
