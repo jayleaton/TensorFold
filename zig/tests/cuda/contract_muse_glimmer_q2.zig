@@ -13,7 +13,7 @@ pub const Kind = enum { d16, d64, d96, pair2 };
 
 fn bmOf(k: Kind) usize { return switch (k) { .d16 => 16, .d64 => 64, .d96 => 96, .pair2 => 128 }; }
 fn thrOf(k: Kind) u32 { return switch (k) { .d16 => 128, .d64 => 256, .d96, .pair2 => 288 }; }
-fn smemOf(k: Kind) u32 { return switch (k) { .d16 => 46144, .d64 => 46160, .d96 => 92224, .pair2 => 41520 }; }
+fn smemOf(k: Kind) u32 { return switch (k) { .d16 => 46144, .d64 => 46160, .d96 => 99152, .pair2 => 41520 }; }
 fn symOf(k: Kind) [:0]const u8 {
     return switch (k) {
         .d16 => "tf_mg4_gemm2_swiglu_d16_q2",
@@ -28,7 +28,7 @@ fn noSums(_: c.Shape) usize { return 0; }
 const rule = "bit-equal codes and scales to tf_mg4_gemm2_swiglu + tf_mg4_quant_row2_amax(g = g_out); NaN propagates to 0x7f";
 const d16_served = [_]c.Shape{ .{ .rows = 1, .n = 256, .k = 256 }, .{ .rows = 16, .n = 512, .k = 256 } };
 const d64_served = [_]c.Shape{ .{ .rows = 17, .n = 256, .k = 256 }, .{ .rows = 64, .n = 512, .k = 256 }, .{ .rows = 128, .n = 512, .k = 256 } };
-const d96_served = [_]c.Shape{ .{ .rows = 129, .n = 256, .k = 256 }, .{ .rows = 160, .n = 512, .k = 256 }, .{ .rows = 192, .n = 512, .k = 256 } };
+const d96_served = [_]c.Shape{ .{ .rows = 129, .n = 256, .k = 256 }, .{ .rows = 160, .n = 1664, .k = 256 }, .{ .rows = 192, .n = 512, .k = 256 } };
 const p2_served = [_]c.Shape{ .{ .rows = 129, .n = 256, .k = 256 }, .{ .rows = 192, .n = 512, .k = 256 }, .{ .rows = 256, .n = 512, .k = 256 } };
 
 pub const SwigluQ2Case = struct {
@@ -172,6 +172,7 @@ pub const SwigluQ2Case = struct {
         const x = self.shape;
         const bm_t = bmOf(self.kind);
         const rows_t = (x.rows + bm_t - 1) / bm_t;
+        const n_tiles = (x.n + 63) / 64;
         var a: cuda.Args = .{};
         for ([_]u64{ self.dev_xc, self.dev_xs, self.dev_inv, self.dev_w[0], self.dev_ws[0] }) |p| a.add(p);
         a.add(self.alpha[0]);
@@ -181,12 +182,24 @@ pub const SwigluQ2Case = struct {
         a.add(if (self.control) self.g_out * 0.5 else self.g_out);
         a.add(self.dev_codes);
         a.add(self.dev_sf);
-        for ([_]usize{ x.rows, x.n, x.k, @min(rows_t, 8) }) |v| a.add(@as(c_int, @intCast(v)));
-        try cuda.launch.launch(self.f, .{
-            .grid = .{ .x = @intCast(rows_t * ((x.n + 63) / 64)) },
-            .block = .{ .x = thrOf(self.kind) },
-            .shared = smemOf(self.kind),
-        }, self.rig.s, &a);
+        if (self.kind == .d96) {
+            const rt_pairs = (rows_t + 1) / 2;
+            const n_chunks: usize = @min(n_tiles, 24);
+            for ([_]usize{ x.rows, x.n, x.k, n_chunks }) |v| a.add(@as(c_int, @intCast(v)));
+            try cuda.launch.launch(self.f, .{
+                .grid = .{ .x = @intCast(2 * rt_pairs * n_chunks) },
+                .block = .{ .x = thrOf(self.kind) },
+                .shared = smemOf(self.kind),
+                .cluster = .{ .x = 2 },
+            }, self.rig.s, &a);
+        } else {
+            for ([_]usize{ x.rows, x.n, x.k, @min(rows_t, 8) }) |v| a.add(@as(c_int, @intCast(v)));
+            try cuda.launch.launch(self.f, .{
+                .grid = .{ .x = @intCast(rows_t * n_tiles) },
+                .block = .{ .x = thrOf(self.kind) },
+                .shared = smemOf(self.kind),
+            }, self.rig.s, &a);
+        }
         try self.rig.s.synchronize();
     }
 
@@ -387,17 +400,30 @@ pub const GemmScCase = struct {
         const x = self.shape;
         const bm_t: usize = if (self.d96) 96 else 128;
         const rows_t = (x.rows + bm_t - 1) / bm_t;
+        const n_tiles = (x.n + 127) / 128;
         var a: cuda.Args = .{};
         for ([_]u64{ self.dev_xc, self.dev_xs, self.dev_inv, self.dev_w, self.dev_ws }) |p| a.add(p);
         a.add(self.alpha);
         a.add(if (self.control) self.cap * 0.5 else self.cap);
         a.add(self.dev_out);
-        for ([_]usize{ x.rows, x.n, x.k, @min(rows_t, 8) }) |v| a.add(@as(c_int, @intCast(v)));
-        try cuda.launch.launch(self.f, .{
-            .grid = .{ .x = @intCast(rows_t * ((x.n + 127) / 128)) },
-            .block = .{ .x = 288 },
-            .shared = if (self.d96) 92224 else 41520,
-        }, self.rig.s, &a);
+        if (self.d96) {
+            const rt_pairs = (rows_t + 1) / 2;
+            const n_chunks: usize = @min(n_tiles, 24);
+            for ([_]usize{ x.rows, x.n, x.k, n_chunks }) |v| a.add(@as(c_int, @intCast(v)));
+            try cuda.launch.launch(self.f, .{
+                .grid = .{ .x = @intCast(2 * rt_pairs * n_chunks) },
+                .block = .{ .x = 288 },
+                .shared = 92240,
+                .cluster = .{ .x = 2 },
+            }, self.rig.s, &a);
+        } else {
+            for ([_]usize{ x.rows, x.n, x.k, @min(rows_t, 8) }) |v| a.add(@as(c_int, @intCast(v)));
+            try cuda.launch.launch(self.f, .{
+                .grid = .{ .x = @intCast(rows_t * n_tiles) },
+                .block = .{ .x = 288 },
+                .shared = 41520,
+            }, self.rig.s, &a);
+        }
         try self.rig.s.synchronize();
     }
 
@@ -481,7 +507,7 @@ pub const Set = struct {
         for (&self.sc_cases, 0..) |*x, i| {
             const d96 = i >= 2;
             const f = try m.function(if (d96) "tf_mg4_gemm2_d96_sc" else "tf_mg4_gemm2_sc");
-            try f.allowDynamicShared(if (d96) 92224 else 41520);
+            try f.allowDynamicShared(if (d96) 92240 else 41520);
             x.* = .{
                 .rig = .{ .gpu = gpu, .s = s },
                 .f = f,

@@ -280,6 +280,7 @@ pub const Gemm = struct {
         }
         if (rows > 0 and n > 0) {
             const rows_t = (rows + bm_t - 1) / bm_t;
+            const n_tiles = (n + w - 1) / w;
             var a: cuda.Args = .{};
             for (self.dev[0..5]) |p| a.add(p);
             a.add(self.alpha[0]);
@@ -287,10 +288,17 @@ pub const Gemm = struct {
             a.add(self.dev[6]);
             a.add(self.alpha[1]);
             a.add(out);
-            const b: usize = if (self.kind == .wide2 and x.k > 8192) 4 else band;
-            for ([_]usize{ rows, n, x.k, @min(rows_t, b) }) |v| a.add(@as(c_int, @intCast(v)));
-            const grid: u32 = @intCast(rows_t * ((n + w - 1) / w));
-            try cuda.launch.launch(f, .{ .grid = .{ .x = grid }, .block = .{ .x = blk }, .shared = sh }, self.rig.s, &a);
+            if (self.kind == .d96 and f.handle == self.f.handle) {
+                const rt_pairs = (rows_t + 1) / 2;
+                const n_chunks: usize = @min(n_tiles, 24);
+                for ([_]usize{ rows, n, x.k, n_chunks }) |v| a.add(@as(c_int, @intCast(v)));
+                try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(2 * rt_pairs * n_chunks) }, .block = .{ .x = blk }, .shared = sh, .cluster = .{ .x = 2 } }, self.rig.s, &a);
+            } else {
+                const b: usize = if (self.kind == .wide2 and x.k > 8192) 4 else band;
+                for ([_]usize{ rows, n, x.k, @min(rows_t, b) }) |v| a.add(@as(c_int, @intCast(v)));
+                const grid: u32 = @intCast(rows_t * n_tiles);
+                try cuda.launch.launch(f, .{ .grid = .{ .x = grid }, .block = .{ .x = blk }, .shared = sh }, self.rig.s, &a);
+            }
         }
         try self.rig.s.synchronize();
     }

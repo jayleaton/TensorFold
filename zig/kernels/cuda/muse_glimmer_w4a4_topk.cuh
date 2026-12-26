@@ -116,7 +116,7 @@ __device__ __noinline__ void topk_scan_32(TopkState* ts, const uint16_t* tile, i
 }
 
 // Persistent-chunk Pair1 GEMM + optional softcap(cap > 0) + exact top-16 into chunk buffers (2 blocks/SM).
-template <bool B1 = false>
+template <bool B1 = false, bool CL = false>
 __device__ __forceinline__ void gemm_p1_topk16(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
                                                const float* __restrict__ inv, const uint32_t* __restrict__ w,
                                                const uint8_t* __restrict__ ws, float alpha, float cap,
@@ -137,9 +137,11 @@ __device__ __forceinline__ void gemm_p1_topk16(const uint8_t* __restrict__ codes
             mbar_init(empty0 + s * 8, G::WARPS);
         }
         mbar_init(epi0, G::WARPS);
+        if constexpr (CL) mbar_init(epi0 + 8, 1);
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
         const int rows_t = (M + BM - 1) / BM;
-        const int rt0 = blockIdx.x % rows_t, chunk0 = blockIdx.x / rows_t;
+        const int rt0 = CL ? (blockIdx.x & 1) : (blockIdx.x % rows_t);
+        const int chunk0 = CL ? (blockIdx.x >> 1) : (blockIdx.x / rows_t);
         const int n_tiles = (N + BN - 1) / BN;
         const int tb0 = (chunk0 * n_tiles) / n_chunks;
         const int te0 = ((chunk0 + 1) * n_tiles) / n_chunks;
@@ -165,7 +167,11 @@ __device__ __forceinline__ void gemm_p1_topk16(const uint8_t* __restrict__ codes
             ts0->bad[tid] = 0u;
         }
     }
-    __syncthreads();
+    if constexpr (CL) {
+        asm volatile("barrier.cluster.arrive.aligned;\n barrier.cluster.wait.aligned;\n" ::: "memory");
+    } else {
+        __syncthreads();
+    }
     tf_common::pdl_wait();
 
     if (warp == G::WARPS) {
@@ -187,7 +193,21 @@ __device__ __forceinline__ void gemm_p1_topk16(const uint8_t* __restrict__ codes
         int gstep = 0;
         for (int tile_id = tile_beg; tile_id < tile_end; ++tile_id) {
             const int tidx = tile_id - tile_beg;
-            if (tidx > 0) mbar_wait(epi_done, (tidx - 1) & 1);
+            if (tidx > 0) {
+                if constexpr (CL) {
+                    if (lane == 0) {
+                        uint32_t remote;
+                        asm volatile("mapa.shared::cluster.u32 %0, %1, %2;\n"
+                                     : "=r"(remote)
+                                     : "r"(epi_done + 8), "r"(static_cast<uint32_t>(rt ^ 1)));
+                        asm volatile("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];\n" ::"r"(remote)
+                                     : "memory");
+                        mbar_wait(epi_done + 8, (tidx - 1) & 1);
+                    }
+                    __syncwarp();
+                }
+                mbar_wait(epi_done, (tidx - 1) & 1);
+            }
             const int wtile = min(tile_id * 2 + bt, NBt - 1);
             const uint8_t* b_base = b_root + static_cast<size_t>(wtile) * KG * b_stride;
             for (int step = 0; step < KG; ++step, ++gstep) {
