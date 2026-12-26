@@ -399,6 +399,8 @@ fn runConvAddNormProj(self: *const Drafter, use_dfuse: bool, y_in: u64, base: u6
     try launchAddNorm(self, self.resid, if (y_in != 0) self.yc else 0, norm, self.x, rows);
     if (rows >= 32) {
         try project1(self, proj, self.x, self.dyn, rows);
+    } else if (rows >= 16) {
+        try project2(self, proj, self.x, self.dyn, rows);
     } else try project(self, proj, self.x, self.dyn, rows, false);
 }
 
@@ -447,17 +449,22 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
             try launchPrep(self, self.kv_pack, L.q_norm, L.k_norm, pseg, S, 0, rows, 0, self.kv_heads, 2 * kv_w, 0, 0, kv_w);
         } else {
             try launchConv(self, self.x, L.aconv.base, self.xc, rows, 0);
-            if (rows > 32) {
-                try project1(self, L.q, self.xc, self.q_raw, rows);
-                try project1(self, L.k, self.xc, self.k_raw, rows);
-                try project1(self, L.v, self.xc, self.v_raw, rows);
+            if (rows >= 16 and rows < 32 and L.qkv != null and L.qkv.? == .nvfp4 and canW4a4(self, L.qkv.?.nvfp4, rows)) {
+                try project2(self, L.qkv.?, self.xc, self.qkv_raw, rows);
+                try launchPrep(self, self.qkv_raw, L.q_norm, L.k_norm, pseg, S, self.q_rot, rows, self.heads, self.kv_heads, q_w + 2 * kv_w, 0, q_w, q_w + kv_w);
             } else {
-                try project(self, L.q, self.xc, self.q_raw, rows, false);
-                try projectMany(self, &.{ L.k, L.v }, self.xc, &.{ self.k_raw, self.v_raw }, rows);
+                if (rows > 32) {
+                    try project1(self, L.q, self.xc, self.q_raw, rows);
+                    try project1(self, L.k, self.xc, self.k_raw, rows);
+                    try project1(self, L.v, self.xc, self.v_raw, rows);
+                } else {
+                    try project(self, L.q, self.xc, self.q_raw, rows, false);
+                    try projectMany(self, &.{ L.k, L.v }, self.xc, &.{ self.k_raw, self.v_raw }, rows);
+                }
+                try launchPrep(self, self.q_raw, L.q_norm, L.k_norm, pseg, S, self.q_rot, rows, self.heads, 0, q_w, 0, 0, 0);
+                try packKv(self, self.k_raw, self.v_raw, rows);
+                try launchPrep(self, self.kv_pack, L.q_norm, L.k_norm, pseg, S, 0, rows, 0, self.kv_heads, 2 * kv_w, 0, 0, kv_w);
             }
-            try launchPrep(self, self.q_raw, L.q_norm, L.k_norm, pseg, S, self.q_rot, rows, self.heads, 0, q_w, 0, 0, 0);
-            try packKv(self, self.k_raw, self.v_raw, rows);
-            try launchPrep(self, self.kv_pack, L.q_norm, L.k_norm, pseg, S, 0, rows, 0, self.kv_heads, 2 * kv_w, 0, 0, kv_w);
         }
 
         // Bidirectional block + sliding context attention
@@ -485,6 +492,8 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
 
         if (rows >= 32) {
             try project1(self, L.o, self.att, self.y, rows);
+        } else if (rows >= 16) {
+            try project2(self, L.o, self.att, self.y, rows);
         } else try project(self, L.o, self.att, self.y, rows, false);
 
         try runConvAddNormProj(self, use_dfuse, self.y, L.aconv.base, L.post_norm, L.mconv.proj, rows, groups);

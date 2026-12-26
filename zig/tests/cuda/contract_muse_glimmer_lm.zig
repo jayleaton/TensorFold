@@ -14,16 +14,18 @@ const argmax_rule = "softcap_bf16(+-Inf) = +-cap (finite); any NaN flags nonfini
 const d64_served = [_]c.Shape{ .{ .rows = 16, .n = 4096, .k = 6656 }, .{ .rows = 32, .n = 8192, .k = 6656 }, .{ .rows = 64, .n = 16384, .k = 6656 } };
 const d64_cl_served = [_]c.Shape{ .{ .rows = 65, .n = 4096, .k = 6656 }, .{ .rows = 96, .n = 8192, .k = 6656 }, .{ .rows = 128, .n = 16384, .k = 6656 } };
 const d96_served = [_]c.Shape{ .{ .rows = 129, .n = 4096, .k = 6656 }, .{ .rows = 160, .n = 8192, .k = 6656 }, .{ .rows = 192, .n = 16384, .k = 6656 } };
+const p2_cl_served = [_]c.Shape{ .{ .rows = 193, .n = 4096, .k = 6656 }, .{ .rows = 224, .n = 8192, .k = 6656 }, .{ .rows = 256, .n = 16384, .k = 6656 } };
 
 fn noSums(_: c.Shape) usize { return 0; }
 
-const LmKind = enum { d64, d64_cl, d96 };
+const LmKind = enum { d64, d64_cl, d96, p2_cl };
 
 fn lmSymbol(k: LmKind) [:0]const u8 {
     return switch (k) {
         .d64 => "tf_mg4_gemm2_argmax_sc_d64",
         .d64_cl => "tf_mg4_gemm2_argmax_sc_d64_cl",
         .d96 => "tf_mg4_gemm2_argmax_sc_d96",
+        .p2_cl => "tf_mg4_gemm2_argmax_sc_p2_cl",
     };
 }
 
@@ -31,6 +33,7 @@ fn lmSmem(k: LmKind) u32 {
     return switch (k) {
         .d64, .d64_cl => 95216,
         .d96 => 96672,
+        .p2_cl => 88912,
     };
 }
 
@@ -38,6 +41,7 @@ fn lmBm(k: LmKind) usize {
     return switch (k) {
         .d64, .d64_cl => 64,
         .d96 => 96,
+        .p2_cl => 128,
     };
 }
 
@@ -46,6 +50,7 @@ fn lmName(k: LmKind, ctl: bool) []const u8 {
         .d64 => if (ctl) "control: muse_glimmer tf_mg4_gemm2_argmax_sc_d64 wrong cap" else "cuda muse_glimmer tf_mg4_gemm2_argmax_sc_d64 + tf_mg4_argmax_merge",
         .d64_cl => if (ctl) "control: muse_glimmer tf_mg4_gemm2_argmax_sc_d64_cl wrong cap" else "cuda muse_glimmer tf_mg4_gemm2_argmax_sc_d64_cl + tf_mg4_argmax_merge",
         .d96 => if (ctl) "control: muse_glimmer tf_mg4_gemm2_argmax_sc_d96 wrong cap" else "cuda muse_glimmer tf_mg4_gemm2_argmax_sc_d96 + tf_mg4_argmax_merge",
+        .p2_cl => if (ctl) "control: muse_glimmer tf_mg4_gemm2_argmax_sc_p2_cl wrong cap" else "cuda muse_glimmer tf_mg4_gemm2_argmax_sc_p2_cl + tf_mg4_argmax_merge",
     };
 }
 
@@ -54,6 +59,7 @@ fn lmServed(k: LmKind) []const c.Shape {
         .d64 => &d64_served,
         .d64_cl => &d64_cl_served,
         .d96 => &d96_served,
+        .p2_cl => &p2_cl_served,
     };
 }
 
@@ -236,7 +242,7 @@ pub const Set = struct {
     round_mod: ?cuda.Module = null,
     pack: ?cuda.modelopt.Packer = null,
     round_k: ?tr.Kernels = null,
-    cases: [6]LmArgmaxCase = undefined,
+    cases: [8]LmArgmaxCase = undefined,
     used: bool = false,
 
     pub fn add(self: *Set, gpu: tc.Gpu, s: cuda.Stream, kernels: *std.ArrayList(g.Kernel)) !void {

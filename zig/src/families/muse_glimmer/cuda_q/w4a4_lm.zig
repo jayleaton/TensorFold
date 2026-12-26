@@ -35,6 +35,11 @@ pub fn rows2ArgmaxSoftcapPre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, cod
             for ([_]usize{ rows, w.n, w.k, n_chunks }) |v| a.add(int(v));
             try w4a4.goCl2(q.gemm2_argmax_sc_d96, s, 2 * n_chunks, W4a4.threads2, W4a4.smem2_lm96_argmax, &a, pdl);
             break :blk n_chunks;
+        } else if (rows <= 256 and k128) {
+            const n_chunks: usize = @min(n_tiles, 24);
+            for ([_]usize{ rows, w.n, w.k, n_chunks }) |v| a.add(int(v));
+            try w4a4.goCl2(q.gemm2_argmax_sc_p2_cl, s, 2 * n_chunks, W4a4.threads2, W4a4.smem2_lm128_argmax, &a, pdl);
+            break :blk n_chunks;
         } else {
             const rows_t = (rows + W4a4.bm - 1) / W4a4.bm;
             for ([_]usize{ rows, w.n, w.k, @min(rows_t, W4a4.band) }) |v| a.add(int(v));

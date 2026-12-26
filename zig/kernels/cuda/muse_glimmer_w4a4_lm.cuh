@@ -21,7 +21,8 @@ struct alignas(16) ArgmaxPersState {
 
 constexpr int LM64_ARGMAX_SMEM = G64_PERS_SMEM + static_cast<int>(sizeof(ArgmaxPersState<64>));
 constexpr int LM96_ARGMAX_SMEM = G96_PERS_SMEM + static_cast<int>(sizeof(ArgmaxPersState<96>));
-static_assert(LM64_ARGMAX_SMEM == 95216 && LM96_ARGMAX_SMEM == 96672);
+constexpr int LM128_ARGMAX_SMEM = P2KS2_PERS_SMEM + static_cast<int>(sizeof(ArgmaxPersState<128>));
+static_assert(LM64_ARGMAX_SMEM == 95216 && LM96_ARGMAX_SMEM == 96672 && LM128_ARGMAX_SMEM == 88912);
 
 template <int BM>
 __device__ __forceinline__ void argmax_pers_init(ArgmaxPersState<BM>* st, int tid) {
@@ -270,6 +271,55 @@ __device__ __forceinline__ void gemm2_argmax_sc_d96_cl(const uint8_t* __restrict
     for (int tile_id = tile_beg; tile_id < tile_end; ++tile_id) {
         float acc[MT][NT][4];
         geo96_pers_kloop<BF16, B1>(st_ring, (tile_id - tile_beg) * nsteps, nsteps, full, empty, acc);
+        argmax_pers_step<G>(acc, as, inv, alpha, cap, m0, tile_id * BN, M, N, tid);
+    }
+    if (tid < BM && m0 + tid < M)
+        tp[static_cast<size_t>(m0 + tid) * n_chunks + chunk] = {as->c_sc[tid], as->c_id[tid],
+                                                                static_cast<uint32_t>(as->c_msk[tid])};
+    asm volatile("bar.sync 1, 256;\n" ::: "memory");
+    tf_common::pdl_launch();
+}
+
+// Persistent 2-CTA cluster-locked Pair2Ks2Keep lm_head + softcap + argmax (M=193..256); bit-exact.
+template <bool B1 = false>
+__device__ __forceinline__ void gemm2_argmax_sc_p2_cl(const uint8_t* __restrict__ codes,
+                                                      const uint8_t* __restrict__ xs, const float* __restrict__ inv,
+                                                      const uint32_t* __restrict__ w, const uint8_t* __restrict__ ws,
+                                                      float alpha, float cap, TilePick* __restrict__ tp, int M, int N,
+                                                      int K, int n_chunks) {
+    using G = Pair2Ks2Keep;
+    constexpr int BM = G::BM, BN = G::BN, STAGES = G::STAGES, MT = G::MT, NT = G::NT;
+    extern __shared__ __align__(128) unsigned char smem_raw[];
+    G::Stage* st_ring = reinterpret_cast<G::Stage*>(smem_raw);
+    auto* as = reinterpret_cast<ArgmaxPersState<BM>*>(smem_raw + P2KS2_PERS_SMEM);
+    const int tid = threadIdx.x, warp = tid >> 5, nsteps = K / 128;
+    const int rows_t = (M + BM - 1) / BM, rt_pairs = (rows_t + 1) >> 1;
+    const int cl_id = blockIdx.x >> 1, rank = blockIdx.x & 1;
+    const int rt = (cl_id % rt_pairs) * 2 + rank, chunk = cl_id / rt_pairs, m0 = rt * BM;
+    const int n_tiles = (N + BN - 1) / BN;
+    const int tile_beg = (chunk * n_tiles) / n_chunks, tile_end = ((chunk + 1) * n_tiles) / n_chunks;
+    const uint32_t base = shared_of(smem_raw), full = base + G::BAR, empty = full + STAGES * 8;
+    const uint32_t peer = empty + STAGES * 8;
+    if (tid == 0) {
+#pragma unroll
+        for (int s = 0; s < STAGES; ++s) {
+            mbar_init(full + s * 8, 1);
+            mbar_init(empty + s * 8, G::WARPS);
+        }
+        mbar_init(peer, 1);
+        asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+    }
+    argmax_pers_init<BM>(as, tid);
+    cluster_sync();
+    tf_common::pdl_wait();
+    if (warp == G::WARPS) {
+        p2ks2_pers_producer<true>(Operands{codes, xs, w, ws, nullptr, nullptr, M, N, K}, m0, rank, tile_beg, tile_end,
+                                  base, full, empty, peer);
+        return;
+    }
+    for (int tile_id = tile_beg; tile_id < tile_end; ++tile_id) {
+        float acc[MT][NT][4];
+        p2ks2_pers_kloop<B1>(st_ring, (tile_id - tile_beg) * nsteps, nsteps, full, empty, acc);
         argmax_pers_step<G>(acc, as, inv, alpha, cap, m0, tile_id * BN, M, N, tid);
     }
     if (tid < BM && m0 + tid < M)

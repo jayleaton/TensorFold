@@ -288,7 +288,7 @@ pub const Gemm = struct {
             a.add(self.dev[6]);
             a.add(self.alpha[1]);
             a.add(out);
-            if (self.kind == .d96 and f.handle == self.f.handle) {
+            if ((self.kind == .d96 or self.kind == .ks2_pers_cl) and f.handle == self.f.handle) {
                 const rt_pairs = (rows_t + 1) / 2;
                 const n_chunks: usize = @min(n_tiles, 24);
                 for ([_]usize{ rows, n, x.k, n_chunks }) |v| a.add(@as(c_int, @intCast(v)));

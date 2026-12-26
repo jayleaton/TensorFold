@@ -16,6 +16,7 @@ pub const Kind = enum {
     d128_n64_ks2,
     d96,
     ks2,
+    ks2_pers_cl,
     d192_n192,
     swiglu_d16,
     swiglu_d64,
@@ -35,7 +36,7 @@ pub fn paired(kind: Kind) bool {
 /// Whether this tile is a decode/verify specialization whose gate-3 baseline is Narrow2 or Wide2 SwiGLU.
 pub fn isDecode(kind: Kind) bool {
     return switch (kind) {
-        .d16, .d64, .d128_n64_ks2, .d96, .ks2, .d192_n192, .swiglu_d16, .swiglu_d64, .swiglu_d256 => true,
+        .d16, .d64, .d128_n64_ks2, .d96, .ks2, .ks2_pers_cl, .d192_n192, .swiglu_d16, .swiglu_d64, .swiglu_d256 => true,
         else => false,
     };
 }
@@ -54,7 +55,7 @@ pub fn rowTile(kind: Kind) usize {
 pub fn cols(kind: Kind) usize {
     return switch (kind) {
         .wide => 256,
-        .wide2, .d96, .ks2 => 128, // Pair2 / KS=2
+        .wide2, .d96, .ks2, .ks2_pers_cl => 128, // Pair2 / KS=2
         .narrow, .narrow2, .d192_n192 => 192,
         .swiglu => 128,
         .swiglu2 => 64,
@@ -66,7 +67,7 @@ pub fn threads(kind: Kind) u32 {
     return switch (kind) {
         .d16, .d64, .swiglu_d16 => 128,
         .d192_n192 => 512,
-        .wide2, .swiglu2, .d128_n64_ks2, .d96, .ks2 => 288, // 8 mma warps and a copy warp
+        .wide2, .swiglu2, .d128_n64_ks2, .d96, .ks2, .ks2_pers_cl => 288, // 8 mma warps and a copy warp
         else => 256,
     };
 }
@@ -89,6 +90,7 @@ pub fn smem(kind: Kind) u32 {
         .d96 => 92240,
         .d128_n64_ks2 => 92224,
         .ks2 => 82992,
+        .ks2_pers_cl => 83008,
         .d192_n192 => 83008,
         .swiglu_d16 => 46144,
         .swiglu_d64 => 46160,
@@ -124,7 +126,7 @@ pub fn baseline(kind: Kind) [:0]const u8 {
         .wide2 => "tf_mg4_gemm2_b1",
         .narrow2 => "tf_mg4_gemm2_narrow_b1",
         .swiglu2 => "tf_mg4_gemm2_swiglu_b1",
-        .d16, .d64, .d128_n64_ks2, .d96, .ks2, .d192_n192 => "tf_mg4_gemm2_narrow",
+        .d16, .d64, .d128_n64_ks2, .d96, .ks2, .ks2_pers_cl, .d192_n192 => "tf_mg4_gemm2_narrow",
         .swiglu_d16, .swiglu_d64, .swiglu_d256 => "tf_mg4_gemm2_swiglu",
     };
 }
@@ -142,6 +144,7 @@ pub fn symbol(kind: Kind) [:0]const u8 {
         .d128_n64_ks2 => "tf_mg4_gemm2_d128_n64_ks2",
         .d96 => "tf_mg4_gemm2_d96",
         .ks2 => "tf_mg4_gemm2_ks2",
+        .ks2_pers_cl => "tf_mg4_gemm2_ks2_pers_cl",
         .d192_n192 => "tf_mg4_gemm2_d192_n192",
         .swiglu_d16 => "tf_mg4_gemm2_swiglu_d16",
         .swiglu_d64 => "tf_mg4_gemm2_swiglu_d64",
@@ -192,6 +195,7 @@ pub fn spec(kind: Kind, control: bool) c.Spec {
         .{ "cuda muse_glimmer tf_mg4_gemm2_d128_n64_ks2 (W4A4 two-term rows, 128x64 KS=2)", "control: muse_glimmer tf_mg4_gemm2_d128_n64_ks2 told whole row tiles only" },
         .{ "cuda muse_glimmer tf_mg4_gemm2_d96 (W4A4 two-term rows, 96x128 KS=2)", "control: muse_glimmer tf_mg4_gemm2_d96 told whole row tiles only" },
         .{ "cuda muse_glimmer tf_mg4_gemm2_ks2 (W4A4 two-term rows, 128x128 KS=2)", "control: muse_glimmer tf_mg4_gemm2_ks2 told whole row tiles only" },
+        .{ "cuda muse_glimmer tf_mg4_gemm2_ks2_pers_cl (W4A4 two-term rows, persistent 128x128 KS=2 cl2)", "control: muse_glimmer tf_mg4_gemm2_ks2_pers_cl told whole row tiles only" },
         .{ "cuda muse_glimmer tf_mg4_gemm2_d192_n192 (W4A4 two-term rows, 192x192)", "control: muse_glimmer tf_mg4_gemm2_d192_n192 told whole row tiles only" },
         .{ "cuda muse_glimmer tf_mg4_gemm2_swiglu_d16 (W4A4 two-term SwiGLU, 16x128 KS=2)", "control: muse_glimmer tf_mg4_gemm2_swiglu_d16 told whole row tiles only" },
         .{ "cuda muse_glimmer tf_mg4_gemm2_swiglu_d64 (W4A4 two-term SwiGLU, 64x128)", "control: muse_glimmer tf_mg4_gemm2_swiglu_d64 told whole row tiles only" },
@@ -211,7 +215,7 @@ pub fn spec(kind: Kind, control: bool) c.Spec {
             .wide2 => "tf_mg4_gemm2_b1 (B fragments nibble by nibble)",
             .narrow2 => "tf_mg4_gemm2_narrow_b1 (B fragments nibble by nibble)",
             .swiglu2 => "tf_mg4_gemm2_swiglu_b1 (B fragments nibble by nibble)",
-            .d16, .d64, .d128_n64_ks2, .d96, .ks2, .d192_n192 => "tf_mg4_gemm2_narrow (BM=128 two-term baseline)",
+            .d16, .d64, .d128_n64_ks2, .d96, .ks2, .ks2_pers_cl, .d192_n192 => "tf_mg4_gemm2_narrow (BM=128 two-term baseline)",
             .swiglu_d16, .swiglu_d64, .swiglu_d256 => "tf_mg4_gemm2_swiglu (BM=128 two-term SwiGLU baseline)",
         },
         .tiles = .{ .{ .size = rowTile(kind) }, n_tile, .{ .size = 128, .step = 128, .min = 128 } },
@@ -225,7 +229,7 @@ pub fn spec(kind: Kind, control: bool) c.Spec {
             .d64 => &dec_d64,
             .d128_n64_ks2 => &dec_d128_n64_ks2,
             .d96 => &dec_d96,
-            .ks2 => &dec_ks2,
+            .ks2, .ks2_pers_cl => &dec_ks2,
             .d192_n192 => &dec_d192_n192,
             .swiglu_d16 => &dec_swi16,
             .swiglu_d64 => &dec_swi64,
