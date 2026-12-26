@@ -5,23 +5,6 @@
 
 namespace tf_mg4 {
 
-__device__ __forceinline__ uint4 ld_cs_u4(const uint4* ptr) {
-    uint4 r;
-    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-                 : "l"(ptr));
-    return r;
-}
-
-__device__ __forceinline__ void st_cs_u4(uint4* ptr, uint4 v) {
-    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};\n" ::"l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
-                 : "memory");
-}
-
-__device__ __forceinline__ void st_cs_u32(uint32_t* ptr, uint32_t v) {
-    asm volatile("st.global.cs.u32 [%0], %1;\n" ::"l"(ptr), "r"(v) : "memory");
-}
-
 __device__ __forceinline__ uint4 shfl_xor_u4(uint4 v, int mask) {
     return make_uint4(__shfl_xor_sync(0xffffffffu, v.x, mask), __shfl_xor_sync(0xffffffffu, v.y, mask),
                       __shfl_xor_sync(0xffffffffu, v.z, mask), __shfl_xor_sync(0xffffffffu, v.w, mask));
@@ -46,8 +29,8 @@ __device__ __forceinline__ float inv_rms_reg(float part, int width, float eps, f
     float s = (tid & 31) < 8 ? warps[tid & 31] : 0.f;
 #pragma unroll
     for (int m = 4; m > 0; m >>= 1) s = __fadd_rn(s, __shfl_xor_sync(0xFFFFFFFFu, s, m));
-    s = __shfl_sync(0xFFFFFFFFu, s, 0);
-    return tf_common::rms_scale(s, width, eps);
+    if ((tid & 31) == 0) s = tf_common::rms_scale(s, width, eps);
+    return __shfl_sync(0xFFFFFFFFu, s, 0);
 }
 
 // Bit-exact tf_mg4_rms_add_rms_quant2 (y == nullptr): reg x + private SMEM r, 3-slot ring, CS stores, dead-o discard.
@@ -103,6 +86,31 @@ __device__ __forceinline__ void norm_row_256_reg_pp(__nv_bfloat16* __restrict__ 
         }
     }
     const float inv_rms = inv_rms_reg(part, width, eps, smem_red + 8, tid);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t amax_b2 = 0u;
+#pragma unroll
+    for (int j = 0; j < MOST; ++j) {
+        const int c = tid + j * NT;
+        if (c < chunks) {
+            float hv[8], wv[8];
+            tf_common::unpack8(xp[j], hv);
+            load8w(w + 8 * c, wv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) hv[i] = __fmul_rn(__fmul_rn(hv[i], inv_rms), wv[i]);
+            const uint4 yp = tf_common::pack8(hv);
+            xp[j] = yp;
+            const uint32_t a0 = yp.x & 0x7fff7fffu, a1 = yp.y & 0x7fff7fffu;
+            const uint32_t a2 = yp.z & 0x7fff7fffu, a3 = yp.w & 0x7fff7fffu;
+            uint32_t m01, m23, m03;
+            asm("max.NaN.bf16x2 %0, %1, %2;\n" : "=r"(m01) : "r"(a0), "r"(a1));
+            asm("max.NaN.bf16x2 %0, %1, %2;\n" : "=r"(m23) : "r"(a2), "r"(a3));
+            asm("max.NaN.bf16x2 %0, %1, %2;\n" : "=r"(m03) : "r"(m01), "r"(m23));
+            asm("max.NaN.bf16x2 %0, %1, %2;\n" : "=r"(amax_b2) : "r"(amax_b2), "r"(m03));
+        }
+    }
+    const float2 af2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&amax_b2));
+    float amax = max_nan(af2.x, af2.y);
+#else
     float amax = 0.f;
 #pragma unroll
     for (int j = 0; j < MOST; ++j) {
@@ -120,6 +128,7 @@ __device__ __forceinline__ void norm_row_256_reg_pp(__nv_bfloat16* __restrict__ 
             for (int i = 0; i < 8; ++i) amax = max_nan(amax, fabsf(hv[i]));
         }
     }
+#endif
 #pragma unroll
     for (int o_ = 16; o_; o_ >>= 1) amax = max_nan(amax, __shfl_xor_sync(0xffffffffu, amax, o_));
     if ((tid & 31) == 0) smem_red[16 + (tid >> 5)] = amax;
@@ -127,7 +136,9 @@ __device__ __forceinline__ void norm_row_256_reg_pp(__nv_bfloat16* __restrict__ 
     amax = smem_red[16];
 #pragma unroll
     for (int k = 1; k < 8; ++k) amax = max_nan(amax, smem_red[16 + k]);
-    const float g = 2688.0f / fmaxf(amax, 1e-12f);
+    float g = 0.f;
+    if ((tid & 31) == 0) g = 2688.0f / fmaxf(amax, 1e-12f);
+    g = __shfl_sync(0xffffffffu, g, 0);
     if (tid == 0) inv[row] = 1.0f / g;
     const int r_loc = row & 127, kg_total = width >> 6;
     const size_t tile_row = static_cast<size_t>(row >> 7) * (2 * kg_total) * 128 + r_loc;

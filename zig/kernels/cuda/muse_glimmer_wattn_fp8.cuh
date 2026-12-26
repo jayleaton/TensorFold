@@ -38,7 +38,17 @@ __device__ __forceinline__ void wattn_tma_16k(uint32_t dst, const void* src, uin
         "r"(bar)
         : "memory");
 }
+__device__ __forceinline__ uint32_t wattn_done_add(uint32_t smem_addr) {
+    uint32_t old;
+    asm volatile("atom.acq_rel.cta.shared::cta.add.u32 %0, [%1], 1;\n" : "=r"(old) : "r"(smem_addr) : "memory");
+    return old;
+}
 #endif
+
+template <bool M>
+struct WattnMask {
+    static constexpr bool value = M;
+};
 
 __device__ __forceinline__ void wattn_bfly(float& a, float& b) {
     const float u = a, v = b;
@@ -166,11 +176,15 @@ wattn_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kv_bu
 
 #if __CUDA_ARCH__ >= 900
     const uint32_t bar0 = sbase + static_cast<uint32_t>(WATTN_SMEM_KV);
+    const uint32_t done0 = bar0 + 16u;
     if (tid == 0) {
         const uint32_t tile_stride = static_cast<uint32_t>(HK_) * (2u * WATTN_BK * D);
         const uint8_t* kb0 = kv_buf + static_cast<size_t>(t_base * HK_ + hk) * (2u * WATTN_BK * D);
         wattn_mbar_init(bar0, 1);
         wattn_mbar_init(bar0 + 8u, 1);
+        uint32_t* s_done = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(smem) + WATTN_SMEM_KV + 16);
+        s_done[0] = 0u;
+        s_done[1] = 0u;
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
         wattn_mbar_expect(bar0, 16384u);
         wattn_tma_16k(sbase, kb0, bar0);
@@ -251,8 +265,8 @@ wattn_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kv_bu
     const int wlo = min(tend, max(t0, hi_lo > 0 ? (hi_lo + WATTN_BK - 1) / WATTN_BK : 0));
     const int whi = max(wlo, min(tend, (p0 + row0 + 1) / WATTN_BK));
 
-#pragma unroll 1
-    for (int t = t0; t < tend; ++t) {
+    auto do_tile = [&](int t, auto mask_tag) __attribute__((always_inline)) {
+        constexpr bool MASKED = decltype(mask_tag)::value;
         const int ti = t - t0, slot = ti & 1;
 #if __CUDA_ARCH__ >= 900
         wattn_mbar_wait(bar0 + static_cast<uint32_t>(slot * 8), (ti >> 1) & 1);
@@ -263,9 +277,12 @@ wattn_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kv_bu
             cp_wait<0>();
         __syncthreads();
 #endif
-
         const uint32_t ks_u32 = sbase + static_cast<uint32_t>((2 * slot) * WATTN_TILE_U4 * 16);
         float sf[8][4];
+        float tm0 = -INFINITY, tm1 = -INFINITY, tm0b = -INFINITY, tm1b = -INFINITY;
+        const int kb = t * WATTN_BK + 2 * qd;
+        const int pos0 = p0 + r0, pos1 = pos0 + 8;
+        const int lo0 = win > 0 ? pos0 - win + 1 : 0, lo1 = win > 0 ? pos1 - win + 1 : 0;
         uint32_t b_cur[4];
         fp8_ldmatrix4_u32(b_cur, ks_u32 + k_off_base + static_cast<uint32_t>((mt & 1) ^ k_row_sw) * 16u);
 #pragma unroll
@@ -284,6 +301,24 @@ wattn_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kv_bu
                     mma_e4m3_0(sf[n + 1], qa[0], b_cur[2], b_cur[3]);
                 } else {
                     mma_e4m3(sf[n], qa[k], b_cur[0], b_cur[1]);
+                    if (k == 3 && n >= 2) {
+                        const int pn = n - 2;
+                        if constexpr (MASKED) {
+                            const int c0 = kb + 8 * pn, c1 = c0 + 8;
+                            if (c0 < lo0 || c0 > pos0) sf[pn][0] = -INFINITY;
+                            if (c0 + 1 < lo0 || c0 + 1 > pos0) sf[pn][1] = -INFINITY;
+                            if (c0 < lo1 || c0 > pos1) sf[pn][2] = -INFINITY;
+                            if (c0 + 1 < lo1 || c0 + 1 > pos1) sf[pn][3] = -INFINITY;
+                            if (c1 < lo0 || c1 > pos0) sf[pn + 1][0] = -INFINITY;
+                            if (c1 + 1 < lo0 || c1 + 1 > pos0) sf[pn + 1][1] = -INFINITY;
+                            if (c1 < lo1 || c1 > pos1) sf[pn + 1][2] = -INFINITY;
+                            if (c1 + 1 < lo1 || c1 + 1 > pos1) sf[pn + 1][3] = -INFINITY;
+                        }
+                        tm0 = fmaxf(tm0, fmaxf(sf[pn][0], sf[pn][1]));
+                        tm0b = fmaxf(tm0b, fmaxf(sf[pn + 1][0], sf[pn + 1][1]));
+                        tm1 = fmaxf(tm1, fmaxf(sf[pn][2], sf[pn][3]));
+                        tm1b = fmaxf(tm1b, fmaxf(sf[pn + 1][2], sf[pn + 1][3]));
+                    }
                     mma_e4m3(sf[n + 1], qa[k], b_cur[2], b_cur[3]);
                 }
                 if (n + 2 < 8 || k + 1 < 4) {
@@ -294,25 +329,19 @@ wattn_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kv_bu
                 }
             }
         }
-        if (t < wlo || t >= whi) {
-            const int kb = t * WATTN_BK + 2 * qd;
-            const int pos0 = p0 + r0, pos1 = pos0 + 8;
-            const int lo0 = win > 0 ? pos0 - win + 1 : 0, lo1 = win > 0 ? pos1 - win + 1 : 0;
-#pragma unroll
-            for (int n = 0; n < 8; ++n) {
-                const int c = kb + 8 * n;
-                if (c < lo0 || c > pos0) sf[n][0] = -INFINITY;
-                if (c + 1 < lo0 || c + 1 > pos0) sf[n][1] = -INFINITY;
-                if (c < lo1 || c > pos1) sf[n][2] = -INFINITY;
-                if (c + 1 < lo1 || c + 1 > pos1) sf[n][3] = -INFINITY;
-            }
+        if constexpr (MASKED) {
+            const int c0 = kb + 8 * 6, c1 = c0 + 8;
+            if (c0 < lo0 || c0 > pos0) sf[6][0] = -INFINITY;
+            if (c0 + 1 < lo0 || c0 + 1 > pos0) sf[6][1] = -INFINITY;
+            if (c0 < lo1 || c0 > pos1) sf[6][2] = -INFINITY;
+            if (c0 + 1 < lo1 || c0 + 1 > pos1) sf[6][3] = -INFINITY;
+            if (c1 < lo0 || c1 > pos0) sf[7][0] = -INFINITY;
+            if (c1 + 1 < lo0 || c1 + 1 > pos0) sf[7][1] = -INFINITY;
+            if (c1 < lo1 || c1 > pos1) sf[7][2] = -INFINITY;
+            if (c1 + 1 < lo1 || c1 + 1 > pos1) sf[7][3] = -INFINITY;
         }
-        float tm0 = -INFINITY, tm1 = -INFINITY;
-#pragma unroll
-        for (int n = 0; n < 8; ++n) {
-            tm0 = fmaxf(tm0, fmaxf(sf[n][0], sf[n][1]));
-            tm1 = fmaxf(tm1, fmaxf(sf[n][2], sf[n][3]));
-        }
+        tm0 = fmaxf(fmaxf(tm0, tm0b), fmaxf(fmaxf(sf[6][0], sf[6][1]), fmaxf(sf[7][0], sf[7][1])));
+        tm1 = fmaxf(fmaxf(tm1, tm1b), fmaxf(fmaxf(sf[6][2], sf[6][3]), fmaxf(sf[7][2], sf[7][3])));
         const float x0 = fmaxf(__fmul_rn(quad_fmax(tm0), sq), -1e30f);
         const float x1 = fmaxf(__fmul_rn(quad_fmax(tm1), sq), -1e30f);
         const float n0 = fmaxf(m0, x0), n1 = fmaxf(m1, x1);
@@ -323,26 +352,21 @@ wattn_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kv_bu
         float p0s = 0.0f, p1s = 0.0f;
         uint32_t pa[2][4];
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int nA = 4 * j + 2 * h, nB = nA + 1;
-                const float a00 = ex2(__fmaf_rn(sf[nA][0], sq, c0));
-                const float a01 = ex2(__fmaf_rn(sf[nA][1], sq, c0));
-                const float a10 = ex2(__fmaf_rn(sf[nA][2], sq, c1));
-                const float a11 = ex2(__fmaf_rn(sf[nA][3], sq, c1));
-                const float b00 = ex2(__fmaf_rn(sf[nB][0], sq, c0));
-                const float b01 = ex2(__fmaf_rn(sf[nB][1], sq, c0));
-                const float b10 = ex2(__fmaf_rn(sf[nB][2], sq, c1));
-                const float b11 = ex2(__fmaf_rn(sf[nB][3], sq, c1));
-                p0s = __fadd_rn(p0s, __fadd_rn(__fadd_rn(a00, a01), __fadd_rn(b00, b01)));
-                p1s = __fadd_rn(p1s, __fadd_rn(__fadd_rn(a10, a11), __fadd_rn(b10, b11)));
-                pa[j][2 * h] = pack_e4m3_4(a00, a01, b00, b01);
-                pa[j][2 * h + 1] = pack_e4m3_4(a10, a11, b10, b11);
-            }
+        for (int h = 0; h < 2; ++h) {
+            const int nA = 2 * h, nB = nA + 1;
+            const float a00 = ex2(__fmaf_rn(sf[nA][0], sq, c0));
+            const float a01 = ex2(__fmaf_rn(sf[nA][1], sq, c0));
+            const float a10 = ex2(__fmaf_rn(sf[nA][2], sq, c1));
+            const float a11 = ex2(__fmaf_rn(sf[nA][3], sq, c1));
+            const float b00 = ex2(__fmaf_rn(sf[nB][0], sq, c0));
+            const float b01 = ex2(__fmaf_rn(sf[nB][1], sq, c0));
+            const float b10 = ex2(__fmaf_rn(sf[nB][2], sq, c1));
+            const float b11 = ex2(__fmaf_rn(sf[nB][3], sq, c1));
+            p0s = __fadd_rn(p0s, __fadd_rn(__fadd_rn(a00, a01), __fadd_rn(b00, b01)));
+            p1s = __fadd_rn(p1s, __fadd_rn(__fadd_rn(a10, a11), __fadd_rn(b10, b11)));
+            pa[0][2 * h] = pack_e4m3_4(a00, a01, b00, b01);
+            pa[0][2 * h + 1] = pack_e4m3_4(a10, a11, b10, b11);
         }
-        l0 = __fmaf_rn(l0, a0, quad_sum(p0s));
-        l1 = __fmaf_rn(l1, a1, quad_sum(p1s));
         const uint4* vts = smem + (2 * slot + 1) * WATTN_TILE_U4 + lane;
         uint4 vb_cur = vts[0];
         if (__any_sync(0xffffffffu, a0 != 1.0f || a1 != 1.0f)) {
@@ -350,34 +374,65 @@ wattn_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kv_bu
             for (int i = 0; i < 64; ++i)
                 o[i / 8][(i / 4) % 2][i % 4] = __fmul_rn(o[i / 8][(i / 4) % 2][i % 4], (i & 3) < 2 ? a0 : a1);
         }
+        float e1[4][4];
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-#pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                uint4 vb_nxt;
-                if (c + 1 < 8)
-                    vb_nxt = vts[(2 * (c + 1) + j) * 32];
-                else if (j + 1 < 2)
-                    vb_nxt = vts[(j + 1) * 32];
-                mma_e4m3(o[c][0], pa[j], vb_cur.x, vb_cur.y);
-                mma_e4m3(o[c][1], pa[j], vb_cur.z, vb_cur.w);
-                if (c + 1 < 8 || j + 1 < 2) vb_cur = vb_nxt;
+        for (int c = 0; c < 8; ++c) {
+            const uint4 vb_nxt = (c + 1 < 8) ? vts[(2 * (c + 1)) * 32] : vts[32];
+            mma_e4m3(o[c][0], pa[0], vb_cur.x, vb_cur.y);
+            const int idx = c >> 1;
+            if ((c & 1) == 0) {
+                e1[idx][0] = ex2(__fmaf_rn(sf[4 + idx][0], sq, c0));
+                e1[idx][1] = ex2(__fmaf_rn(sf[4 + idx][1], sq, c0));
+            } else {
+                e1[idx][2] = ex2(__fmaf_rn(sf[4 + idx][2], sq, c1));
+                e1[idx][3] = ex2(__fmaf_rn(sf[4 + idx][3], sq, c1));
             }
+            mma_e4m3(o[c][1], pa[0], vb_cur.z, vb_cur.w);
+            vb_cur = vb_nxt;
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int nA = 2 * h, nB = nA + 1;
+            p0s = __fadd_rn(p0s, __fadd_rn(__fadd_rn(e1[nA][0], e1[nA][1]), __fadd_rn(e1[nB][0], e1[nB][1])));
+            p1s = __fadd_rn(p1s, __fadd_rn(__fadd_rn(e1[nA][2], e1[nA][3]), __fadd_rn(e1[nB][2], e1[nB][3])));
+            pa[1][2 * h] = pack_e4m3_4(e1[nA][0], e1[nA][1], e1[nB][0], e1[nB][1]);
+            pa[1][2 * h + 1] = pack_e4m3_4(e1[nA][2], e1[nA][3], e1[nB][2], e1[nB][3]);
+        }
+        l0 = __fmaf_rn(l0, a0, quad_sum(p0s));
+        l1 = __fmaf_rn(l1, a1, quad_sum(p1s));
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            uint4 vb_nxt;
+            if (c + 1 < 8) vb_nxt = vts[(2 * (c + 1) + 1) * 32];
+            mma_e4m3(o[c][0], pa[1], vb_cur.x, vb_cur.y);
+            mma_e4m3(o[c][1], pa[1], vb_cur.z, vb_cur.w);
+            if (c + 1 < 8) vb_cur = vb_nxt;
         }
         if (ti + 2 < ntiles) {
-            __syncthreads();
 #if __CUDA_ARCH__ >= 900
-            if (tid == 0) {
-                const uint32_t bar = bar0 + static_cast<uint32_t>(slot * 8);
-                const uint8_t* src = kv_buf + static_cast<size_t>((t_base + ti + 2) * HK_ + hk) * (2u * WATTN_BK * D);
-                wattn_mbar_expect(bar, 16384u);
-                wattn_tma_16k(sbase + static_cast<uint32_t>(slot * 16384), src, bar);
+            __syncwarp();
+            if (lane == 0) {
+                const uint32_t old = wattn_done_add(done0 + static_cast<uint32_t>(slot * 4));
+                if ((old & 3u) == 3u) {
+                    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+                    const uint32_t bar = bar0 + static_cast<uint32_t>(slot * 8);
+                    const uint8_t* src = kv_buf + static_cast<size_t>((t_base + ti + 2) * HK_ + hk) * (2u * WATTN_BK * D);
+                    wattn_mbar_expect(bar, 16384u);
+                    wattn_tma_16k(sbase + static_cast<uint32_t>(slot * 16384), src, bar);
+                }
             }
 #else
+            __syncthreads();
             copy_kv(slot, ti + 2);
 #endif
         }
-    }
+    };
+#pragma unroll 1
+    for (int t = t0; t < wlo; ++t) do_tile(t, WattnMask<true>{});
+#pragma unroll 1
+    for (int t = wlo; t < whi; ++t) do_tile(t, WattnMask<false>{});
+#pragma unroll 1
+    for (int t = whi; t < tend; ++t) do_tile(t, WattnMask<true>{});
 
     {
         const uint64_t* vnan_hk =
@@ -459,7 +514,7 @@ wattn_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kv_bu
         }
     if constexpr (Q2) {
         __syncthreads();
-        store_q2_smem<16>(smem_y, row0, head - hw, W_, H_, g_out, codes_out, scales_out);
+        store_q2_smem<16, true>(smem_y, row0, head - hw, W_, H_, g_out, codes_out, scales_out);
     }
 }
 

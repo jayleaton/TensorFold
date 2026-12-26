@@ -83,8 +83,8 @@ __device__ __forceinline__ void gemm2_qkvg(const uint8_t* __restrict__ codes, co
         for (int rr = 0; rr < 128; rr += 16) {
             const int r_loc = rr + r_off, row = m0 + r_loc;
             if (row < M) {
-                *reinterpret_cast<uint4*>(gate_out + static_cast<size_t>(row) * gate_ld + g_n0 + c4 * 8) =
-                    *reinterpret_cast<const uint4*>(&s_bf16[r_loc][c4 * 4]);
+                st_cs_u4(reinterpret_cast<uint4*>(gate_out + static_cast<size_t>(row) * gate_ld + g_n0 + c4 * 8),
+                         *reinterpret_cast<const uint4*>(&s_bf16[r_loc][c4 * 4]));
             }
         }
         tf_common::pdl_launch();
@@ -139,7 +139,8 @@ __device__ __forceinline__ void gemm2_qkvg(const uint8_t* __restrict__ codes, co
                                    __fadd_rn(__fmul_rn(v[2], v[2]), __fmul_rn(v[3], v[3])));
 #pragma unroll
             for (int m = 16; m > 0; m >>= 1) part = __fadd_rn(part, __shfl_xor_sync(0xffffffffu, part, m));
-            const float rstd = tf_common::rms_scale(part, D, eps);
+            if (lane == 0) part = tf_common::rms_scale(part, D, eps);
+            const float rstd = __shfl_sync(0xffffffffu, part, 0);
 #pragma unroll
             for (int e = 0; e < 4; ++e) v[e] = __fmul_rn(__fmul_rn(v[e], rstd), nw[e]);
         }
