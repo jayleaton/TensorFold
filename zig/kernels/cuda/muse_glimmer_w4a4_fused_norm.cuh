@@ -278,11 +278,11 @@ __device__ __forceinline__ void gemm_rms_add_rms_quant2(
                 unsigned int seen;
                 asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;\n"
                              : "=r"(seen)
-                             : "l"(row_state + 128 + rt)
+                             : "l"(row_state + 256 + rt)
                              : "memory");
                 if (seen + 1u == static_cast<unsigned int>(K_use)) {
                     st_release_u32(row_state + rt, 0u);
-                    st_release_u32(row_state + 128 + rt, 0u);
+                    st_release_u32(row_state + 256 + rt, 0u);
                 }
             } else {
                 st_release_u32(row_state + rt, 0u);

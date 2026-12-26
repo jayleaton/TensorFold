@@ -317,7 +317,7 @@ pub const W4a4 = struct {
         wb: u64, eps_b: f32, r: u64, w_next: u64, h: u64, rows: usize, eps_next: f32,
         codes_out: u64, scales_out: u64, inv_out: u64, row_state: u64,
     ) !void {
-        if (w.n % 64 != 0 or w.n > 8192 or rows > 16384) return error.RowShape;
+        if (w.n % 64 != 0 or w.n > 8192 or rows > 32768) return error.RowShape;
         if (rows == 0) return;
         const rows_t = (rows + bm - 1) / bm;
         const grp: usize = @min(rows_t, if (w.k > 8192) @as(usize, 4) else 2);

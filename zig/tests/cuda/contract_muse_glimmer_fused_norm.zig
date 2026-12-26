@@ -83,7 +83,7 @@ pub const FusedNorm = struct {
     }
 
     pub fn prepare(self: *FusedNorm, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
-        if (shape.rows == 0 or shape.rows > 16384 or shape.n == 0 or shape.n % 64 != 0 or shape.n > 8192 or shape.k == 0 or shape.k % 64 != 0) return false;
+        if (shape.rows == 0 or shape.rows > 32768 or shape.n == 0 or shape.n % 64 != 0 or shape.n > 8192 or shape.k == 0 or shape.k % 64 != 0) return false;
         self.rig.reset();
         self.shape = shape;
         const a = self.rig.gpu.gpa;
@@ -149,13 +149,13 @@ pub const FusedNorm = struct {
         const sz = self.sizes();
         for (&self.out_dev, sz) |*ptr, len| ptr.* = try self.rig.output(len);
         self.scr[0] = try self.rig.scratch(sz[0]); // o_fused
-        self.scr[1] = try self.rig.scratch(256 * 4); // row_state
+        self.scr[1] = try self.rig.scratch(512 * 4); // row_state
         self.scr[2] = try self.rig.scratch(sz[0]); // o_base
         self.scr[3] = try self.rig.scratch(sz[0]); // h_base
         self.scr[4] = try self.rig.scratch(sz[1]); // codes_base
         self.scr[5] = try self.rig.scratch(sz[2]); // scales_base
         self.scr[6] = try self.rig.scratch(sz[3]); // inv_base
-        try self.rig.gpu.d.check(self.rig.gpu.d.api.cuMemsetD32Async(self.scr[1], 0, 256, self.rig.s.handle), "cuMemsetD32Async");
+        try self.rig.gpu.d.check(self.rig.gpu.d.api.cuMemsetD32Async(self.scr[1], 0, 512, self.rig.s.handle), "cuMemsetD32Async");
         try self.rig.s.synchronize();
         return true;
     }

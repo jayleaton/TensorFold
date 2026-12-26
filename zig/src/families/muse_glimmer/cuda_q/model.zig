@@ -11,7 +11,7 @@ const DeviceBuffer = cuda.DeviceBuffer;
 const Stream = cuda.Stream;
 
 /// Prompt rows per prefill chunk.
-pub const prompt_rows: usize = 12288;
+pub const prompt_rows: usize = 18432;
 /// Maximum decode rows across all streams in one forward round (16 streams x 16 verify rows).
 pub const round_rows: usize = 256;
 /// Max rows per full-attention segment group (max_segs=8 x 16 = 128); bounds decode po/pm/pl at 1M context.
@@ -21,7 +21,7 @@ pub const sliding_layers: usize = c.layers - full_layers; // 39
 pub const kv_width: usize = c.kv_width; // 256
 pub const page_elems: usize = full_layers * 2 * kern.page * kv_width;
 /// Sliding ring length: prompt chunk + sliding window, rounded to 64.
-pub const ring: usize = (prompt_rows + c.sliding_window + 63) / 64 * 64; // 14336
+pub const ring: usize = (prompt_rows + c.sliding_window + 63) / 64 * 64; // 20480
 pub const ring_elems: usize = sliding_layers * 2 * ring * kv_width;
 /// Tapped residual ring rows per slot for DFlash-2 (holds full 2048 sliding window + 16 block + margin).
 pub const tap_rows: usize = 2080;
@@ -63,7 +63,7 @@ pub const Scratch = struct {
     q4_codes: u64, // u8 [prompt_rows to 128, intermediate] NVFP4 rows (two-term down: hi + lo), in 128-row tiles
     q4_scales: u64, // fp8_e4m3 [prompt_rows to 128, intermediate / 8]
     q4_inv: u64, // fp32 [prompt_rows] per-token 1 / global scale
-    q4_row_state: u64, // u32 [256] self-resetting row-tile arrival/reset counters for fused gemm2+norm
+    q4_row_state: u64, // u32 [512] self-resetting row-tile arrival/reset counters for fused gemm2+norm
     rope_cs: u64, // fp32 [2, prompt_rows, head_dim / 2] precomputed prompt RoPE cos and sin tables
 };
 
@@ -356,13 +356,13 @@ pub const Model = struct {
             .q4_codes = try m.alloc((r + 127) / 128 * 128 * inter),
             .q4_scales = try m.alloc((r + 127) / 128 * 128 * inter / 8),
             .q4_inv = try m.alloc(r * 4),
-            .q4_row_state = try m.alloc(256 * 4),
+            .q4_row_state = try m.alloc(512 * 4),
             .rope_cs = try m.alloc(r * c.head_dim * 4),
         };
         if (m.planned != null) return;
         const inv = inverseFrequencies(m.w.config.rope_theta);
         try (DeviceBuffer{ .d = m.d, .ptr = m.inv, .len = inv.len * 4, .borrowed = true }).upload(0, std.mem.sliceAsBytes(&inv));
-        const zero_state = std.mem.zeroes([256 * 4]u8);
+        const zero_state = std.mem.zeroes([512 * 4]u8);
         try (DeviceBuffer{ .d = m.d, .ptr = m.s.q4_row_state, .len = zero_state.len, .borrowed = true }).upload(0, &zero_state);
     }
 
@@ -425,14 +425,14 @@ pub fn inverseFrequencies(theta: f64) [c.head_dim / 2]f32 {
 
 pub const forward = @import("forward.zig").forward;
 
-test "model sizes: 13 full layers (6.5 MiB bf16 / 3.35 MiB i8_wht page), 39 sliding layers (572.5 MB rings)" {
+test "model sizes: 13 full layers (6.5 MiB bf16 / 3.35 MiB i8_wht page), 39 sliding layers (817.9 MB rings)" {
     try std.testing.expectEqual(@as(usize, 13), full_layers);
     try std.testing.expectEqual(@as(usize, 39), sliding_layers);
-    try std.testing.expectEqual(@as(usize, 14336), ring);
+    try std.testing.expectEqual(@as(usize, 20480), ring);
     try std.testing.expectEqual(@as(usize, 13 * 2 * 512 * 256 * 2), Model.pageBytesFor(kv_width, c.kv_heads, .bf16));
     try std.testing.expectEqual(@as(usize, 13 * 512 * 528), Model.pageBytesFor(kv_width, c.kv_heads, .i8_wht));
     try std.testing.expectEqual(@as(usize, 13 * 512 * 512), Model.pageBytesFor(kv_width, c.kv_heads, .fp8_wht));
-    try std.testing.expectEqual(@as(usize, 39 * 2 * 14336 * 256 * 2), Model.fixed_bytes);
+    try std.testing.expectEqual(@as(usize, 39 * 2 * 20480 * 256 * 2), Model.fixed_bytes);
     const inv = inverseFrequencies(c.rope_theta);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), inv[0], 1e-6);
     try std.testing.expect(inv[63] > 0 and inv[63] < 1e-5);

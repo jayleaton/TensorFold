@@ -389,8 +389,8 @@ wattn_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kv_bu
             pa[1][2 * h] = pack_e4m3_4(e1[nA][0], e1[nA][1], e1[nB][0], e1[nB][1]);
             pa[1][2 * h + 1] = pack_e4m3_4(e1[nA][2], e1[nA][3], e1[nB][2], e1[nB][3]);
         }
-        l0 = __fmaf_rn(l0, a0, quad_sum(p0s));
-        l1 = __fmaf_rn(l1, a1, quad_sum(p1s));
+        l0 = __fmaf_rn(l0, a0, p0s);
+        l1 = __fmaf_rn(l1, a1, p1s);
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
             uint4 vb_nxt;
@@ -421,6 +421,8 @@ wattn_rows_fp8_wht(const void* __restrict__ q, const uint8_t* __restrict__ kv_bu
     for (int t = wlo; t < whi; ++t) do_tile(t, WattnMask<false>{});
 #pragma unroll 1
     for (int t = whi; t < tend; ++t) do_tile(t, WattnMask<true>{});
+    l0 = quad_sum(l0);
+    l1 = quad_sum(l1);
 
     {
         const uint64_t* vnan_hk =
