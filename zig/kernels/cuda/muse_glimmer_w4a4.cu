@@ -7,6 +7,7 @@
 #include "muse_glimmer_w4a4_g96.cuh"
 #include "muse_glimmer_w4a4_pers.cuh"
 #include "muse_glimmer_w4a4_g64.cuh"
+#include "muse_glimmer_w4a4_lm.cuh"
 #include "muse_glimmer_w4a4_p1p.cuh"
 #include "muse_glimmer_w4a4_topk.cuh"
 #include "muse_glimmer_w4a4_draft.cuh"
@@ -539,7 +540,7 @@ extern "C" __global__ void __launch_bounds__(256)
     tf_mg4::fixup_fsk(partials, inv, alpha, out, M, N, z_col, splits);
 }
 
-// Fused Pair2 lm_head + softcap + argmax (bit-exact to Pair2 + tf_round_bf16_argmax_softcap) and tile merge.
+// Fused Pair2/persistent/cluster lm_head + softcap + argmax (bit-exact to Pair2 + argmaxSoftcap) and tile merge.
 extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
     tf_mg4_gemm2_argmax_sc(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
                            const float* __restrict__ inv, const uint32_t* __restrict__ w,
@@ -547,12 +548,26 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
                            tf_mg4::TilePick* __restrict__ tp, int M, int N, int K, int group) {
     tf_mg4::gemm2_argmax_sc(codes, xs, inv, w, ws, alpha, cap, tp, M, N, K, group);
 }
-extern "C" __global__ void __launch_bounds__(tf_mg4::Geo96Lm::THREADS, 1)
+extern "C" __global__ void __launch_bounds__(tf_mg4::Geo64SwiKs2::THREADS, 1)
+    tf_mg4_gemm2_argmax_sc_d64(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                               const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                               const uint8_t* __restrict__ ws, float alpha, float cap,
+                               tf_mg4::TilePick* __restrict__ tp, int M, int N, int K, int n_chunks) {
+    tf_mg4::gemm2_argmax_sc_d64<false, false>(codes, xs, inv, w, ws, alpha, cap, tp, M, N, K, n_chunks);
+}
+extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(tf_mg4::Geo64SwiKs2::THREADS, 1)
+    tf_mg4_gemm2_argmax_sc_d64_cl(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                  const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                  const uint8_t* __restrict__ ws, float alpha, float cap,
+                                  tf_mg4::TilePick* __restrict__ tp, int M, int N, int K, int n_chunks) {
+    tf_mg4::gemm2_argmax_sc_d64<false, true>(codes, xs, inv, w, ws, alpha, cap, tp, M, N, K, n_chunks);
+}
+extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(tf_mg4::Geo96Swi::THREADS, 1)
     tf_mg4_gemm2_argmax_sc_d96(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
                                const float* __restrict__ inv, const uint32_t* __restrict__ w,
                                const uint8_t* __restrict__ ws, float alpha, float cap,
-                               tf_mg4::TilePick* __restrict__ tp, int M, int N, int K, int group) {
-    tf_mg4::gemm2_argmax_sc_d96(codes, xs, inv, w, ws, alpha, cap, tp, M, N, K, group);
+                               tf_mg4::TilePick* __restrict__ tp, int M, int N, int K, int n_chunks) {
+    tf_mg4::gemm2_argmax_sc_d96_cl(codes, xs, inv, w, ws, alpha, cap, tp, M, N, K, n_chunks);
 }
 
 extern "C" __global__ void __launch_bounds__(256)

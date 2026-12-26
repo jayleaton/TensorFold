@@ -16,6 +16,7 @@ const q2_k = @import("contract_muse_glimmer_q2.zig");
 const p1_k = @import("contract_muse_glimmer_p1.zig");
 const dfuse_k = @import("contract_muse_glimmer_dfuse.zig");
 const p1p_k = @import("contract_muse_glimmer_p1p.zig");
+const lm_k = @import("contract_muse_glimmer_lm.zig");
 
 const c = core.contract.spec;
 const g = core.contract.gates;
@@ -178,6 +179,7 @@ pub const Set = struct {
     p1: p1_k.Set = .{},
     dfuse: dfuse_k.Set = .{},
     p1p: p1p_k.Set = .{},
+    lm: lm_k.Set = .{},
 
     pub fn add(self: *Set, gpu: check.Gpu, s: cuda.Stream, ctl_mod: cuda.Module, kernels: *std.ArrayList(g.Kernel)) !void {
         self.mod = try cuda.Module.load(gpu.d, cuda.kernels.muse_glimmer);
@@ -207,9 +209,11 @@ pub const Set = struct {
         try self.p1.add(gpu, s, kernels);
         try self.dfuse.add(gpu, s, kernels);
         try self.p1p.add(gpu, s, kernels);
+        try self.lm.add(gpu, s, kernels);
     }
 
     pub fn deinit(self: *Set) void {
+        self.lm.deinit();
         self.p1p.deinit();
         self.dfuse.deinit();
         self.p1.deinit();

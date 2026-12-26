@@ -229,25 +229,6 @@ __device__ __forceinline__ void gemm2_swiglu_d96_q2(const uint8_t* __restrict__ 
     tf_common::pdl_launch();
 }
 
-// Fused Geo96Lm lm_head + softcap(cap) + per-tile argmax (KS=2, 1 block/SM, bit-exact to gemm2_argmax_sc).
-template <bool B1 = false>
-__device__ __forceinline__ void gemm2_argmax_sc_d96(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
-                                                    const float* __restrict__ inv, const uint32_t* __restrict__ w,
-                                                    const uint8_t* __restrict__ ws, float alpha, float cap,
-                                                    TilePick* __restrict__ tp, int M, int N, int K, int group) {
-    using G = Geo96Lm;
-    (void)group;
-    float acc[G::MT][G::NT][4];
-    {
-        const int rows_t0 = (M + G::BM - 1) / G::BM;
-        const int m0_init = (blockIdx.x % rows_t0) * G::BM;
-        const int n0_init = (blockIdx.x / rows_t0) * G::BN;
-        if (!mainloop96_ks2<G, BF16, B1>(Operands{codes, xs, w, ws, nullptr, nullptr, M, N, K}, m0_init, n0_init, acc))
-            return;
-    }
-    argmax_sc_epilogue<G>(acc, inv, alpha, cap, tp, M, N);
-}
-
 // Batch-invariant 2-zone FSK per-head (128-col) two-term NVFP4 GEMM on Head96_128_Ks2 (1 stage = 1 full head).
 template <bool B1 = false>
 __device__ __forceinline__ void gemm2_head128_96_fsk(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,

@@ -46,14 +46,14 @@ pub fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) a
         total += l.rows.items.len;
     }
     if (total > bmod.round_rows) return error.RoundTooWide;
-    const fuse_sc = chains.len > 1 and blk: {
+    const fuse_sc = windows.len > 0 and blk: {
         for (windows) |w| {
             const l = x.lanes.getPtr(w.stream).?;
             if (l.sampled or w.masks.len != 0) break :blk false;
         }
         break :blk true;
     };
-    const fuse_head_argmax = fuse_sc and total > 64 and x.k.mlp4 == .two and x.k.w4a4 != null and x.m.w.head == .nvfp4 and kern.W4a4.eligible2(x.m.w.head.nvfp4);
+    const fuse_head_argmax = fuse_sc and total > 0 and x.k.mlp4 == .two and x.k.w4a4 != null and x.m.w.head == .nvfp4 and kern.W4a4.eligible2(x.m.w.head.nvfp4);
     const picks_dst = x.picks.ptr + bmod.ring * @sizeOf(Pick);
     try mdl.forwardEx(x.m, x.k, x.s, chains, false, 0, total, fuse_sc, if (fuse_head_argmax) picks_dst else 0);
     var at: usize = 0;

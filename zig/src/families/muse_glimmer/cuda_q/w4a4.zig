@@ -49,7 +49,8 @@ pub const W4a4 = struct {
     gemm2_head128_64_fsk: Function, gemm2_head128_128_fsk: Function,
     gemm2_head128_96_fsk: Function, gemm2_head128_192_fsk: Function,
     gemm2_d16_fsk: Function, gemm2_d64_fsk: Function, gemm2_d64_fsk_cl: Function, gemm2_fsk: Function, fixup_fsk: Function,
-    gemm2_argmax_sc: Function, gemm2_argmax_sc_d96: Function, argmax_merge: Function,
+    gemm2_argmax_sc: Function, gemm2_argmax_sc_d64: Function, gemm2_argmax_sc_d64_cl: Function,
+    gemm2_argmax_sc_d96: Function, argmax_merge: Function,
     add_rms_quant2: Function, rms_add_rms_quant2: Function,
 
     /// Activation scales: the package's static input_scale, or the QAT recipe's per-token 2688 / row amax.
@@ -93,6 +94,8 @@ pub const W4a4 = struct {
     pub const smem2_d96: u32 = shared2BM(96, 4, 2, 2);
     pub const smem2_d96_pers: u32 = smem2_d96 + 16;
     pub const smem2_d96_swi: u32 = smem2_d96_pers + 96 * 2 * 4 * 9;
+    pub const smem2_lm64_argmax: u32 = 95216;
+    pub const smem2_lm96_argmax: u32 = 96672;
     pub const smem2_d128_n64_ks2: u32 = shared2BM(128, 4, 2, 1);
     pub const smem2_ks2: u32 = shared2BM(128, 3, 2, 2);
     pub const smem2_d192_n192: u32 = shared2BM(192, 4, 1, 3);
@@ -155,7 +158,8 @@ pub const W4a4 = struct {
             .gemm2_head128_192_fsk = try mod.function("tf_mg4_gemm2_head128_192_fsk"),
             .gemm2_d16_fsk = try mod.function("tf_mg4_gemm2_d16_fsk"), .gemm2_d64_fsk = try mod.function("tf_mg4_gemm2_d64_fsk"),
             .gemm2_d64_fsk_cl = try mod.function("tf_mg4_gemm2_d64_fsk_cl"), .gemm2_fsk = try mod.function("tf_mg4_gemm2_fsk"), .fixup_fsk = try mod.function("tf_mg4_fixup_fsk"),
-            .gemm2_argmax_sc = try mod.function("tf_mg4_gemm2_argmax_sc"), .gemm2_argmax_sc_d96 = try mod.function("tf_mg4_gemm2_argmax_sc_d96"),
+            .gemm2_argmax_sc = try mod.function("tf_mg4_gemm2_argmax_sc"), .gemm2_argmax_sc_d64 = try mod.function("tf_mg4_gemm2_argmax_sc_d64"),
+            .gemm2_argmax_sc_d64_cl = try mod.function("tf_mg4_gemm2_argmax_sc_d64_cl"), .gemm2_argmax_sc_d96 = try mod.function("tf_mg4_gemm2_argmax_sc_d96"),
             .argmax_merge = try mod.function("tf_mg4_argmax_merge"),
             .add_rms_quant2 = try mod.function("tf_mg4_add_rms_quant2"), .rms_add_rms_quant2 = try mod.function("tf_mg4_rms_add_rms_quant2"),
         };
@@ -181,7 +185,8 @@ pub const W4a4 = struct {
             .{ q.gemm2_head128_128_fsk, smem2_h128_64 }, .{ q.gemm2_head128_96_fsk, smem2_h96_128 },
             .{ q.gemm2_head128_192_fsk, smem2_h192_64 }, .{ q.gemm2_d16_fsk, smem2_d16n },
             .{ q.gemm2_d64_fsk, smem2_d64n }, .{ q.gemm2_d64_fsk_cl, smem2_d64_fsk_cl }, .{ q.gemm2_fsk, smem2 },
-            .{ q.gemm2_argmax_sc, smem2 }, .{ q.gemm2_argmax_sc_d96, smem2_d96 },
+            .{ q.gemm2_argmax_sc, smem2 }, .{ q.gemm2_argmax_sc_d64, smem2_lm64_argmax },
+            .{ q.gemm2_argmax_sc_d64_cl, smem2_lm64_argmax }, .{ q.gemm2_argmax_sc_d96, smem2_lm96_argmax },
         }) |entry| try entry[0].allowDynamicShared(entry[1]);
         return q;
     }
@@ -325,51 +330,25 @@ pub const W4a4 = struct {
         try q.rows2PreSk(s, w, codes, sf, inv, w.scale, out, partials, rows);
     }
 
+    pub const lm = @import("w4a4_lm.zig");
+
     /// Fused lm_head + softcap + argmax on pre-quantized two-term rows into Pick[rows].
     pub fn rows2ArgmaxSoftcapPre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, cap: f32, scratch_tp: u64, picks: u64, rows: usize) !void {
-        if (rows == 0) return;
-        const use_d96 = rows > 128 and rows <= 192 and w.k % 128 == 0;
-        const bm_t: usize = if (use_d96) 96 else bm;
-        const rows_t = (rows + bm_t - 1) / bm_t;
-        const n_tiles = (w.n + 127) / 128;
-        var a: Args = .{};
-        for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
-        a.add(w.scale);
-        a.add(cap);
-        a.add(scratch_tp);
-        for ([_]usize{ rows, w.n, w.k, @min(rows_t, band) }) |v| a.add(int(v));
-        const f = if (use_d96) q.gemm2_argmax_sc_d96 else q.gemm2_argmax_sc;
-        const sm: u32 = if (use_d96) smem2_d96 else smem2;
-        try goDep(f, s, .{ rows_t * n_tiles, 1, 1 }, threads2, sm, &a, rows <= 256);
-        var ma: Args = .{};
-        ma.add(scratch_tp);
-        ma.add(picks);
-        ma.add(int(n_tiles));
-        try goDep(q.argmax_merge, s, .{ rows, 1, 1 }, 256, 0, &ma, rows <= 256);
+        return lm.rows2ArgmaxSoftcapPre(q, s, w, codes, sf, inv, cap, scratch_tp, picks, rows);
     }
 
     /// Fused lm_head + softcap + argmax into Pick[rows], staging TilePick in `scratch_tp`.
     pub fn rows2ArgmaxSoftcap(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, cap: f32, scratch_tp: u64, picks: u64, rows: usize) !void {
-        if (rows == 0) return;
-        try q.quantize2(s, x, w.k, w.k, rows, codes, sf, inv);
-        try q.rows2ArgmaxSoftcapPre(s, w, codes, sf, inv, cap, scratch_tp, picks, rows);
+        return lm.rows2ArgmaxSoftcap(q, s, w, x, codes, sf, inv, cap, scratch_tp, picks, rows);
     }
 
     /// Fused lm_head + softcap(cap) into bf16 logits (rows > 64): Geo96Ks2 for 129..192, Pair2 else.
     pub fn rows2PreSoftcap(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, cap: f32, out: u64, rows: usize) !void {
-        const d96 = rows > 128 and rows <= 192 and w.k % 128 == 0;
-        const rows_t = (rows + (if (d96) @as(usize, 96) else bm) - 1) / (if (d96) @as(usize, 96) else bm);
-        const grp = @min(rows_t, if (!d96 and w.k > 8192) @as(usize, 4) else band);
-        var a: Args = .{};
-        for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
-        a.add(w.scale); a.add(cap); a.add(out);
-        for ([_]usize{ rows, w.n, w.k, grp }) |v| a.add(int(v));
-        try goDep(if (d96) q.gemm2_d96_sc else q.gemm2_sc, s, .{ rows_t * ((w.n + 127) / 128), 1, 1 }, threads2, if (d96) smem2_d96 else smem2, &a, rows <= 256);
+        return lm.rows2PreSoftcap(q, s, w, codes, sf, inv, cap, out, rows);
     }
 
     pub fn rows2Softcap(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, cap: f32, out: u64, rows: usize) !void {
-        try q.quantize2(s, x, w.k, w.k, rows, codes, sf, inv);
-        try q.rows2PreSoftcap(s, w, codes, sf, inv, cap, out, rows);
+        return lm.rows2Softcap(q, s, w, x, codes, sf, inv, cap, out, rows);
     }
 
     /// out [rows, w.n] = x w^T on two-term rows: Pair2 (2 blocks/SM, 128-col tile; band 4 at K > 8192 for L2 fit).

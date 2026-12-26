@@ -95,6 +95,7 @@ pub const Model = struct {
     graphs: [17]?cuda.graph.Exec = @splat(null),
     tree_graphs: [17]?cuda.graph.Exec = @splat(null),
     graph_taps: usize = 0, // tap count the cached graphs were captured with
+    graph_picks: u64 = 0, // fused picks destination the cached graphs were captured with (0 = logits)
 
     pub fn pageElems(m: *const Model) usize {
         return full_layers * 2 * kern.page * m.w.kv_width;
@@ -372,6 +373,7 @@ pub const Model = struct {
             g.* = null;
         }
         m.graph_taps = 0;
+        m.graph_picks = 0;
     }
 
     pub fn deinit(m: *Model) void {

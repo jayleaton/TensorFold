@@ -301,18 +301,18 @@ pub fn forwardEx(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const C
     try fmeta.uploadMeta(m, s, chains, rows, any_tree);
 
     // Single-chain/tree decode/verify (rows 1..16): replay slot-independent CUDA graph.
-    const use_graph = !prompt and !skip_softcap and fused_picks == 0 and chains.len == 1 and head0 == 0 and heads == rows and rows <= 16;
+    const use_graph = !prompt and (!skip_softcap or fused_picks != 0) and chains.len == 1 and head0 == 0 and heads == rows and rows <= 16;
     if (use_graph) {
         const ch = chains[0];
         const g_slot = if (any_tree) &m.tree_graphs[rows] else &m.graphs[rows];
         try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(m.s.cur_pt, m.tableOf(ch.slot), m.perSlot() * 4, s.handle), "cuMemcpyDtoDAsync");
-        if (g_slot.* == null or m.graph_taps != m.n_taps) {
-            if (m.graph_taps != m.n_taps) m.clearGraphs();
+        if (g_slot.* == null or m.graph_taps != m.n_taps or m.graph_picks != fused_picks) {
+            if (m.graph_taps != m.n_taps or m.graph_picks != fused_picks) m.clearGraphs();
             // Warm up once before capturing
-            try forwardBody(m, k, s, chains, rows, false, 0, rows, true, false, 0, any_tree);
+            try forwardBody(m, k, s, chains, rows, false, 0, rows, true, skip_softcap, fused_picks, any_tree);
             try s.synchronize();
             try cuda.graph.beginCapture(s, .thread_local);
-            forwardBody(m, k, s, chains, rows, false, 0, rows, true, false, 0, any_tree) catch |err| {
+            forwardBody(m, k, s, chains, rows, false, 0, rows, true, skip_softcap, fused_picks, any_tree) catch |err| {
                 if (cuda.graph.endCapture(s)) |g| {
                     var gg = g;
                     gg.deinit();
@@ -323,6 +323,7 @@ pub fn forwardEx(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const C
             defer g.deinit();
             g_slot.* = try g.instantiate();
             m.graph_taps = m.n_taps;
+            m.graph_picks = fused_picks;
             // Warm-up already computed this round outputs and staged tap_out; scatter taps and return!
             try fmeta.scatterTaps(m, s, ch);
             return;
@@ -562,7 +563,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         }
         hx = x.r;
     }
-    if (fused_picks != 0 and k.mlp4 == .two and k.w4a4 != null and w.head == .nvfp4 and kern.W4a4.eligible2(w.head.nvfp4) and heads > 64) {
+    if (fused_picks != 0 and k.mlp4 == .two and k.w4a4 != null and w.head == .nvfp4 and kern.W4a4.eligible2(w.head.nvfp4)) {
         if (pre_q2) {
             try k.w4a4.?.rows2ArgmaxSoftcapPre(s, w.head.nvfp4, x.q4_codes, x.q4_scales, x.q4_inv, cfg.final_logit_softcapping, x.logits, fused_picks, heads);
         } else {
