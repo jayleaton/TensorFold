@@ -172,6 +172,14 @@ pub const Gemm = struct {
             self.inv[0] = std.math.nan(f32);
             self.inv[1] = std.math.inf(f32);
             self.inv[2] = -std.math.inf(f32);
+            for (1..3) |r| {
+                @memset(self.xc[r * pk / 2 ..][0..8], 0x77); // keep +/-Inf rows away from FP32 sign cancellation
+                self.xs[r * pk / 16] = 0x70;
+            }
+            for (0..self.sides()) |s| for (0..n) |j| {
+                @memset(self.wc[s][j * k / 2 ..][0..8], if ((j >> @intCast(s)) & 1 == 0) 0x77 else 0xff);
+                self.ws[s][j * k / 16] = 0x58;
+            };
             self.xs[3 * pk / 16 + 4 * (rowTerms(self.kind) - 1)] = 0x7f; // gemm2: a lo term's scale
             self.ws[0][5 * k / 16 + 1] = 0x7f;
             if (paired(self.kind)) self.ws[1][6 * k / 16 + 2] = 0x7f;

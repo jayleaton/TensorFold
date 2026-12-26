@@ -29,8 +29,8 @@ struct Geo96Ks2 {
     static_assert(BYTES == KS * (PAIR * BM * 36 + NB * 2304), "StageMem96Ks2 matches bulk transfer bytes");
 };
 
-using Geo96Swi = Geo96Ks2<4, true>;
-using Geo96Lm = Geo96Ks2<4, true>;
+using Geo96Swi = Geo96Ks2<4, false>;
+using Geo96Lm = Geo96Ks2<4, false>;
 using Head96_128_Ks2 = Geo96Ks2<4, false>;
 static_assert(Geo96Swi::SMEM == 92224 && Geo96Swi::THREADS == 288);
 static_assert(Geo96Lm::SMEM == 92224 && Geo96Lm::THREADS == 288);
@@ -447,7 +447,79 @@ __device__ __forceinline__ void gemm2_head128_96_fsk(const uint8_t* __restrict__
 }
 
 using Dec2Out192N192 = Geo<192, 192, 2, 8, 4, 1, 2, false, true, true>;
+using Geo128_64_Ks2 = Geo<128, 64, 4, 2, 4, 2, 2, true, true, true>;
+using Pair2Ks2 = Geo<128, 128, 2, 4, 3, 2, 2, true, true, true>;
 static_assert(Dec2Out192N192::SMEM == 83008 && Dec2Out192N192::THREADS == 512);
+static_assert(Geo128_64_Ks2::SMEM == 92224 && Geo128_64_Ks2::THREADS == 288);
+static_assert(Pair2Ks2::SMEM == 82992 && Pair2Ks2::THREADS == 288);
+
+// Two-term BF16 GEMM on Geo96Swi (BM=96, BN=128, KS=2, 1 block/SM, 0 spills), optional fused softcap(cap).
+template <bool B1 = false, bool SC = false>
+__device__ __forceinline__ void gemm2_d96(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                          const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                          const uint8_t* __restrict__ ws, float alpha, float cap,
+                                          __nv_bfloat16* __restrict__ out, int M, int N, int K, int group) {
+    using G = Geo96Swi;
+    const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, G::BM, G::BN, group);
+    float acc[G::MT][G::NT][4];
+    if (!mainloop96_ks2<G, BF16, B1>(Operands{codes, xs, w, ws, nullptr, nullptr, M, N, K}, at.x, at.y, acc)) return;
+    tf_common::pdl_launch();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const int wm = warp / G::WN, wn = warp % G::WN;
+#pragma unroll
+    for (int i = 0; i < G::MT; ++i)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int row = at.x + wm * (G::BM / G::WM) + i * 16 + g + h * 8;
+            if (row >= M) continue;
+            const float iv = inv ? inv[row] : 1.0f;
+#pragma unroll
+            for (int j = 0; j < G::NT; ++j) {
+                const int col = at.y + G::template frag<BF16>(wn, j) * 8 + t * 2;
+                if (col >= N) continue;
+                float v0 = acc[i][j][2 * h] * alpha * iv, v1 = acc[i][j][2 * h + 1] * alpha * iv;
+                if constexpr (SC) {
+                    v0 = softcap_bf16(bf16_rn(v0), cap);
+                    v1 = softcap_bf16(bf16_rn(v1), cap);
+                }
+                *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(row) * N + col) =
+                    __floats2bfloat162_rn(v0, v1);
+            }
+        }
+}
+
+// Two-term BF16 GEMM + fused softcap(cap) on Pair2 (BM=128, BN=128, 2 blocks/SM, 0 spills); bit-exact to gemm2+sc.
+template <bool B1 = false>
+__device__ __forceinline__ void gemm2_sc(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                                         const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                         const uint8_t* __restrict__ ws, float alpha, float cap,
+                                         __nv_bfloat16* __restrict__ out, int M, int N, int K, int group) {
+    using G = Pair2;
+    const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, G::BM, G::BN, group);
+    float acc[G::MT][G::NT][4];
+    if (!mainloop_range<G, B1>(Operands{codes, xs, w, ws, nullptr, nullptr, M, N, K}, at.x, at.y, 0, K / 64, acc))
+        return;
+    tf_common::pdl_launch();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const int wm = warp / G::WN, wn = warp % G::WN;
+#pragma unroll
+    for (int i = 0; i < G::MT; ++i)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int row = at.x + wm * (G::BM / G::WM) + i * 16 + g + h * 8;
+            if (row >= M) continue;
+            const float iv = inv ? inv[row] : 1.0f;
+#pragma unroll
+            for (int j = 0; j < G::NT; ++j) {
+                const int col = at.y + G::template frag<BF16>(wn, j) * 8 + t * 2;
+                if (col >= N) continue;
+                const float v0 = softcap_bf16(bf16_rn(acc[i][j][2 * h] * alpha * iv), cap);
+                const float v1 = softcap_bf16(bf16_rn(acc[i][j][2 * h + 1] * alpha * iv), cap);
+                *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(row) * N + col) =
+                    __floats2bfloat162_rn(v0, v1);
+            }
+        }
+}
 
 // Single-wave 192x192 two-term BF16 GEMM (M <= 192, 512 threads, 0 spills); bit-exact to Narrow2 and Pair2.
 template <bool B1 = false>

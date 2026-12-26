@@ -5,7 +5,7 @@
 #include <math.h>
 #include <stdint.h>
 #include "common/act.cuh"
-
+#include "common/l2_policy.cuh"
 #include <type_traits>
 
 #include "attn_odd.cuh"

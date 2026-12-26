@@ -314,6 +314,7 @@ __device__ __forceinline__ void wgqa_segs_rows(const WgqaSegs& sg, const __nv_bf
     };
     uint32_t qa[K16][4];
     const int r0 = g, r1 = g + 8;
+    tf_common::pdl_wait_ptrs(q, kc, vc);
     {
         const __nv_bfloat16* q_s = q + static_cast<int64_t>(row_base) * H * D;
         const uint32_t* q0 = reinterpret_cast<const uint32_t*>(q_s + ((int64_t)min(r0, W_init - 1) * H + head) * D);
@@ -410,6 +411,7 @@ __device__ __forceinline__ void wgqa_segs_rows(const WgqaSegs& sg, const __nv_bf
             *reinterpret_cast<uint32_t*>(out_s + ((int64_t)r1 * H + head) * D + d) =
                 pack(tdiv(o[i][2], l1), tdiv(o[i][3], l1));
     }
+    tf_common::pdl_launch();
 }
 
 extern "C" __global__ void __launch_bounds__(WGQA_THREADS, 2)

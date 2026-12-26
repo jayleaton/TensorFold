@@ -257,20 +257,213 @@ pub const SwigluQ2Case = struct {
     }
 };
 
+const sc_rule = "bit-equal bf16 logits to tf_mg4_gemm2 + tf_softcap_rows(cap); NaN propagates to bf16 qNaN";
+const sc_p2_served = [_]c.Shape{
+    .{ .rows = 128, .n = 256, .k = 128 },
+    .{ .rows = 129, .n = 512, .k = 256 },
+    .{ .rows = 256, .n = 512, .k = 256 },
+};
+const sc_d96_served = [_]c.Shape{
+    .{ .rows = 129, .n = 256, .k = 256 },
+    .{ .rows = 165, .n = 512, .k = 256 },
+    .{ .rows = 192, .n = 512, .k = 256 },
+};
+
+pub const GemmScCase = struct {
+    rig: rig_.Rig,
+    f: cuda.Function,
+    ref_gemm_f: cuda.Function,
+    act: *const cuda.act_rows.ActRows,
+    pack: *const cuda.modelopt.Packer,
+    d96: bool,
+    control: bool = false,
+    shape: c.Shape = undefined,
+    alpha: f32 = 0.4,
+    cap: f32 = 30.0,
+    dev_xc: u64 = 0,
+    dev_xs: u64 = 0,
+    dev_inv: u64 = 0,
+    dev_w: u64 = 0,
+    dev_ws: u64 = 0,
+    dev_out: u64 = 0,
+    dev_raw: u64 = 0,
+    dev_ref: u64 = 0,
+    msg: [240]u8 = undefined,
+
+    const vt = g.hooks(GemmScCase);
+
+    pub fn kernel(self: *GemmScCase) g.Kernel {
+        const names = [2][2][]const u8{
+            .{ "cuda muse_glimmer tf_mg4_gemm2_sc (fused lm_head + softcap Pair2)", "control: muse_glimmer tf_mg4_gemm2_sc wrong cap" },
+            .{ "cuda muse_glimmer tf_mg4_gemm2_d96_sc (fused lm_head + softcap 96x128)", "control: muse_glimmer tf_mg4_gemm2_d96_sc wrong cap" },
+        };
+        const kstep: usize = if (self.d96) 128 else 64;
+        return .{
+            .spec = .{
+                .name = names[@intFromBool(self.d96)][@intFromBool(self.control)],
+                .accum = .none,
+                .depth = noSums,
+                .out = .raw,
+                .nan = .{ .stated = sc_rule },
+                .tiles = .{ .{ .size = if (self.d96) 96 else 128 }, .{ .size = 128, .step = 64, .min = 64 }, .{ .size = kstep, .step = kstep, .min = kstep } },
+                .served = if (self.d96) &sc_d96_served else &sc_p2_served,
+            },
+            .ctx = self,
+            .vt = &vt,
+            .control = if (self.control) .shapes else null,
+        };
+    }
+
+    pub fn deinit(self: *GemmScCase) void { self.rig.deinit(); }
+
+    pub fn prepare(self: *GemmScCase, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+        const kstep: usize = if (self.d96) 128 else 64;
+        if (shape.rows == 0 or shape.n < 64 or shape.n % 64 != 0 or shape.k < kstep or shape.k % kstep != 0) return false;
+        self.rig.reset();
+        self.shape = shape;
+        const a = self.rig.gpu.gpa;
+        const rows = shape.rows;
+        const n = shape.n;
+        const k = shape.k;
+        const pk = 2 * k;
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const xc = try a.alloc(u8, rows * pk / 2);
+        defer a.free(xc);
+        const xs = try a.alloc(u8, rows * pk / 16);
+        defer a.free(xs);
+        const inv = try a.alloc(f32, rows);
+        defer a.free(inv);
+        rng.bytes(xc);
+        for (xs) |*v| v.* = 0x24 + rng.uintLessThan(u8, 0x24);
+        for (inv) |*v| v.* = 0.5 + rng.float(f32) * 1.5;
+        self.alpha = if (fill == .stress) 2.5 else 0.35 + rng.float(f32) * 0.25;
+        self.cap = 30.0;
+        if (fill == .nonfinite and rows >= 4) {
+            inv[0] = std.math.nan(f32);
+            inv[1] = std.math.inf(f32);
+            inv[2] = -std.math.inf(f32);
+            xs[3 * pk / 16 + 4] = 0x7f;
+        }
+        const p = quant.padRows(rows);
+        const words = cuda.modelopt.padded(n) / 64 * (k / 64) * 2048;
+        const tiles = cuda.modelopt.padded(n) * k / 16;
+        const zeros = try a.alloc(u8, @max(p * pk / 2, words));
+        defer a.free(zeros);
+        @memset(zeros, 0);
+        const codes = try a.dupe(u8, zeros[0 .. p * pk / 2]);
+        defer a.free(codes);
+        const scales = try a.dupe(u8, zeros[0 .. p * pk / 16]);
+        defer a.free(scales);
+        for (0..rows) |r| for (0..pk / 16) |b| {
+            @memcpy(codes[quant.codeAt(r, b, pk)..][0..8], xc[(r * pk / 16 + b) * 8 ..][0..8]);
+            scales[quant.scaleAt(r, b, pk)] = xs[r * pk / 16 + b];
+        };
+        self.dev_xc = try self.rig.input(codes);
+        self.dev_xs = try self.rig.input(scales);
+        self.dev_inv = if (fill == .nonfinite or rows % 2 == 1) try self.rig.input(std.mem.sliceAsBytes(inv)) else 0;
+        const wc = try a.alloc(u8, n * k / 2);
+        defer a.free(wc);
+        const ws = try a.alloc(u8, n * k / 16);
+        defer a.free(ws);
+        rng.bytes(wc);
+        for (ws) |*v| v.* = 0x24 + rng.uintLessThan(u8, 0x24);
+        if (fill == .nonfinite) ws[k / 16 + 1] = 0x7f;
+        self.dev_w = try self.rig.input(zeros[0..words]);
+        self.dev_ws = try self.rig.input(zeros[0..tiles]);
+        const src = [2]u64{ try self.rig.scratch(wc.len), try self.rig.scratch(ws.len) };
+        for (src, [2][]const u8{ wc, ws }) |ptr, h| {
+            try (cuda.DeviceBuffer{ .d = self.rig.gpu.d, .ptr = ptr, .len = h.len }).upload(0, h);
+        }
+        try self.pack.fp4Lane(self.rig.s, src[0], src[1], self.dev_w, self.dev_ws, n, k);
+        try self.rig.s.synchronize();
+        self.dev_out = try self.rig.output(rows * n * 2);
+        self.dev_raw = try self.rig.scratch(rows * n * 2);
+        self.dev_ref = try self.rig.scratch(rows * n * 2);
+        return true;
+    }
+
+    pub fn run(self: *GemmScCase) !void {
+        const x = self.shape;
+        const bm_t: usize = if (self.d96) 96 else 128;
+        const rows_t = (x.rows + bm_t - 1) / bm_t;
+        var a: cuda.Args = .{};
+        for ([_]u64{ self.dev_xc, self.dev_xs, self.dev_inv, self.dev_w, self.dev_ws }) |p| a.add(p);
+        a.add(self.alpha);
+        a.add(if (self.control) self.cap * 0.5 else self.cap);
+        a.add(self.dev_out);
+        for ([_]usize{ x.rows, x.n, x.k, @min(rows_t, 8) }) |v| a.add(@as(c_int, @intCast(v)));
+        try cuda.launch.launch(self.f, .{
+            .grid = .{ .x = @intCast(rows_t * ((x.n + 127) / 128)) },
+            .block = .{ .x = 288 },
+            .shared = if (self.d96) 92224 else 41520,
+        }, self.rig.s, &a);
+        try self.rig.s.synchronize();
+    }
+
+    pub fn count(self: *GemmScCase) usize { return self.shape.rows * self.shape.n; }
+    pub fn reference(_: *GemmScCase, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
+
+    pub fn check(self: *GemmScCase, at: g.Gate) !?[]const u8 {
+        const x = self.shape;
+        const rows_t = (x.rows + 127) / 128;
+        var ga: cuda.Args = .{};
+        for ([_]u64{ self.dev_xc, self.dev_xs, self.dev_inv, self.dev_w, self.dev_ws }) |p| ga.add(p);
+        ga.add(self.alpha);
+        ga.add(@as(u64, 0));
+        ga.add(@as(u64, 0));
+        ga.add(@as(f32, 0));
+        ga.add(self.dev_raw);
+        for ([_]usize{ x.rows, x.n, x.k, @min(rows_t, 8) }) |v| ga.add(@as(c_int, @intCast(v)));
+        try cuda.launch.launch(self.ref_gemm_f, .{
+            .grid = .{ .x = @intCast(rows_t * ((x.n + 127) / 128)) },
+            .block = .{ .x = 288 },
+            .shared = 41520,
+        }, self.rig.s, &ga);
+        try self.act.softcap(self.rig.s, self.dev_raw, self.dev_ref, x.rows, x.n, self.cap);
+        try self.rig.s.synchronize();
+
+        const gpa = self.rig.gpu.gpa;
+        const bytes = x.rows * x.n * 2;
+        const got_b = try gpa.dupe(u8, try self.rig.outputBytes());
+        defer gpa.free(got_b);
+        const ref_b = try gpa.dupe(u8, try self.rig.bytes(self.dev_ref, bytes));
+        defer gpa.free(ref_b);
+        const got = std.mem.bytesAsSlice(u16, got_b[0..bytes]);
+        const ref = std.mem.bytesAsSlice(u16, ref_b);
+        var nans: usize = 0;
+        for (got, ref, 0..) |gv, rv, idx| {
+            if ((gv & 0x7fff) > 0x7f80) nans += 1;
+            if (gv != rv) {
+                return try std.fmt.bufPrint(&self.msg, "row {d} col {d}: got 0x{x:0>4} vs ref 0x{x:0>4}", .{
+                    idx / x.n, idx % x.n, gv, rv,
+                });
+            }
+        }
+        if (at == .nonfinite and nans == 0) return try std.fmt.bufPrint(&self.msg, "no bf16 NaN from planted NaN", .{});
+        return null;
+    }
+};
+
 pub const Set = struct {
     mod: ?cuda.Module = null,
     pack: ?cuda.modelopt.Packer = null,
+    act: ?cuda.act_rows.ActRows = null,
     cases: [8]SwigluQ2Case = undefined,
+    sc_cases: [4]GemmScCase = undefined,
     used: bool = false,
 
     pub fn add(self: *Set, gpu: tc.Gpu, s: cuda.Stream, kernels: *std.ArrayList(g.Kernel)) !void {
         if ((try gpu.ctx.capability()) / 10 != 12) return;
         self.mod = try cuda.Module.load(gpu.d, cuda.kernels.muse_glimmer_w4a4);
         self.pack = try cuda.modelopt.Packer.load(gpu.d);
+        self.act = try cuda.act_rows.ActRows.load(gpu.d);
         const m = &self.mod.?;
         const ref_swi_f = try m.function("tf_mg4_gemm2_swiglu");
         const ref_q2_f = try m.function("tf_mg4_quant_row2_amax");
+        const ref_gemm_f = try m.function("tf_mg4_gemm2");
         try ref_swi_f.allowDynamicShared(41520);
+        try ref_gemm_f.allowDynamicShared(41520);
         for (&self.cases, 0..) |*x, i| {
             const kind: Kind = @enumFromInt(i / 2);
             const f = try m.function(symOf(kind));
@@ -285,12 +478,31 @@ pub const Set = struct {
                 .control = i % 2 == 1,
             };
         }
+        for (&self.sc_cases, 0..) |*x, i| {
+            const d96 = i >= 2;
+            const f = try m.function(if (d96) "tf_mg4_gemm2_d96_sc" else "tf_mg4_gemm2_sc");
+            try f.allowDynamicShared(if (d96) 92224 else 41520);
+            x.* = .{
+                .rig = .{ .gpu = gpu, .s = s },
+                .f = f,
+                .ref_gemm_f = ref_gemm_f,
+                .act = &self.act.?,
+                .pack = &self.pack.?,
+                .d96 = d96,
+                .control = i % 2 == 1,
+            };
+        }
         self.used = true;
         for (&self.cases) |*x| try kernels.append(gpu.gpa, x.kernel());
+        for (&self.sc_cases) |*x| try kernels.append(gpu.gpa, x.kernel());
     }
 
     pub fn deinit(self: *Set) void {
-        if (self.used) for (&self.cases) |*x| x.deinit();
+        if (self.used) {
+            for (&self.cases) |*x| x.deinit();
+            for (&self.sc_cases) |*x| x.deinit();
+        }
+        if (self.act) |*a| a.unload();
         if (self.pack) |*p| p.unload();
         if (self.mod) |*m| m.unload();
     }

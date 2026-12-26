@@ -568,8 +568,9 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
             try cuda.launch.launch(self.dk.topk_merge, .{ .grid = .{ .x = @intCast(n1) }, .block = .{ .x = 256 } }, self.s, &b);
         }
     }
+    const tail_pdl = self.tk.w4a4 != null and head_topk;
     if (self.sel_proj_raw != 0 and n1 >= 64 and cfg.sel_rank % 64 == 0 and cfg.hidden % 64 == 0) {
-        try self.dk.launchBf16MmSk(self.s, self.tk_sel, self.sel_proj_raw, self.part, self.hid, n1, cfg.sel_rank, cfg.hidden, 3);
+        try self.dk.launchBf16MmSk(self.s, self.tk_sel, self.sel_proj_raw, self.part, self.hid, n1, cfg.sel_rank, cfg.hidden, 3, tail_pdl);
     } else try project(self, self.sel_proj, self.tk_sel, self.hid, n1, false);
     if (self.tree_nodes > 0) {
         var ea: cuda.Args = .{};
@@ -577,6 +578,6 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
         ea.add(int(draft_depth));
         ea.add(int(block));
         ea.add(int(cfg.vocab));
-        try cuda.launch.launch(self.dk.sel_edges, .{ .grid = .{ .x = @intCast(S), .y = @intCast(draft_depth) }, .block = .{ .x = 256 } }, self.s, &ea);
+        try cuda.launch.launch(self.dk.sel_edges, .{ .grid = .{ .x = @intCast(S), .y = @intCast(draft_depth) }, .block = .{ .x = 256 }, .pdl = tail_pdl }, self.s, &ea);
     }
 }

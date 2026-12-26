@@ -386,26 +386,20 @@ pub const P1TopkCase = struct {
     act: *const cuda.act_rows.ActRows,
     pack: *const cuda.modelopt.Packer,
     cap: f32 = 0.0,
+    ks2: bool = false,
     control: bool = false,
     shape: c.Shape = undefined,
     alpha: f32 = 0.05,
-    dev_xc: u64 = 0,
-    dev_xs: u64 = 0,
-    dev_inv: u64 = 0,
-    dev_w: u64 = 0,
-    dev_ws: u64 = 0,
-    dev_pv: u64 = 0,
-    dev_pi: u64 = 0,
-    dev_pbad: u64 = 0,
-    dev_logits: u64 = 0,
-    dev_out: u64 = 0,
-    dev_ref: u64 = 0,
+    dev_xc: u64 = 0, dev_xs: u64 = 0, dev_inv: u64 = 0, dev_w: u64 = 0, dev_ws: u64 = 0,
+    dev_pv: u64 = 0, dev_pi: u64 = 0, dev_pbad: u64 = 0, dev_logits: u64 = 0, dev_out: u64 = 0, dev_ref: u64 = 0,
     msg: [240]u8 = undefined,
 
     const vt = g.hooks(P1TopkCase);
 
     pub fn kernel(self: *P1TopkCase) g.Kernel {
-        const name = if (self.cap > 0.0)
+        const name = if (self.ks2)
+            (if (self.cap > 0.0) "cuda muse_glimmer tf_mg4_gemm_p1_topk16_ks2 (fused softcap + top16)" else "cuda muse_glimmer tf_mg4_gemm_p1_topk16_ks2 (fused top16)")
+        else if (self.cap > 0.0)
             (if (self.control) "control: muse_glimmer tf_mg4_gemm_p1_topk16 softcap wrong cap" else "cuda muse_glimmer tf_mg4_gemm_p1_topk16 (fused softcap + top16)")
         else
             (if (self.control) "control: muse_glimmer tf_mg4_gemm_p1_topk16 raw wrong cap" else "cuda muse_glimmer tf_mg4_gemm_p1_topk16 (fused top16)");
@@ -488,7 +482,7 @@ pub const P1TopkCase = struct {
         const x = self.shape;
         const rows_t = (x.rows + 127) / 128;
         const n_tiles = (x.n + 127) / 128;
-        const n_chunks = @min(n_tiles, if (rows_t == 1) @as(usize, 96) else @as(usize, 48));
+        const n_chunks = @min(n_tiles, if (self.ks2) (if (rows_t == 1) @as(usize, 48) else @as(usize, 24)) else (if (rows_t == 1) @as(usize, 96) else @as(usize, 48)));
         const vals_out = self.dev_out;
         const ids_out = self.dev_out + x.rows * 16 * 4;
         var a: cuda.Args = .{};
@@ -497,7 +491,7 @@ pub const P1TopkCase = struct {
         a.add(if (self.control) @as(f32, 0.25) else self.cap);
         for ([_]u64{ self.dev_pv, self.dev_pi, self.dev_pbad }) |p| a.add(p);
         for ([_]usize{ x.rows, x.n, x.k, n_chunks }) |v| a.add(@as(c_int, @intCast(v)));
-        try cuda.launch.launch(self.fused_f, .{ .grid = .{ .x = @intCast(rows_t * n_chunks) }, .block = .{ .x = 288 }, .shared = 48640 }, self.rig.s, &a);
+        try cuda.launch.launch(self.fused_f, .{ .grid = .{ .x = @intCast(rows_t * n_chunks) }, .block = .{ .x = 288 }, .shared = if (self.ks2) 96256 else 48640 }, self.rig.s, &a);
         var ma: cuda.Args = .{};
         for ([_]u64{ self.dev_pv, self.dev_pi, self.dev_pbad }) |p| ma.add(p);
         ma.add(@as(c_int, @intCast(n_chunks)));
@@ -547,7 +541,7 @@ pub const Set = struct {
     pack: ?cuda.modelopt.Packer = null,
     swi: [2]SwigluP1Case = undefined,
     fsk: [2]P1FskCase = undefined,
-    topk: [4]P1TopkCase = undefined,
+    topk: [6]P1TopkCase = undefined,
     used: bool = false,
 
     pub fn add(self: *Set, gpu: tc.Gpu, s: cuda.Stream, kernels: *std.ArrayList(g.Kernel)) !void {
@@ -562,6 +556,7 @@ pub const Set = struct {
         const fsk_f = try m.function("tf_mg4_gemm_p1_fsk");
         const fixup_f = try m.function("tf_mg4_fixup_fsk");
         const topk_f = try m.function("tf_mg4_gemm_p1_topk16");
+        const topk_ks2_f = try m.function("tf_mg4_gemm_p1_topk16_ks2");
         const merge_f = try m.function("tf_mg4_topk16_merge");
         const p1_f = try m.function("tf_mg4_gemm_p1");
         const df_topk = try self.df_mod.?.function("tf_fn_df2_topk16");
@@ -569,15 +564,13 @@ pub const Set = struct {
         try swi_ref.allowDynamicShared(82992);
         try fsk_f.allowDynamicShared(46160);
         try topk_f.allowDynamicShared(48640);
+        try topk_ks2_f.allowDynamicShared(96256);
         try p1_f.allowDynamicShared(46160);
-        for (&self.swi, 0..) |*x, i| {
-            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = swi_f, .ref_f = swi_ref, .pack = &self.pack.?, .control = i == 1 };
-        }
-        for (&self.fsk, 0..) |*x, i| {
-            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = fsk_f, .fixup_f = fixup_f, .pack = &self.pack.?, .control = i == 1 };
-        }
+        for (&self.swi, 0..) |*x, i| x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = swi_f, .ref_f = swi_ref, .pack = &self.pack.?, .control = i == 1 };
+        for (&self.fsk, 0..) |*x, i| x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = fsk_f, .fixup_f = fixup_f, .pack = &self.pack.?, .control = i == 1 };
         for (&self.topk, 0..) |*x, i| {
-            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .fused_f = topk_f, .merge_f = merge_f, .ref_gemm_f = p1_f, .ref_topk_f = df_topk, .act = &self.act.?, .pack = &self.pack.?, .cap = if (i < 2) 0.0 else 15.0, .control = i % 2 == 1 };
+            const ks2 = i >= 4;
+            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .fused_f = if (ks2) topk_ks2_f else topk_f, .merge_f = merge_f, .ref_gemm_f = p1_f, .ref_topk_f = df_topk, .act = &self.act.?, .pack = &self.pack.?, .cap = if (i == 2 or i == 3 or i == 5) 15.0 else 0.0, .ks2 = ks2, .control = !ks2 and i % 2 == 1 };
         }
         self.used = true;
         for (&self.swi) |*x| try kernels.append(gpu.gpa, x.kernel());

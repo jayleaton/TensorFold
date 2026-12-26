@@ -167,12 +167,13 @@ pub fn tailDualNormQuant1(q: *const W4a4, s: Stream, resid: u64, y_in: u64, dyn:
     try w4a4.goDep(q.draft_tail_dual_norm_quant1, s, .{ n1, 1, 1 }, 256, @intCast(width * 2), &a, n1 <= 256);
 }
 
-/// Fused Pair1 lm_head + optional softcap(cap > 0) + exact top-16 on pre-quantized rows.
+/// Fused Pair1/Pair1Ks2 lm_head + optional softcap(cap > 0) + exact top-16 on pre-quantized rows.
 pub fn rows1Topk16Pre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, cap: f32, scratch: u64, vals: u64, ids: u64, rows: usize) !void {
     if (rows == 0) return;
     const rows_t = (rows + 127) / 128;
     const n_tiles = (w.n + 127) / 128;
-    const n_chunks: usize = @min(n_tiles, if (rows_t == 1) @as(usize, 96) else @as(usize, 48));
+    const use_ks2 = w.k % 128 == 0 and (rows_t == 1 or (rows & 127) == 0 or (rows & 127) >= 96);
+    const n_chunks: usize = @min(n_tiles, if (use_ks2) (if (rows_t == 1) @as(usize, 48) else @as(usize, 24)) else (if (rows_t == 1) @as(usize, 96) else @as(usize, 48)));
     const pv = scratch;
     const pi = std.mem.alignForward(usize, pv + rows * n_chunks * 16 * 4, 256);
     const pbad = std.mem.alignForward(usize, pi + rows * n_chunks * 16 * 4, 256);
@@ -183,7 +184,9 @@ pub fn rows1Topk16Pre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64
     a.add(cap);
     for ([_]u64{ pv, pi, pbad }) |v| a.add(v);
     for ([_]usize{ rows, w.n, w.k, n_chunks }) |v| a.add(int(v));
-    try w4a4.goDep(q.gemm_p1_topk16, s, .{ rows_t * n_chunks, 1, 1 }, W4a4.threads2, W4a4.smem_p1_topk, &a, pdl);
+    const f = if (use_ks2) q.gemm_p1_topk16_ks2 else q.gemm_p1_topk16;
+    const sm: u32 = if (use_ks2) W4a4.smem_p1_topk_ks2 else W4a4.smem_p1_topk;
+    try w4a4.goDep(f, s, .{ rows_t * n_chunks, 1, 1 }, W4a4.threads2, sm, &a, pdl);
     var ma: Args = .{};
     for ([_]u64{ pv, pi, pbad }) |v| ma.add(v);
     ma.add(int(n_chunks));

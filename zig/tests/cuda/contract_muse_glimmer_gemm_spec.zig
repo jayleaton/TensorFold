@@ -13,6 +13,9 @@ pub const Kind = enum {
     swiglu2,
     d16,
     d64,
+    d128_n64_ks2,
+    d96,
+    ks2,
     d192_n192,
     swiglu_d16,
     swiglu_d64,
@@ -32,7 +35,7 @@ pub fn paired(kind: Kind) bool {
 /// Whether this tile is a decode/verify specialization whose gate-3 baseline is Narrow2 or Wide2 SwiGLU.
 pub fn isDecode(kind: Kind) bool {
     return switch (kind) {
-        .d16, .d64, .d192_n192, .swiglu_d16, .swiglu_d64, .swiglu_d256 => true,
+        .d16, .d64, .d128_n64_ks2, .d96, .ks2, .d192_n192, .swiglu_d16, .swiglu_d64, .swiglu_d256 => true,
         else => false,
     };
 }
@@ -41,6 +44,7 @@ pub fn rowTile(kind: Kind) usize {
     return switch (kind) {
         .d16, .swiglu_d16 => 16,
         .d64, .swiglu_d64 => 64,
+        .d96 => 96,
         .d192_n192 => 192,
         .swiglu_d256 => 256,
         else => 128,
@@ -50,11 +54,11 @@ pub fn rowTile(kind: Kind) usize {
 pub fn cols(kind: Kind) usize {
     return switch (kind) {
         .wide => 256,
-        .wide2 => 128, // Pair2
+        .wide2, .d96, .ks2 => 128, // Pair2 / KS=2
         .narrow, .narrow2, .d192_n192 => 192,
         .swiglu => 128,
         .swiglu2 => 64,
-        .d16, .d64, .swiglu_d16, .swiglu_d64, .swiglu_d256 => 64,
+        .d16, .d64, .d128_n64_ks2, .swiglu_d16, .swiglu_d64, .swiglu_d256 => 64,
     };
 }
 
@@ -62,7 +66,7 @@ pub fn threads(kind: Kind) u32 {
     return switch (kind) {
         .d16, .d64, .swiglu_d16 => 128,
         .d192_n192 => 512,
-        .wide2, .swiglu2 => 288, // Pair2: 8 mma warps and a copy warp
+        .wide2, .swiglu2, .d128_n64_ks2, .d96, .ks2 => 288, // 8 mma warps and a copy warp
         else => 256,
     };
 }
@@ -82,6 +86,8 @@ pub fn smem(kind: Kind) u32 {
         .wide2, .swiglu2 => 41520,
         .narrow2 => 80720,
         .d16, .d64 => 27712,
+        .d128_n64_ks2, .d96 => 92224,
+        .ks2 => 82992,
         .d192_n192 => 83008,
         .swiglu_d16 => 46144,
         .swiglu_d64 => 46160,
@@ -117,7 +123,7 @@ pub fn baseline(kind: Kind) [:0]const u8 {
         .wide2 => "tf_mg4_gemm2_b1",
         .narrow2 => "tf_mg4_gemm2_narrow_b1",
         .swiglu2 => "tf_mg4_gemm2_swiglu_b1",
-        .d16, .d64, .d192_n192 => "tf_mg4_gemm2_narrow",
+        .d16, .d64, .d128_n64_ks2, .d96, .ks2, .d192_n192 => "tf_mg4_gemm2_narrow",
         .swiglu_d16, .swiglu_d64, .swiglu_d256 => "tf_mg4_gemm2_swiglu",
     };
 }
@@ -132,6 +138,9 @@ pub fn symbol(kind: Kind) [:0]const u8 {
         .swiglu2 => "tf_mg4_gemm2_swiglu",
         .d16 => "tf_mg4_gemm2_d16",
         .d64 => "tf_mg4_gemm2_d64",
+        .d128_n64_ks2 => "tf_mg4_gemm2_d128_n64_ks2",
+        .d96 => "tf_mg4_gemm2_d96",
+        .ks2 => "tf_mg4_gemm2_ks2",
         .d192_n192 => "tf_mg4_gemm2_d192_n192",
         .swiglu_d16 => "tf_mg4_gemm2_swiglu_d16",
         .swiglu_d64 => "tf_mg4_gemm2_swiglu_d64",
@@ -159,6 +168,9 @@ const wide2 = wide ++ attn_wide;
 const narrow2 = down ++ attn;
 const dec_d16 = [_]c.Shape{ .{ .rows = 1, .n = 6656, .k = 19968 }, .{ .rows = 13, .n = 6656, .k = 19968 }, .{ .rows = 16, .n = 6656, .k = 19968 } };
 const dec_d64 = [_]c.Shape{ .{ .rows = 24, .n = 6656, .k = 19968 }, .{ .rows = 48, .n = 6656, .k = 19968 }, .{ .rows = 64, .n = 6656, .k = 19968 } };
+const dec_d128_n64_ks2 = [_]c.Shape{ .{ .rows = 65, .n = 8704, .k = 6656 }, .{ .rows = 96, .n = 8704, .k = 6656 }, .{ .rows = 128, .n = 8704, .k = 6656 } };
+const dec_d96 = [_]c.Shape{ .{ .rows = 129, .n = 8704, .k = 6656 }, .{ .rows = 165, .n = 8704, .k = 6656 }, .{ .rows = 192, .n = 8704, .k = 6656 } };
+const dec_ks2 = [_]c.Shape{ .{ .rows = 193, .n = 8704, .k = 6656 }, .{ .rows = 224, .n = 8704, .k = 6656 }, .{ .rows = 256, .n = 8704, .k = 6656 } };
 const dec_d192_n192 = [_]c.Shape{ .{ .rows = 129, .n = 8704, .k = 6656 }, .{ .rows = 160, .n = 8704, .k = 6656 }, .{ .rows = 192, .n = 8704, .k = 6656 } };
 const dec_swi16 = [_]c.Shape{ .{ .rows = 1, .n = 19968, .k = 6656 }, .{ .rows = 13, .n = 19968, .k = 6656 }, .{ .rows = 16, .n = 19968, .k = 6656 } };
 const dec_swi64 = [_]c.Shape{ .{ .rows = 48, .n = 19968, .k = 6656 }, .{ .rows = 128, .n = 19968, .k = 6656 }, .{ .rows = 192, .n = 19968, .k = 6656 } };
@@ -176,6 +188,9 @@ pub fn spec(kind: Kind, control: bool) c.Spec {
         .{ "cuda muse_glimmer tf_mg4_gemm2_swiglu (W4A4 two-term rows, gate and up, SwiGLU)", "control: muse_glimmer tf_mg4_gemm2_swiglu told whole row tiles only" },
         .{ "cuda muse_glimmer tf_mg4_gemm2_d16 (W4A4 two-term rows, 16x64 KS=2)", "control: muse_glimmer tf_mg4_gemm2_d16 told whole row tiles only" },
         .{ "cuda muse_glimmer tf_mg4_gemm2_d64 (W4A4 two-term rows, 64x64)", "control: muse_glimmer tf_mg4_gemm2_d64 told whole row tiles only" },
+        .{ "cuda muse_glimmer tf_mg4_gemm2_d128_n64_ks2 (W4A4 two-term rows, 128x64 KS=2)", "control: muse_glimmer tf_mg4_gemm2_d128_n64_ks2 told whole row tiles only" },
+        .{ "cuda muse_glimmer tf_mg4_gemm2_d96 (W4A4 two-term rows, 96x128 KS=2)", "control: muse_glimmer tf_mg4_gemm2_d96 told whole row tiles only" },
+        .{ "cuda muse_glimmer tf_mg4_gemm2_ks2 (W4A4 two-term rows, 128x128 KS=2)", "control: muse_glimmer tf_mg4_gemm2_ks2 told whole row tiles only" },
         .{ "cuda muse_glimmer tf_mg4_gemm2_d192_n192 (W4A4 two-term rows, 192x192)", "control: muse_glimmer tf_mg4_gemm2_d192_n192 told whole row tiles only" },
         .{ "cuda muse_glimmer tf_mg4_gemm2_swiglu_d16 (W4A4 two-term SwiGLU, 16x128 KS=2)", "control: muse_glimmer tf_mg4_gemm2_swiglu_d16 told whole row tiles only" },
         .{ "cuda muse_glimmer tf_mg4_gemm2_swiglu_d64 (W4A4 two-term SwiGLU, 64x128)", "control: muse_glimmer tf_mg4_gemm2_swiglu_d64 told whole row tiles only" },
@@ -195,7 +210,7 @@ pub fn spec(kind: Kind, control: bool) c.Spec {
             .wide2 => "tf_mg4_gemm2_b1 (B fragments nibble by nibble)",
             .narrow2 => "tf_mg4_gemm2_narrow_b1 (B fragments nibble by nibble)",
             .swiglu2 => "tf_mg4_gemm2_swiglu_b1 (B fragments nibble by nibble)",
-            .d16, .d64, .d192_n192 => "tf_mg4_gemm2_narrow (BM=128 two-term baseline)",
+            .d16, .d64, .d128_n64_ks2, .d96, .ks2, .d192_n192 => "tf_mg4_gemm2_narrow (BM=128 two-term baseline)",
             .swiglu_d16, .swiglu_d64, .swiglu_d256 => "tf_mg4_gemm2_swiglu (BM=128 two-term SwiGLU baseline)",
         },
         .tiles = .{ .{ .size = rowTile(kind) }, n_tile, .{ .size = 128, .step = 128, .min = 128 } },
@@ -207,6 +222,9 @@ pub fn spec(kind: Kind, control: bool) c.Spec {
             .swiglu, .swiglu2 => &gate_up,
             .d16 => &dec_d16,
             .d64 => &dec_d64,
+            .d128_n64_ks2 => &dec_d128_n64_ks2,
+            .d96 => &dec_d96,
+            .ks2 => &dec_ks2,
             .d192_n192 => &dec_d192_n192,
             .swiglu_d16 => &dec_swi16,
             .swiglu_d64 => &dec_swi64,

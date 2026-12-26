@@ -571,6 +571,14 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         return;
     }
     if (k.mlp4 == .two and k.w4a4 != null and w.head == .nvfp4 and kern.W4a4.eligible2(w.head.nvfp4)) {
+        if (!skip_softcap and heads > 64) {
+            if (pre_q2) {
+                try k.w4a4.?.rows2PreSoftcap(s, w.head.nvfp4, x.q4_codes, x.q4_scales, x.q4_inv, cfg.final_logit_softcapping, x.logits, heads);
+            } else {
+                try k.w4a4.?.rows2Softcap(s, w.head.nvfp4, hx, x.q4_codes, x.q4_scales, x.q4_inv, cfg.final_logit_softcapping, x.logits, heads);
+            }
+            return;
+        }
         if (pre_q2) {
             try k.w4a4.?.rows2Pre(s, w.head.nvfp4, x.q4_codes, x.q4_scales, x.q4_inv, w.head.nvfp4.scale, x.logits, heads);
         } else {

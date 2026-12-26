@@ -59,6 +59,7 @@ __device__ __forceinline__ void gqa_tree_segs_i8_wht(const GqaSegsI8& sg, const 
     };
 
     const int r0 = g, r1 = g + 8;
+    tf_common::pdl_wait_ptrs(q, kc, vc, ks_ptr, vs_ptr);
     {
         const int head_q = hk * G + (hy % (G / WARPS)) * WARPS + warp;
         const char* qb = reinterpret_cast<const char*>(q + (static_cast<int64_t>(sg.ROW0[seg]) * H + head_q) * D + 4 * qd);
@@ -585,6 +586,7 @@ __device__ __forceinline__ void gqa_tree_segs_i8_wht(const GqaSegsI8& sg, const 
             *reinterpret_cast<uint2*>(out_seg + static_cast<int64_t>(row) * H * D + d) =
                 make_uint2(pack(y0, y1), pack(y2, y3));
         }
+    tf_common::pdl_launch();
 }
 
 }  // namespace tf_mg_kv8

@@ -103,4 +103,20 @@ __device__ __forceinline__ void pdl_wait() {
 #endif
 }
 
+template <class T>
+__device__ __forceinline__ void pdl_dep(T& p) {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("" : "+l"(p) :: "memory");
+#else
+    (void)p;
+#endif
+}
+
+// Wait under Hopper+ PDL and tie pointer dependencies so nvcc cannot hoist const __restrict__ loads above ACQBULK.
+template <class... Ts>
+__device__ __forceinline__ void pdl_wait_ptrs(Ts&... ptrs) {
+    pdl_wait();
+    (pdl_dep(ptrs), ...);
+}
+
 }  // namespace tf_common

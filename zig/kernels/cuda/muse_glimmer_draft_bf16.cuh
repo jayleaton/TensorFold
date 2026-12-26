@@ -46,6 +46,7 @@ __device__ __forceinline__ void bf16_mm_sk(const bf16* __restrict__ X, const bf1
         }
     };
 
+    tf_common::pdl_wait();
 #pragma unroll
     for (int s = 0; s < BF16_STAGES - 1; ++s) {
         if (s < nsteps) issue(s, step_beg + s);
@@ -125,11 +126,14 @@ __device__ __forceinline__ void bf16_mm_sk(const bf16* __restrict__ X, const bf1
             }
         }
     }
+    tf_common::pdl_launch();
 }
 
 // Deterministic ascending-split reduction for bf16_mm_sk partials [splits, M, N] -> out [M, N] bf16.
 __device__ __forceinline__ void bf16_sk_fixup(const float* __restrict__ partials, bf16* __restrict__ out, int M, int N,
                                               int splits) {
+    tf_common::pdl_wait();
+    tf_common::pdl_launch();
     const int pairs = (M * N) / 2;
     const int tid = blockIdx.x * 256 + threadIdx.x;
     if (tid >= pairs) return;

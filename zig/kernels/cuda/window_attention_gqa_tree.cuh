@@ -145,6 +145,7 @@ __device__ __forceinline__ void wgqa_tree_segs_rows(const WgqaSegs& sg, const __
     };
 
     uint32_t qa[K16][4];
+    tf_common::pdl_wait_ptrs(q, kc, vc);
     {
         const int hy = flat % static_cast<int>(gridDim.y), r1 = r0 + 8;
         const int head = hk * G + (hy % (G / WARPS)) * WARPS + static_cast<int>(threadIdx.x >> 5);
@@ -161,12 +162,10 @@ __device__ __forceinline__ void wgqa_tree_segs_rows(const WgqaSegs& sg, const __
             qa[k][3] = r1 < W_q ? q1[8 * k + qd + 4] : 0u;
         }
     }
-
     float o[C][4];
 #pragma unroll
     for (int i = 0; i < C; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
-
     // 1. Whole prefix tiles [t0 .. whole - 1]: keys < p0 have identical physical and logical indices.
     {
         const int p0 = sg.META[seg][0];
@@ -582,8 +581,8 @@ __device__ __forceinline__ void wgqa_tree_segs_rows(const WgqaSegs& sg, const __
             *reinterpret_cast<uint32_t*>(out_h + static_cast<int64_t>(r1) * h_stride + d) =
                 pack(tdiv(o[i][2], l1), tdiv(o[i][3], l1));
     }
+    tf_common::pdl_launch();
 }
-
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define WGQA_TREE_MIN_BLKS 3
 #else

@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "common/l2_policy.cuh"
 #include "common/qmm_frag.cuh"
 #include "common/vec.cuh"
 
@@ -345,6 +346,7 @@ __device__ __forceinline__ void attn_1pass(const bf16* __restrict__ Q, const Seg
             *reinterpret_cast<__nv_bfloat162*>(O + base_out + j * 8 + t_e * 2) = __floats2bfloat162_rn(v0, v1);
         }
     }
+    tf_common::pdl_launch();
 }
 
 constexpr int TOPK = 16, TOPK_CHUNKS = 16, TOPK_LOADS = 8;
@@ -488,6 +490,7 @@ __device__ __forceinline__ void sel_edges(const int32_t* __restrict__ ids, const
     const int p = tid >> 4;  // 0..15 (sender)
     const int c = tid & 15;  // 0..15 (candidate)
 
+    tf_common::pdl_wait();
     sh_h[tid] = __bfloat162float(hid[(size_t)row * SEL_RANK + tid]);
     __syncthreads();
 

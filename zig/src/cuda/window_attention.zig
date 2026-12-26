@@ -92,6 +92,7 @@ pub const WindowAttention = struct {
     pages: ?Module = null, // window_pages.cu (loadPages): window_rows.cuh over paged caches
     put_fn: ?Function = null, // tf_wrows_put: rows into paged caches
     wide_fns: [rows_smem.len]Wide,
+    pdl: bool = false,
 
     /// window_rows.cu's kernels at one head dim: decode partials and merge, prompt rows (bf16 P, then P32).
     pub const Wide = struct { part: Function, merge: Function, prompt: [2]Function, paged: ?Paged = null };
@@ -352,7 +353,7 @@ pub const WindowAttention = struct {
         a.add(w.scale);
         a.add(@as(i32, @intCast(w.win)));
         a.add(@as(i32, @intCast(w.ring)));
-        const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(n_segs), .y = @intCast(w.hk * (grp / gqa_heads)), .z = 1 }, .block = .{ .x = gqa_threads }, .shared = gqa_smem };
+        const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(n_segs), .y = @intCast(w.hk * (grp / gqa_heads)), .z = 1 }, .block = .{ .x = gqa_threads }, .shared = gqa_smem, .pdl = g.pdl };
         try launch_.launch(if (anc_mask != 0) g.gqa_tree_segs_fn else g.gqa_segs_fn, cfg, s, &a);
     }
 

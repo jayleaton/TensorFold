@@ -220,7 +220,7 @@ pub const DKernels = struct {
     }
 
     /// Launch BF16 MMA Split-K GEMM + deterministic ascending-split fixup (selector hidden projection).
-    pub fn launchBf16MmSk(k: *const DKernels, s: cuda.Stream, x: u64, w: u64, part: u64, out: u64, m: usize, n: usize, k_dim: usize, splits: usize) !void {
+    pub fn launchBf16MmSk(k: *const DKernels, s: cuda.Stream, x: u64, w: u64, part: u64, out: u64, m: usize, n: usize, k_dim: usize, splits: usize, pdl: bool) !void {
         var sa: cuda.Args = .{};
         for ([_]u64{ x, w, part, out }) |v| sa.add(v);
         for ([_]usize{ m, n, k_dim, splits }) |v| sa.add(int(v));
@@ -228,6 +228,7 @@ pub const DKernels = struct {
             .grid = .{ .x = ceil(m, 64), .y = ceil(n, 64), .z = @intCast(splits) },
             .block = .{ .x = 128 },
             .shared = bf16_mm_shared,
+            .pdl = pdl,
         }, s, &sa);
         var fa: cuda.Args = .{};
         for ([_]u64{ part, out }) |v| fa.add(v);
@@ -235,6 +236,7 @@ pub const DKernels = struct {
         try cuda.launch.launch(k.bf16_sk_fixup, .{
             .grid = .{ .x = ceil((m * n) / 2, 256) },
             .block = .{ .x = 256 },
+            .pdl = pdl,
         }, s, &fa);
     }
 };

@@ -67,6 +67,7 @@ pub const Kv8 = struct {
     gqa_tree_segs: Function,
     chunk: Function,
     merge: Function,
+    pdl: bool = false,
 
     pub fn load(d: *const cuda.Driver) !Kv8 {
         var mod = try cuda.Module.load(d, cuda.kernels.muse_glimmer_kv8);
@@ -147,7 +148,7 @@ pub const Kv8 = struct {
         for ([_]usize{ h, hk, g }) |v| a.add(int(v));
         a.add(scale);
         a.add(@as(i64, @intCast(ps_bytes)));
-        try go(if (anc_mask != 0) k.gqa_tree_segs else k.gqa_segs, s, .{ n_segs, hk * (g / pattn_heads), 1 }, pattn_threads, pattn_smem, &a, false);
+        try go(if (anc_mask != 0) k.gqa_tree_segs else k.gqa_segs, s, .{ n_segs, hk * (g / pattn_heads), 1 }, pattn_threads, pattn_smem, &a, k.pdl);
     }
 
     /// Decode/verify split-K attention over paged i8_wht KV caches with inverse WHT-128 merge.

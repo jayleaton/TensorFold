@@ -214,6 +214,26 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Dec2Swi64::THREADS, 2)
 TF_MG4_DEC2(tf_mg4_gemm2_swiglu_d256, Dec2Swi256, SWIGLU)
 TF_MG4_DEC2(tf_mg4_gemm2_d16, Dec2Out16, BF16)
 TF_MG4_DEC2(tf_mg4_gemm2_d64, Dec2Out64, BF16)
+TF_MG4_DEC2(tf_mg4_gemm2_d128_n64_ks2, Geo128_64_Ks2, BF16)
+TF_MG4_DEC2(tf_mg4_gemm2_ks2, Pair2Ks2, BF16)
+extern "C" __global__ void __launch_bounds__(tf_mg4::Geo96Swi::THREADS, 1) tf_mg4_gemm2_d96(TF_MG4_ARGS) {
+    (void)w2;
+    (void)ws2;
+    (void)alpha2;
+    tf_mg4::gemm2_d96<false, false>(codes, xs, inv, w, ws, alpha, 0.0f, out, M, N, K, group);
+}
+extern "C" __global__ void __launch_bounds__(tf_mg4::Geo96Swi::THREADS, 1)
+    tf_mg4_gemm2_d96_sc(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                        const float* __restrict__ inv, const uint32_t* __restrict__ w, const uint8_t* __restrict__ ws,
+                        float alpha, float cap, __nv_bfloat16* __restrict__ out, int M, int N, int K, int group) {
+    tf_mg4::gemm2_d96<false, true>(codes, xs, inv, w, ws, alpha, cap, out, M, N, K, group);
+}
+extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
+    tf_mg4_gemm2_sc(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs, const float* __restrict__ inv,
+                    const uint32_t* __restrict__ w, const uint8_t* __restrict__ ws, float alpha, float cap,
+                    __nv_bfloat16* __restrict__ out, int M, int N, int K, int group) {
+    tf_mg4::gemm2_sc(codes, xs, inv, w, ws, alpha, cap, out, M, N, K, group);
+}
 extern "C" __global__ void __launch_bounds__(tf_mg4::Dec2Out64W::THREADS, 2) tf_mg4_gemm2_d64w(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Dec2Out64W, tf_mg4::BF16>(TF_MG4_PASS);
 }
@@ -420,6 +440,14 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Pair1Topk::THREADS, 2)
                           const uint8_t* __restrict__ ws, float alpha, float cap, float* __restrict__ pv,
                           int* __restrict__ pi, int* __restrict__ pbad, int M, int N, int K, int n_chunks) {
     tf_mg4::gemm_p1_topk16(codes, xs, inv, w, ws, alpha, cap, pv, pi, pbad, M, N, K, n_chunks);
+}
+
+extern "C" __global__ void __launch_bounds__(tf_mg4::Pair1TopkKs2::THREADS, 1)
+    tf_mg4_gemm_p1_topk16_ks2(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                              const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                              const uint8_t* __restrict__ ws, float alpha, float cap, float* __restrict__ pv,
+                              int* __restrict__ pi, int* __restrict__ pbad, int M, int N, int K, int n_chunks) {
+    tf_mg4::gemm_p1_topk16_ks2(codes, xs, inv, w, ws, alpha, cap, pv, pi, pbad, M, N, K, n_chunks);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
