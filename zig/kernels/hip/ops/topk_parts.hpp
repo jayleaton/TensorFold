@@ -134,17 +134,121 @@ __device__ __forceinline__ void topk_bitonic_pairs(uint32_t* sk, int* si, uint16
     __syncthreads();
 }
 
+// Exact 3-barrier wave-merge k-th largest (k <= 32) of 256 u32 keys.
+__device__ __forceinline__ uint32_t topk_kth_256_le32(uint32_t tmax, int k, uint32_t (&s_ck)[256],
+                                                      uint32_t (&s_meta)[4]) {
+    const int t = threadIdx.x;
+    const int lane = t & 31, wave = t >> 5;
+    s_ck[t] = topk_wave_sort_desc(tmax);
+    __syncthreads();
+    if (wave < 4) {
+        const uint32_t a = s_ck[(wave * 2) * 32 + lane];
+        const uint32_t b = s_ck[(wave * 2 + 1) * 32 + (31 - lane)];
+        s_ck[wave * 32 + lane] = topk_wave_sort_desc(max(a, b));
+    }
+    __syncthreads();
+    if (wave < 2) {
+        const uint32_t a = s_ck[(wave * 2) * 32 + lane];
+        const uint32_t b = s_ck[(wave * 2 + 1) * 32 + (31 - lane)];
+        s_ck[wave * 32 + lane] = topk_wave_sort_desc(max(a, b));
+    }
+    __syncthreads();
+    if (wave == 0) {
+        const uint32_t m = topk_wave_sort_desc(max(s_ck[lane], s_ck[32 + (31 - lane)]));
+        if (lane == k - 1) s_meta[0] = m;
+    }
+    __syncthreads();
+    return s_meta[0];
+}
+
+// Exact 3-barrier wave-merge top-32 of up to 256 (key, id, bits) pairs (1 element/thread).
+__device__ __forceinline__ void topk_merge_pairs_256_le32(uint32_t ck, int ci, uint16_t cb, uint32_t (&s_ck)[256],
+                                                          int (&s_ci)[256], uint16_t (&s_cb)[256]) {
+    const int t = threadIdx.x;
+    const int lane = t & 31, wave = t >> 5;
+    topk_wave_sort_pairs_desc(ck, ci, cb);
+    s_ck[t] = ck;
+    s_ci[t] = ci;
+    s_cb[t] = cb;
+    __syncthreads();
+    if (wave < 4) {
+        const int ia = (wave * 2) * 32 + lane, ib = (wave * 2 + 1) * 32 + (31 - lane);
+        uint32_t ka = s_ck[ia], kb = s_ck[ib];
+        int ida = s_ci[ia], idb = s_ci[ib];
+        uint16_t ba = s_cb[ia], bb = s_cb[ib];
+        if (topk_pair_better(kb, idb, ka, ida)) { ka = kb; ida = idb; ba = bb; }
+        topk_wave_sort_pairs_desc(ka, ida, ba);
+        s_ck[wave * 32 + lane] = ka;
+        s_ci[wave * 32 + lane] = ida;
+        s_cb[wave * 32 + lane] = ba;
+    }
+    __syncthreads();
+    if (wave < 2) {
+        const int ia = (wave * 2) * 32 + lane, ib = (wave * 2 + 1) * 32 + (31 - lane);
+        uint32_t ka = s_ck[ia], kb = s_ck[ib];
+        int ida = s_ci[ia], idb = s_ci[ib];
+        uint16_t ba = s_cb[ia], bb = s_cb[ib];
+        if (topk_pair_better(kb, idb, ka, ida)) { ka = kb; ida = idb; ba = bb; }
+        topk_wave_sort_pairs_desc(ka, ida, ba);
+        s_ck[wave * 32 + lane] = ka;
+        s_ci[wave * 32 + lane] = ida;
+        s_cb[wave * 32 + lane] = ba;
+    }
+    __syncthreads();
+    if (wave == 0) {
+        const int ia = lane, ib = 32 + (31 - lane);
+        uint32_t ka = s_ck[ia], kb = s_ck[ib];
+        int ida = s_ci[ia], idb = s_ci[ib];
+        uint16_t ba = s_cb[ia], bb = s_cb[ib];
+        if (topk_pair_better(kb, idb, ka, ida)) { ka = kb; ida = idb; ba = bb; }
+        topk_wave_sort_pairs_desc(ka, ida, ba);
+        s_ci[lane] = ida;
+        s_cb[lane] = ba;
+    }
+    __syncthreads();
+}
+
+// Fast 2-barrier wave-merge top-32 of up to 64 pairs already in s_ck/s_ci/s_cb[0..63].
+__device__ __forceinline__ void topk_merge_pairs_64_le32(uint32_t (&s_ck)[256], int (&s_ci)[256],
+                                                         uint16_t (&s_cb)[256]) {
+    const int t = threadIdx.x;
+    const int lane = t & 31, wave = t >> 5;
+    __syncthreads();
+    if (wave < 2) {
+        uint32_t ck = s_ck[t];
+        int ci = s_ci[t];
+        uint16_t cb = s_cb[t];
+        topk_wave_sort_pairs_desc(ck, ci, cb);
+        s_ck[t] = ck;
+        s_ci[t] = ci;
+        s_cb[t] = cb;
+    }
+    __syncthreads();
+    if (wave == 0) {
+        const int ia = lane, ib = 32 + (31 - lane);
+        uint32_t ka = s_ck[ia], kb = s_ck[ib];
+        int ida = s_ci[ia], idb = s_ci[ib];
+        uint16_t ba = s_cb[ia], bb = s_cb[ib];
+        if (topk_pair_better(kb, idb, ka, ida)) { ka = kb; ida = idb; ba = bb; }
+        topk_wave_sort_pairs_desc(ka, ida, ba);
+        s_ci[lane] = ida;
+        s_cb[lane] = ba;
+    }
+    __syncthreads();
+}
+
 // Exact top-k (1 <= k <= 64) over up to 4096 register-held elements (16/thread, half 0 then half 1 in ascending id
 // order for equal keys). Writes k winners sorted by (value desc, id asc) into s_ci[0..k-1] and s_cb[0..k-1].
-__device__ __forceinline__ void topk_select_256(const uint16_t (&r_bits)[16], const int (&r_id)[16], int k,
-                                                uint32_t (&s_ck)[256], int (&s_ci)[256], uint16_t (&s_cb)[256],
-                                                int (&s_w)[24], uint32_t (&s_meta)[4]) {
+template <typename IdFn>
+__device__ __forceinline__ void topk_select_256_fn(const uint16_t (&r_bits)[16], IdFn id_at, int k,
+                                                   uint32_t (&s_ck)[256], int (&s_ci)[256], uint16_t (&s_cb)[256],
+                                                   int (&s_w)[24], uint32_t (&s_meta)[4]) {
     const int t = threadIdx.x;
     const int lane = t & 31, wave = t >> 5;
     uint32_t tmax = 0;
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
-        if (r_id[j] >= 0) {
+        if (id_at(j) >= 0) {
             const uint32_t vk = order_key(r_bits[j]) + 1u;
             if (vk > tmax) tmax = vk;
         }
@@ -160,6 +264,8 @@ __device__ __forceinline__ void topk_select_256(const uint16_t (&r_bits)[16], co
         }
         __syncthreads();
         tau = s_meta[0];
+    } else if (k <= 32) {
+        tau = topk_kth_256_le32(tmax, k, s_ck, s_meta);
     } else {
         s_ck[t] = tmax;
         topk_bitonic_u32<256>(s_ck);
@@ -170,7 +276,7 @@ __device__ __forceinline__ void topk_select_256(const uint16_t (&r_bits)[16], co
     int my_gt = 0, my_eq0 = 0, my_eq1 = 0;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        if (r_id[j] >= 0) {
+        if (id_at(j) >= 0) {
             const uint32_t vk = order_key(r_bits[j]) + 1u;
             my_gt += (vk > tau);
             my_eq0 += (vk == tau);
@@ -178,7 +284,7 @@ __device__ __forceinline__ void topk_select_256(const uint16_t (&r_bits)[16], co
     }
 #pragma unroll
     for (int j = 8; j < 16; ++j) {
-        if (r_id[j] >= 0) {
+        if (id_at(j) >= 0) {
             const uint32_t vk = order_key(r_bits[j]) + 1u;
             my_gt += (vk > tau);
             my_eq1 += (vk == tau);
@@ -197,7 +303,7 @@ __device__ __forceinline__ void topk_select_256(const uint16_t (&r_bits)[16], co
         __syncthreads();
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
-            if (r_id[j] >= 0) atomicAdd(&s_ck[order_key(r_bits[j]) >> 8], 1u);
+            if (id_at(j) >= 0) atomicAdd(&s_ck[order_key(r_bits[j]) >> 8], 1u);
         }
         __syncthreads();
         if (t == 0) {
@@ -212,7 +318,7 @@ __device__ __forceinline__ void topk_select_256(const uint16_t (&r_bits)[16], co
         __syncthreads();
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
-            if (r_id[j] >= 0) {
+            if (id_at(j) >= 0) {
                 const uint32_t key = order_key(r_bits[j]);
                 if ((key >> 8) == high) atomicAdd(&s_ck[key & 255u], 1u);
             }
@@ -231,7 +337,7 @@ __device__ __forceinline__ void topk_select_256(const uint16_t (&r_bits)[16], co
         my_eq1 = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            if (r_id[j] >= 0) {
+            if (id_at(j) >= 0) {
                 const uint32_t vk = order_key(r_bits[j]) + 1u;
                 my_gt += (vk > tau);
                 my_eq0 += (vk == tau);
@@ -239,7 +345,7 @@ __device__ __forceinline__ void topk_select_256(const uint16_t (&r_bits)[16], co
         }
 #pragma unroll
         for (int j = 8; j < 16; ++j) {
-            if (r_id[j] >= 0) {
+            if (id_at(j) >= 0) {
                 const uint32_t vk = order_key(r_bits[j]) + 1u;
                 my_gt += (vk > tau);
                 my_eq1 += (vk == tau);
@@ -255,19 +361,20 @@ __device__ __forceinline__ void topk_select_256(const uint16_t (&r_bits)[16], co
         const int take = k - tot_gt;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            if (r_id[j] >= 0) {
+            const int id = id_at(j);
+            if (id >= 0) {
                 const uint32_t vk = order_key(r_bits[j]) + 1u;
                 if (vk > tau) {
                     const int slot = gt_off++;
                     s_ck[slot] = vk;
-                    s_ci[slot] = r_id[j];
+                    s_ci[slot] = id;
                     s_cb[slot] = r_bits[j];
                 } else if (vk == tau) {
                     const int rank = eq0_off++;
                     if (rank < take) {
                         const int slot = tot_gt + rank;
                         s_ck[slot] = vk;
-                        s_ci[slot] = r_id[j];
+                        s_ci[slot] = id;
                         s_cb[slot] = r_bits[j];
                     }
                 }
@@ -275,19 +382,20 @@ __device__ __forceinline__ void topk_select_256(const uint16_t (&r_bits)[16], co
         }
 #pragma unroll
         for (int j = 8; j < 16; ++j) {
-            if (r_id[j] >= 0) {
+            const int id = id_at(j);
+            if (id >= 0) {
                 const uint32_t vk = order_key(r_bits[j]) + 1u;
                 if (vk > tau) {
                     const int slot = gt_off++;
                     s_ck[slot] = vk;
-                    s_ci[slot] = r_id[j];
+                    s_ci[slot] = id;
                     s_cb[slot] = r_bits[j];
                 } else if (vk == tau) {
                     const int rank = tot_eq0 + eq1_off++;
                     if (rank < take) {
                         const int slot = tot_gt + rank;
                         s_ck[slot] = vk;
-                        s_ci[slot] = r_id[j];
+                        s_ci[slot] = id;
                         s_cb[slot] = r_bits[j];
                     }
                 }
@@ -309,12 +417,13 @@ __device__ __forceinline__ void topk_select_256(const uint16_t (&r_bits)[16], co
     } else {
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
-            if (r_id[j] >= 0) {
+            const int id = id_at(j);
+            if (id >= 0) {
                 const uint32_t vk = order_key(r_bits[j]) + 1u;
                 if (vk > tau) {
                     const int slot = gt_off++;
                     s_ck[slot] = vk;
-                    s_ci[slot] = r_id[j];
+                    s_ci[slot] = id;
                     s_cb[slot] = r_bits[j];
                 }
             }
@@ -329,8 +438,13 @@ __device__ __forceinline__ void topk_select_256(const uint16_t (&r_bits)[16], co
                 s_ci[t] = ci;
                 s_cb[t] = cb;
             }
+        } else if (tot_gt <= 64 && k <= 32) {
+            topk_merge_pairs_64_le32(s_ck, s_ci, s_cb);
         } else if (tot_gt <= 64) {
             topk_bitonic_pairs<64>(s_ck, s_ci, s_cb);
+        } else if (k <= 32) {
+            __syncthreads();
+            topk_merge_pairs_256_le32(s_ck[t], s_ci[t], s_cb[t], s_ck, s_ci, s_cb);
         } else {
             topk_bitonic_pairs<256>(s_ck, s_ci, s_cb);
         }
@@ -346,39 +460,25 @@ tf_topk_part(const uint16_t* logits, int n, int per, const int* ks, int stride, 
     const int from = p * per;
     const int len = from < n ? min(per, n - from) : 0;
     const int t = threadIdx.x;
+    const int base0 = t * 8;
+    const int base1 = 2048 + t * 8;
+    const bool full = (len == kTopkPartPer && (reinterpret_cast<uintptr_t>(row + from) & 15u) == 0u);
     uint16_t r_bits[16];
-    int r_id[16];
-    if (len == kTopkPartPer && (reinterpret_cast<uintptr_t>(row + from) & 15u) == 0u) {
-        const uint4 v0 = *reinterpret_cast<const uint4*>(row + from + t * 8);
-        const uint4 v1 = *reinterpret_cast<const uint4*>(row + from + 2048 + t * 8);
+    if (full) {
+        const uint4 v0 = *reinterpret_cast<const uint4*>(row + from + base0);
+        const uint4 v1 = *reinterpret_cast<const uint4*>(row + from + base1);
         const uint16_t* p0 = reinterpret_cast<const uint16_t*>(&v0);
         const uint16_t* p1 = reinterpret_cast<const uint16_t*>(&v1);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             r_bits[j] = p0[j];
-            r_id[j] = from + t * 8 + j;
             r_bits[8 + j] = p1[j];
-            r_id[8 + j] = from + 2048 + t * 8 + j;
         }
     } else {
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const int i0 = t * 8 + j;
-            const int i1 = 2048 + t * 8 + j;
-            if (i0 < len) {
-                r_bits[j] = row[from + i0];
-                r_id[j] = from + i0;
-            } else {
-                r_bits[j] = 0;
-                r_id[j] = -1;
-            }
-            if (i1 < len) {
-                r_bits[8 + j] = row[from + i1];
-                r_id[8 + j] = from + i1;
-            } else {
-                r_bits[8 + j] = 0;
-                r_id[8 + j] = -1;
-            }
+            r_bits[j] = (base0 + j < len) ? row[from + base0 + j] : 0;
+            r_bits[8 + j] = (base1 + j < len) ? row[from + base1 + j] : 0;
         }
     }
     __shared__ uint32_t s_ck[256];
@@ -386,7 +486,11 @@ tf_topk_part(const uint16_t* logits, int n, int per, const int* ks, int stride, 
     __shared__ uint16_t s_cb[256];
     __shared__ int s_w[24];
     __shared__ uint32_t s_meta[4];
-    topk_select_256(r_bits, r_id, k, s_ck, s_ci, s_cb, s_w, s_meta);
+    auto id_at = [=](int j) -> int {
+        const int loc = (j < 8) ? (base0 + j) : (base1 + (j - 8));
+        return (full || loc < len) ? (from + loc) : -1;
+    };
+    topk_select_256_fn(r_bits, id_at, k, s_ck, s_ci, s_cb, s_w, s_meta);
     if (t < k) {
         const long long out = (static_cast<long long>(r) * gridDim.x + p) * stride + t;
         part_ids[out] = s_ci[t];
@@ -403,6 +507,27 @@ tf_topk_join(const int* part_ids, const uint16_t* part_vals, int parts, const in
     const long long base = static_cast<long long>(r) * parts * stride;
     const int total = parts * k;
     const int t = threadIdx.x;
+    __shared__ uint32_t s_ck[256];
+    __shared__ int s_ci[256];
+    __shared__ uint16_t s_cb[256];
+    if (total <= 256 && k <= 32) {
+        uint32_t ck = 0;
+        int ci = -1;
+        uint16_t cb = 0;
+        if (t < total) {
+            const int src = (k == stride) ? t : ((t / k) * stride + (t % k));
+            ci = part_ids[base + src];
+            cb = part_vals[base + src];
+            ck = (ci >= 0) ? (order_key(cb) + 1u) : 0u;
+        }
+        topk_merge_pairs_256_le32(ck, ci, cb, s_ck, s_ci, s_cb);
+        if (t < k) {
+            const long long out = static_cast<long long>(r) * stride + t;
+            ids[out] = s_ci[t];
+            values[out] = s_cb[t];
+        }
+        return;
+    }
     uint16_t r_bits[16];
     int r_id[16];
 #pragma unroll
@@ -410,7 +535,7 @@ tf_topk_join(const int* part_ids, const uint16_t* part_vals, int parts, const in
         const int i0 = t * 8 + j;
         const int i1 = 2048 + t * 8 + j;
         if (i0 < total) {
-            const int src = (i0 / k) * stride + (i0 % k);
+            const int src = (k == stride) ? i0 : ((i0 / k) * stride + (i0 % k));
             r_id[j] = part_ids[base + src];
             r_bits[j] = part_vals[base + src];
         } else {
@@ -418,7 +543,7 @@ tf_topk_join(const int* part_ids, const uint16_t* part_vals, int parts, const in
             r_bits[j] = 0;
         }
         if (i1 < total) {
-            const int src = (i1 / k) * stride + (i1 % k);
+            const int src = (k == stride) ? i1 : ((i1 / k) * stride + (i1 % k));
             r_id[8 + j] = part_ids[base + src];
             r_bits[8 + j] = part_vals[base + src];
         } else {
@@ -426,12 +551,10 @@ tf_topk_join(const int* part_ids, const uint16_t* part_vals, int parts, const in
             r_bits[8 + j] = 0;
         }
     }
-    __shared__ uint32_t s_ck[256];
-    __shared__ int s_ci[256];
-    __shared__ uint16_t s_cb[256];
     __shared__ int s_w[24];
     __shared__ uint32_t s_meta[4];
-    topk_select_256(r_bits, r_id, k, s_ck, s_ci, s_cb, s_w, s_meta);
+    auto id_at = [&](int j) -> int { return r_id[j]; };
+    topk_select_256_fn(r_bits, id_at, k, s_ck, s_ci, s_cb, s_w, s_meta);
     if (t < k) {
         const long long out = static_cast<long long>(r) * stride + t;
         ids[out] = s_ci[t];

@@ -72,6 +72,21 @@ pub const OutLayout = struct {
     }
 };
 
+/// Contiguous packed layout for GPU-selected greedy chains (`ids`, `probs`, `status`) so host fetch uses 1 small copy.
+pub const ChainOutLayout = struct {
+    ids: usize,
+    probs: usize,
+    status: usize,
+    total: usize,
+
+    pub fn of(streams: usize, per: usize) ChainOutLayout {
+        const rows = streams * per;
+        const probs = std.mem.alignForward(usize, 4 * rows, 8);
+        const status = probs + 8 * rows;
+        return .{ .ids = 0, .probs = probs, .status = status, .total = status + 4 * streams };
+    }
+};
+
 /// Device pointer to the per-row block attention mask when causal, else null for full-block attention.
 pub fn attentionMask(causal: bool, dev: u64, l: Layout) ?u64 {
     return if (causal) dev + l.mask else null;
@@ -234,11 +249,11 @@ pub fn absorb(o: Ops, net: Net, parts: []const Part, pos: u64) !void {
     }
 }
 
-/// The device addresses a frame leaves its drafts' candidates at; `packed_bytes > 0` when contiguous in `OutLayout`.
-pub const Out = struct { top_ids: u64, top_vals: u64, hp: u64, packed_bytes: usize = 0 };
+/// The device addresses a frame leaves its drafts' candidates at; `chain_bytes > 0` when greedy chains ran on GPU.
+pub const Out = struct { top_ids: u64, top_vals: u64, hp: u64, packed_bytes: usize = 0, chain_dev: u64 = 0, chain_bytes: usize = 0 };
 
 /// Graph cache key for one captured drafter frame shape.
-pub const Key = struct { streams: u16, block: u16, narrow: bool };
+pub const Key = struct { streams: u16, block: u16, narrow: bool, chain_gpu: bool = false };
 pub const Graphs = hip.graph_cache.Cache(Key, Out);
 
 /// Inputs needed to run `forward` on a stream inside or outside HIP graph capture.
@@ -252,17 +267,18 @@ pub const Dispatch = struct {
     streams: usize,
     block: usize,
     narrow: bool,
+    chain_gpu: bool = false,
 
     pub fn run(r: Dispatch) anyerror!Out {
         r.arena.reset();
-        return forward(r.ops, r.net, r.layout, r.dev, r.streams, r.block, r.narrow);
+        return forwardChain(r.ops, r.net, r.layout, r.dev, r.streams, r.block, r.narrow, r.chain_gpu);
     }
 };
 
 /// Replays a cached HIP graph for `r`'s shape, captures on first sight, or falls back eagerly.
 pub fn dispatch(graphs: *Graphs, enabled: bool, queued: *bool, r: Dispatch) !Out {
     if (enabled) {
-        const key: Key = .{ .streams = @intCast(r.streams), .block = @intCast(r.block), .narrow = r.narrow };
+        const key: Key = .{ .streams = @intCast(r.streams), .block = @intCast(r.block), .narrow = r.narrow, .chain_gpu = r.chain_gpu };
         graphs.rounds += 1;
         const e = try graphs.find(key);
         switch (e.state) {
@@ -292,6 +308,11 @@ pub fn dispatch(graphs: *Graphs, enabled: bool, queued: *bool, r: Dispatch) !Out
 
 /// One frame of `streams` streams, `block` rows each (2 to the config's), over the scalars at `dev`: candidates.
 pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usize, narrow: bool) !Out {
+    return forwardChain(o, net, l, dev, streams, block, narrow, false);
+}
+
+/// Like `forward`, optionally running greedy chain selection on device inside the same stream/graph.
+pub fn forwardChain(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usize, narrow: bool, chain_gpu: bool) !Out {
     const c = net.c;
     if (block < 2 or block > c.block) return error.BadDraftFrame;
     const B = streams * block;
@@ -424,11 +445,15 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
         try o.topkRows(logits, rows, net.m.head.n, dev + l.ks, c.topk, top_ids, top_vals);
     }
     const hp_dst = out_dev + ol.hp;
-    if (try o.projectInto(x, net.w.selector, rows, .{ .ptr = hp_dst, .kind = net.act })) {
-        return .{ .top_ids = top_ids, .top_vals = top_vals, .hp = hp_dst, .packed_bytes = ol.total };
+    const into_ok = try o.projectInto(x, net.w.selector, rows, .{ .ptr = hp_dst, .kind = net.act });
+    const hp_ptr = if (into_ok) hp_dst else (try o.project(x, net.w.selector, rows, false)).ptr;
+    if (chain_gpu and net.w.predecessor_dev != 0 and net.w.successor_dev != 0) {
+        const cl = ChainOutLayout.of(streams, block - 1);
+        const chain_dev = try o.arena.take(cl.total);
+        try dops.chainProbs(o, dev + l.ids, top_ids, top_vals, hp_ptr, net.w.predecessor_dev, net.w.successor_dev, streams, block, block - 1, c.topk, c.rank, c.vocab, chain_dev + cl.ids, chain_dev + cl.probs, chain_dev + cl.status);
+        return .{ .top_ids = top_ids, .top_vals = top_vals, .hp = hp_ptr, .packed_bytes = if (into_ok) ol.total else 0, .chain_dev = chain_dev, .chain_bytes = cl.total };
     }
-    const hp = try o.project(x, net.w.selector, rows, false);
-    return .{ .top_ids = top_ids, .top_vals = top_vals, .hp = hp.ptr };
+    return .{ .top_ids = top_ids, .top_vals = top_vals, .hp = hp_ptr, .packed_bytes = if (into_ok) ol.total else 0 };
 }
 
 /// Whether `src`'s engine options and policy permit HIP graph capture for drafter frames.

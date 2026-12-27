@@ -5,6 +5,7 @@
 #include "muse_glimmer/attention_i8mm.hpp"
 #include "muse_glimmer/attention_merge_q8.hpp"
 #include "muse_glimmer/attention_q8.hpp"
+#include "muse_glimmer/attention_qk.hpp"
 
 using namespace mg_attn;
 
@@ -16,7 +17,19 @@ extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(
 
 extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_decode_bf16(DecodeArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    decode<Exact, CacheFmt::Bf16>(a);
+    decode_lr<Exact, CacheFmt::Bf16>(a);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(32) void tf_mg_attn_decode_bf16_q8(DecodeQ8Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    decode_q8<Exact, CacheFmt::Bf16>(a);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_decode_4c_bf16_q8(DecodeQ8Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    decode_4c_q8<Exact, CacheFmt::Bf16>(a);
 #endif
 }
 
@@ -69,7 +82,7 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
 
 extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_decode_fp8(DecodeArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    decode<Exact, CacheFmt::Fp8>(a);
+    decode_lr<Exact, CacheFmt::Fp8>(a);
 #endif
 }
 
@@ -94,7 +107,13 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
 
 extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_decode_i8(DecodeArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    decode<Exact, CacheFmt::I8>(a);
+    decode_lr<Exact, CacheFmt::I8>(a);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_decode_4c_i8_q8(DecodeQ8Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    decode_4c_q8<Exact, CacheFmt::I8>(a);
 #endif
 }
 
@@ -126,5 +145,84 @@ extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_i8_q8(Decode
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_mg_attn_prefill_f8mm(PrefillArgs a) {
 #if TF_DEVICE_WMMA_GFX12
     prefill_f8mm<ExactF8>(a);
+#endif
+}
+
+// Fused QK norm + RoPE + optional WHT-128 + KV write inside decode/verify attention (distinct sequences per launch).
+extern "C" __global__ __launch_bounds__(160) void tf_mg_attn_decode_bf16_q8_qk(DecodeQ8Args a, QkParams qk) {
+#if TF_DEVICE_WMMA_GFX12
+    decode_pc5_q8_qk<Exact, CacheFmt::Bf16>(a, qk);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(160) void tf_mg_attn_decode_i8_q8_qk(DecodeQ8Args a, QkParams qk) {
+#if TF_DEVICE_WMMA_GFX12
+    decode_pc5_q8_qk<Exact, CacheFmt::I8>(a, qk);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_decode_4c_bf16_q8_qk(DecodeQ8Args a, QkParams qk) {
+#if TF_DEVICE_WMMA_GFX12
+    decode_4c_q8_qk<Exact, CacheFmt::Bf16>(a, qk);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_decode_4c_i8_q8_qk(DecodeQ8Args a, QkParams qk) {
+#if TF_DEVICE_WMMA_GFX12
+    decode_4c_q8_qk<Exact, CacheFmt::I8>(a, qk);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_decode_bf16_qk(DecodeArgs a, QkParams qk) {
+#if TF_DEVICE_WMMA_GFX12
+    decode_lr_qk<Exact, CacheFmt::Bf16>(a, qk);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(160) void tf_mg_attn_decode_i8_qk(DecodeArgs a, QkParams qk) {
+#if TF_DEVICE_WMMA_GFX12
+    decode_pc5_partial_qk<Exact, CacheFmt::I8>(a, qk);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_bf16_q8_qk(DecodeQ8Args a, QkParams qk) {
+#if TF_DEVICE_WMMA_GFX12
+    verify_q8_qk_sv<Exact, CacheFmt::Bf16>(a, qk);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_i8_q8_qk(DecodeQ8Args a, QkParams qk) {
+#if TF_DEVICE_WMMA_GFX12
+    verify_q8_qk_sv<Exact, CacheFmt::I8>(a, qk);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_bf16_qk(DecodeArgs a, QkParams qk) {
+#if TF_DEVICE_WMMA_GFX12
+    verify_qk<Exact, CacheFmt::Bf16>(a, qk);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(256) void tf_mg_attn_verify_bf16_8w_qk(DecodeArgs a, QkParams qk) {
+#if TF_DEVICE_WMMA_GFX12
+    verify_qk<Exact, CacheFmt::Bf16, 8>(a, qk);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_i8_qk(DecodeArgs a, QkParams qk) {
+#if TF_DEVICE_WMMA_GFX12
+    verify_i8_qk_sv<Exact>(a, qk);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(256) void tf_mg_attn_verify_i8_8w_qk(DecodeArgs a, QkParams qk) {
+#if TF_DEVICE_WMMA_GFX12
+    verify_i8_qk_sv<Exact, 8>(a, qk);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_verify_i8_4w_qk(DecodeArgs a, QkParams qk) {
+#if TF_DEVICE_WMMA_GFX12
+    verify_i8_qk_sv<Exact, 4>(a, qk);
 #endif
 }

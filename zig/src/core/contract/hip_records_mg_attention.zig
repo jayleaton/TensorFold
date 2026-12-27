@@ -25,7 +25,7 @@ pub const records = [_]Record{
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
-        .{ .vgprs = 254, .sgprs = 88, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
+        .{ .vgprs = 212, .sgprs = 86, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
     }),
     gfx12("tf_mg_attn_verify_bf16", 512, .{
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 512, .wave = 32 },
@@ -55,7 +55,7 @@ pub const records = [_]Record{
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
-        .{ .vgprs = 253, .sgprs = 100, .lds = 0, .private = 12, .bound = 128, .wave = 32 },
+        .{ .vgprs = 248, .sgprs = 104, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
     }),
     gfx12("tf_mg_attn_verify_fp8", 512, .{
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 512, .wave = 32 },
@@ -85,7 +85,7 @@ pub const records = [_]Record{
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
-        .{ .vgprs = 253, .sgprs = 100, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
+        .{ .vgprs = 230, .sgprs = 104, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
     }),
     gfx12("tf_mg_attn_verify_i8", 512, .{
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 512, .wave = 32 },

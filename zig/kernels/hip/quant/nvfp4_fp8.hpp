@@ -78,6 +78,11 @@ __device__ __forceinline__ float nv4f_e4m3f(uint32_t b) {
     return __builtin_amdgcn_cvt_f32_fp8(static_cast<int>(b), 0);
 }
 
+template <int BYTE>
+__device__ __forceinline__ float nv4f_e4m3b(uint32_t rs) {
+    return __builtin_amdgcn_cvt_f32_fp8(static_cast<int>(rs), BYTE);
+}
+
 __device__ __forceinline__ uint32_t nv4f_swap16(uint32_t x) {
     return static_cast<uint32_t>(
         __builtin_amdgcn_permlanex16(static_cast<int>(x), static_cast<int>(x), 0x76543210, 0xfedcba98, false, false));
@@ -96,28 +101,26 @@ __device__ __forceinline__ Nv4Lut nv4f_make_lut(float s) {
     return Nv4Lut{t0, t1};
 }
 
-// 8 e2m1 codes times s via shared v_perm LUT (bit-exact with nv4f_dq8_fp8 including -0.0).
+// 8 de-interleaved e2m1 codes (low nibbles k0..k3, high nibbles k4..k7) times s via v_perm LUT.
 __device__ __forceinline__ nv4f_u32x2 nv4f_dq8_lut(unsigned v, const Nv4Lut& lut) {
-    const unsigned eb = __builtin_amdgcn_perm(lut.t1, lut.t0, v & 0x07070707u) | ((v << 4) & 0x80808080u);
-    const unsigned ob = __builtin_amdgcn_perm(lut.t1, lut.t0, (v >> 4) & 0x07070707u) | (v & 0x80808080u);
-    const unsigned lo = __builtin_amdgcn_perm(ob, eb, 0x05010400u);
-    const unsigned hi = __builtin_amdgcn_perm(ob, eb, 0x07030602u);
+    const unsigned lo = __builtin_amdgcn_perm(lut.t1, lut.t0, v & 0x07070707u) | ((v << 4) & 0x80808080u);
+    const unsigned hi = __builtin_amdgcn_perm(lut.t1, lut.t0, (v >> 4) & 0x07070707u) | (v & 0x80808080u);
     return nv4f_u32x2{lo, hi};
 }
 
-// 8 e2m1 codes of one word times s, rounded to 8 e4m3 bytes (2 u32 words) in K order.
+// 8 de-interleaved e2m1 codes of one word times s, rounded to 8 e4m3 bytes (2 u32 words) in K order.
 __device__ __forceinline__ nv4f_u32x2 nv4f_dq8_fp8(unsigned v, float s) {
     constexpr unsigned L0 = 0x3C383000u, L1 = 0x4C484440u;  // e2m1 magnitudes 0..7 as e4m3 bytes
-    const unsigned eb = __builtin_amdgcn_perm(L1, L0, v & 0x07070707u) | ((v << 4) & 0x80808080u);
-    const unsigned ob = __builtin_amdgcn_perm(L1, L0, (v >> 4) & 0x07070707u) | (v & 0x80808080u);
-    const nv4f_f32x2 e0 = __builtin_amdgcn_cvt_pk_f32_fp8(eb, false);
-    const nv4f_f32x2 e1 = __builtin_amdgcn_cvt_pk_f32_fp8(eb, true);
-    const nv4f_f32x2 o0 = __builtin_amdgcn_cvt_pk_f32_fp8(ob, false);
-    const nv4f_f32x2 o1 = __builtin_amdgcn_cvt_pk_f32_fp8(ob, true);
-    unsigned lo = __builtin_amdgcn_cvt_pk_fp8_f32(e0[0] * s, o0[0] * s, 0, false);
-    lo = __builtin_amdgcn_cvt_pk_fp8_f32(e0[1] * s, o0[1] * s, lo, true);
-    unsigned hi = __builtin_amdgcn_cvt_pk_fp8_f32(e1[0] * s, o1[0] * s, 0, false);
-    hi = __builtin_amdgcn_cvt_pk_fp8_f32(e1[1] * s, o1[1] * s, hi, true);
+    const unsigned lb = __builtin_amdgcn_perm(L1, L0, v & 0x07070707u) | ((v << 4) & 0x80808080u);
+    const unsigned hb = __builtin_amdgcn_perm(L1, L0, (v >> 4) & 0x07070707u) | (v & 0x80808080u);
+    const nv4f_f32x2 l0 = __builtin_amdgcn_cvt_pk_f32_fp8(lb, false);
+    const nv4f_f32x2 l1 = __builtin_amdgcn_cvt_pk_f32_fp8(lb, true);
+    const nv4f_f32x2 h0 = __builtin_amdgcn_cvt_pk_f32_fp8(hb, false);
+    const nv4f_f32x2 h1 = __builtin_amdgcn_cvt_pk_f32_fp8(hb, true);
+    unsigned lo = __builtin_amdgcn_cvt_pk_fp8_f32(l0[0] * s, l0[1] * s, 0, false);
+    lo = __builtin_amdgcn_cvt_pk_fp8_f32(l1[0] * s, l1[1] * s, lo, true);
+    unsigned hi = __builtin_amdgcn_cvt_pk_fp8_f32(h0[0] * s, h0[1] * s, 0, false);
+    hi = __builtin_amdgcn_cvt_pk_fp8_f32(h1[0] * s, h1[1] * s, hi, true);
     return nv4f_u32x2{lo, hi};
 }
 
@@ -171,8 +174,8 @@ __device__ __forceinline__ void nv4_col_fold(const uint8_t* pack, int n, int k, 
 #pragma unroll
             for (int w = 0; w < 2; ++w) {
                 const uint32_t word = sw[w];
-                mx = fmaxf(mx, fmaxf(nv4f_e4m3f(word & 0xffu), nv4f_e4m3f((word >> 8) & 0xffu)));
-                mx = fmaxf(mx, fmaxf(nv4f_e4m3f((word >> 16) & 0xffu), nv4f_e4m3f(word >> 24)));
+                mx = fmaxf(mx, fmaxf(nv4f_e4m3b<0>(word), nv4f_e4m3b<1>(word)));
+                mx = fmaxf(mx, fmaxf(nv4f_e4m3b<2>(word), nv4f_e4m3b<3>(word)));
             }
         }
     }
@@ -279,53 +282,6 @@ __device__ __forceinline__ void nv4_quant_x_blk256(const uint16_t* x, int ldx, i
     *reinterpret_cast<nv4f_u32x2*>(q + static_cast<long long>(r) * k + off) = nv4f_u32x2{p0, p1};
 }
 
-// 4-step 16-K WMMA on one 64-K record piece q: (0..15, 16..31, 128..143, 144..159), matching nv4_fp8_dtvb.
-template <int MT, int QSTRIDE, bool USE_LUT = false>
-__device__ __forceinline__ void nv4f_step_q(const nv4f_u32x4& w, float s0, float s1, int h, int c16, int q_idx,
-                                            const nv4f_u32x2* xs_buf, nv4f_f32x8 (&acc)[MT]) {
-    const unsigned sw0 = nv4f_swap16(w[0]);
-    const unsigned sw1 = nv4f_swap16(w[1]);
-    const unsigned sw2 = nv4f_swap16(w[2]);
-    const unsigned sw3 = nv4f_swap16(w[3]);
-    const unsigned ws[4] = {
-        h ? sw1 : w[0],
-        h ? sw3 : w[2],
-        h ? w[1] : sw0,
-        h ? w[3] : sw2,
-    };
-    if constexpr (USE_LUT) {
-        const Nv4Lut l0 = nv4f_make_lut(s0);
-        const Nv4Lut l1 = nv4f_make_lut(s1);
-        const Nv4Lut l0o{nv4f_swap16(l0.t0), nv4f_swap16(l0.t1)};
-        const Nv4Lut l1o{nv4f_swap16(l1.t0), nv4f_swap16(l1.t1)};
-        const Nv4Lut ls[4] = {h ? l0o : l0, h ? l1o : l1, h ? l0 : l0o, h ? l1 : l1o};
-#pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
-            const nv4f_i32x2 bf = __builtin_bit_cast(nv4f_i32x2, nv4f_dq8_lut(ws[kk], ls[kk]));
-            const int slot = h * 16 + (c16 ^ (q_idx * 4 + kk));
-#pragma unroll
-            for (int mt = 0; mt < MT; ++mt) {
-                const nv4f_i32x2 xa = __builtin_bit_cast(nv4f_i32x2, xs_buf[((mt * QSTRIDE + q_idx) * 4 + kk) * 32 + slot]);
-                acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(xa, bf, acc[mt]);
-            }
-        }
-    } else {
-        const float s0o = __uint_as_float(nv4f_swap16(__float_as_uint(s0)));
-        const float s1o = __uint_as_float(nv4f_swap16(__float_as_uint(s1)));
-        const float ss[4] = {h ? s0o : s0, h ? s1o : s1, h ? s0 : s0o, h ? s1 : s1o};
-#pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
-            const nv4f_i32x2 bf = __builtin_bit_cast(nv4f_i32x2, nv4f_dq8_fp8(ws[kk], ss[kk]));
-            const int slot = h * 16 + (c16 ^ (q_idx * 4 + kk));
-#pragma unroll
-            for (int mt = 0; mt < MT; ++mt) {
-                const nv4f_i32x2 xa = __builtin_bit_cast(nv4f_i32x2, xs_buf[((mt * QSTRIDE + q_idx) * 4 + kk) * 32 + slot]);
-                acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(xa, bf, acc[mt]);
-            }
-        }
-    }
-}
-
 template <int MT, bool PAIR, bool BLK256 = false>
 __device__ __forceinline__ void nv4f_epilogue(const Nv4Fp8Args& a, const Nv4Fp8Tile& tile, nv4f_u32x2* xs_base,
                                               const nv4f_f32x8 (&acc)[MT], int row0, int t, int g, int part, int lane,
@@ -399,19 +355,37 @@ __device__ __forceinline__ void nv4f_epilogue(const Nv4Fp8Args& a, const Nv4Fp8T
     }
 }
 
+struct Nv4Fp8PostQ8;
+template <int BLOCK_THREADS>
+__device__ __forceinline__ void nv4f_post_add_q8_tail(const Nv4Fp8Args& a, const Nv4Fp8PostQ8* post, void* lds_scratch);
+
+#endif
+}  // namespace rocm
+}  // namespace tf
+
+#include "quant/nvfp4_fp8_lut.hpp"
+
+namespace tf {
+namespace rocm {
+#if TF_DEVICE_WMMA_GFX12
+
 // 128-K double-buffered coalesced A-in-LDS (split load/store to overlap X global loads with WMMA) + nontemporal B.
 // (MT=1,2,6, W=8): M<=16 (4 KiB LDS), M<=32 (8 KiB LDS), M<=96 (24 KiB LDS).
-template <int MT, bool PAIR, int W = 8, bool BLK256 = false, bool USE_LUT = false>
-__device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
+template <int MT, bool PAIR, int W = 8, bool BLK256 = false, bool USE_LUT = false, bool FUSE_POST_Q8 = false,
+          bool LUT_LDS = false>
+__device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a, const Nv4Fp8PostQ8* post = nullptr) {
     constexpr int BM = MT * 16;
     constexpr int ROWS_STEP = (W * 32) / 8;  // W=8 -> 32 rows/step
     static_assert(BM % ROWS_STEP == 0 || ROWS_STEP % BM == 0);
+    static_assert(!LUT_LDS || W * 32 >= 162, "LUT_LDS requires at least 162 threads");
     constexpr int KPER = (BM >= ROWS_STEP) ? (BM / ROWS_STEP) : 1;
     constexpr int GROUPS = PAIR ? (W / 2) : W;
 
     __shared__ __attribute__((aligned(16))) nv4f_u32x2 xs[2][MT * 256];
+    __shared__ __attribute__((aligned(16))) nv4f_u32x2 lut_s[LUT_LDS ? 162 : 1];
 
     const int tid = static_cast<int>(threadIdx.x);
+    if constexpr (LUT_LDS) nv4f_load_lut_lds(tid, lut_s);
     const int lane = tid & 31;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int c16 = lane & 15, h = lane >> 4;
@@ -507,19 +481,19 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
     }
     nv4f_lds_sync();
 
+    auto step = [&](const nv4f_u32x4& w, float s0, float s1, int q_idx, const nv4f_u32x2* xb) {
+        if constexpr (LUT_LDS) nv4f_step_q_lut_lds<MT, 2>(w, s0, s1, h, c16, q_idx, xb, lut_s, acc);
+        else nv4f_step_q<MT, 2, USE_LUT>(w, s0, s1, h, c16, q_idx, xb, acc);
+    };
+
     for (int b = 0; b < blocks; ++b) {
         load_x(b, 1);
         if (active) {
             w_nxt[0] = __builtin_nontemporal_load(wp + static_cast<long long>(b) * (kNv4Fp8Record / 16) + 2 * 32);
             w_nxt[1] = __builtin_nontemporal_load(wp + static_cast<long long>(b) * (kNv4Fp8Record / 16) + 3 * 32);
             const uint32_t sw = sc_cur[0];
-#pragma unroll
-            for (int ql_i = 0; ql_i < 2; ++ql_i) {
-                const int sh0 = ql_i * 16;
-                const float s0 = nv4f_e4m3f((sw >> sh0) & 0xffu) * inv_cfold;
-                const float s1 = nv4f_e4m3f((sw >> (sh0 + 8)) & 0xffu) * inv_cfold;
-                nv4f_step_q<MT, 2, USE_LUT>(w_cur[ql_i], s0, s1, h, c16, ql_i, xs[0], acc);
-            }
+            step(w_cur[0], nv4f_e4m3b<0>(sw) * inv_cfold, nv4f_e4m3b<1>(sw) * inv_cfold, 0, xs[0]);
+            step(w_cur[1], nv4f_e4m3b<2>(sw) * inv_cfold, nv4f_e4m3b<3>(sw) * inv_cfold, 1, xs[0]);
         }
         store_x(1);
         nv4f_lds_sync();
@@ -533,13 +507,8 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
                 w_cur[1] = __builtin_nontemporal_load(wp + static_cast<long long>(b + 1) * (kNv4Fp8Record / 16) + 1 * 32);
             }
             const uint32_t sw = sc_cur[1];
-#pragma unroll
-            for (int ql_i = 0; ql_i < 2; ++ql_i) {
-                const int sh0 = ql_i * 16;
-                const float s0 = nv4f_e4m3f((sw >> sh0) & 0xffu) * inv_cfold;
-                const float s1 = nv4f_e4m3f((sw >> (sh0 + 8)) & 0xffu) * inv_cfold;
-                nv4f_step_q<MT, 2, USE_LUT>(w_nxt[ql_i], s0, s1, h, c16, ql_i, xs[1], acc);
-            }
+            step(w_nxt[0], nv4f_e4m3b<0>(sw) * inv_cfold, nv4f_e4m3b<1>(sw) * inv_cfold, 0, xs[1]);
+            step(w_nxt[1], nv4f_e4m3b<2>(sw) * inv_cfold, nv4f_e4m3b<3>(sw) * inv_cfold, 1, xs[1]);
             if constexpr (BLK256) {
 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
@@ -564,6 +533,7 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
     } else {
         nv4f_epilogue<MT, PAIR, false>(a, tile, &xs[0][0], acc, row0, t, g, part, lane, c16, h, active);
     }
+    if constexpr (FUSE_POST_Q8) nv4f_post_add_q8_tail<W * 32>(a, post, &xs[0][0]);
 }
 
 #endif
@@ -576,6 +546,7 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
 #include "quant/nvfp4_fp8_k256.hpp"
 #include "quant/nvfp4_fp8_m96.hpp"
 #include "quant/nvfp4_fp8_wn1.hpp"
+#include "quant/nvfp4_fp8_posttail.hpp"
 #include "quant/nvfp4_fp8_w256.hpp"
 #include "quant/nvfp4_fp8_m22.hpp"
 #include "quant/nvfp4_fp8_wn2.hpp"

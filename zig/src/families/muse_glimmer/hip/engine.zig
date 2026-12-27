@@ -75,6 +75,7 @@ pub const Engine = struct {
     round: Round = .{},
     graphs: Graphs,
     graphs_on: bool = true,
+    post_q8_max_m: usize = 1,
     chunk: usize,
     window: usize,
     taps: ?TapSink = null,
@@ -132,6 +133,7 @@ pub const Engine = struct {
         errdefer e.pre_mod.unload();
         e.pre = try pre.Kernels.load(e.pre_mod, hip.kernels.arch);
         if (!e.pre.gfx12) return error.MuseGlimmerHipNeedsGfx12;
+        e.post_q8_max_m = postQ8Limit(&e.driver, &e.ctx, &e.launcher.nvfp4_fp8);
         e.w = try wts.load(a, io, &e.driver, dir, &e.launcher.nvfp4_wmma, &e.launcher.nvfp4_fp8, e.stream);
         errdefer e.w.deinit();
         e.arena = try hip.Arena.init(&e.driver, 8 << 20);
@@ -163,6 +165,8 @@ pub const Engine = struct {
         e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(chunk, o.window));
         errdefer e.scratch.buffer.free();
         _ = try Scratch.plan(chunk, o.window, &e.scratch);
+        try check(&e.driver, e.driver.api.hipMemset(@ptrFromInt(e.scratch.post_ticket), 0, 2 * @sizeOf(u32)));
+        try check(&e.driver, e.driver.api.hipMemset(@ptrFromInt(e.scratch.pair_ticket), 0, Scratch.pairTicketBytes(chunk)));
         e.meta[0] = try hip.HostBuffer.alloc(&e.driver, plan.metaBytes(chunk));
         errdefer e.meta[0].free();
         e.meta[1] = try hip.HostBuffer.alloc(&e.driver, plan.metaBytes(chunk));
@@ -244,12 +248,29 @@ pub const Engine = struct {
         return e.launcher.nvfp4_fp8.go(&e.driver, xq, xsc, rows, k, fp[0..ps.len], epi, e.stream.handle);
     }
 
+    /// Hidden E4M3 scratch in `d.x` (disjoint from `d.xq`/`d.xsc` for fused post-add and SwiGLU-q256 tails).
+    fn hiddenQ8(e: *const Engine, prompt: bool) Scratch.Q8 {
+        return if (prompt) e.scratch.promptHiddenQ8(e.chunk) else e.scratch.decodeHiddenQ8();
+    }
+
     /// o = x . p via BLK256 FP8 WMMA, then h += rms(o)*pw and fused next-projection E4M3 quantization into `next_q8`.
     fn projectAddDecode(e: *Engine, x: u64, in_q8: Scratch.Q8, next_q8: Scratch.Q8, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64, prequant: bool) !void {
         const d = e.scratch;
         const cfg = &e.w.config;
-        const fp = [_]hip.nvfp4_fp8.Part{p.partFp8(d.o)};
         if (!prequant) try e.launcher.nvfp4_fp8.quantXBlk256(&e.driver, x, k, rows, k, in_q8.xq, in_q8.xsc, e.stream.handle);
+        if (rows <= e.post_q8_max_m and (k <= 8192 or rows <= 48) and p.n == hip.nvfp4_fp8.post_q8_width) {
+            return e.launcher.nvfp4_fp8.goBlk256PostQ8(&e.driver, in_q8.xq, in_q8.xsc, rows, k, p.partFp8(d.o), .{
+                .h = d.h,
+                .pw = pw,
+                .nw = nw,
+                .xq = next_q8.xq,
+                .xsc = next_q8.xsc,
+                .ticket = d.post_ticket,
+                .peps = cfg.post_norm_eps,
+                .neps = cfg.rms_norm_eps,
+            }, e.stream.handle);
+        }
+        const fp = [_]hip.nvfp4_fp8.Part{p.partFp8(d.o)};
         try e.launcher.nvfp4_fp8.goBlk256(&e.driver, in_q8.xq, in_q8.xsc, rows, k, &fp, .bf16, e.stream.handle);
         return e.ops.postAddRmsQ8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, next_q8.xq, next_q8.xsc, rows, c.hidden);
     }
@@ -419,7 +440,7 @@ pub const Engine = struct {
             return;
         }
         const n = try attn.buildGroups(m.rows[0..rows], m.groups);
-        e.round = .{ .groups = @intCast(n), .verify = n < rows };
+        e.round = .{ .groups = @intCast(n), .verify = n < rows, .distinct_seqs = n == segments.len };
         e.round.chunks, e.round.supers, e.round.max_group = plan.plansFor(m.rows[0..rows], m.groups[0..n]);
         e.round.split = rows * @max(e.round.chunks[0], e.round.chunks[1]) > Scratch.units(e.window);
         if (e.round.split) e.round.subs = try plan.splitRound(m.rows[0..rows], m.groups[0..n], Scratch.units(e.window), &e.round.parts);
@@ -448,8 +469,8 @@ pub const Engine = struct {
         }
     }
 
-    /// Prefill (wide ring or per-slot segments) or decode/verify and merge over the pages qkKv filled.
-    fn attend(e: *Engine, li: usize, segments: []const Segment, rows: usize, prompt: bool, use_wide: bool, slot: usize) !void {
+    /// Prefill (wide ring or per-slot segments) or decode/verify and merge over the pages qkKv filled (or fused QK).
+    fn attend(e: *Engine, li: usize, segments: []const Segment, rows: usize, prompt: bool, use_wide: bool, slot: usize, qk: ?attn.QkParams) !void {
         const d = e.scratch;
         const s = e.stream.handle;
         const kind = kv.kindOf(li);
@@ -477,19 +498,23 @@ pub const Engine = struct {
         }
         const ma = d.metaAddrs(false);
         const k = @backingInt(kind);
+        const q_src = if (qk != null) d.q else d.qn;
         const whole: Part = .{ .r0 = 0, .r1 = rows32, .g0 = 0, .g1 = e.round.groups, .max_group = e.round.max_group, .chunks = e.round.chunks, .supers = e.round.supers };
         // a round past the partials' rows times chunks runs as row parts, whole verify groups each, one after another
         for (if (e.round.split) e.round.parts[0..e.round.subs] else (&whole)[0..1]) |p| {
             const q = @as(u64, p.r0) * c.q_width * 2;
-            const r: attn.Rows = .{ .q = d.qn + q, .meta = ma.meta + @as(u64, p.r0) * 8, .tables = table, .table_ld = ld, .rows = p.r1 - p.r0, .window = window, .max_chunks = p.chunks[k], .part_o = d.part_o, .part_ml = d.part_ml };
+            const r: attn.Rows = .{ .q = q_src + q, .meta = ma.meta + @as(u64, p.r0) * 8, .tables = table, .table_ld = ld, .rows = p.r1 - p.r0, .window = window, .max_chunks = p.chunks[k], .part_o = d.part_o, .part_ml = d.part_ml };
             const mq8: attn.MergeQ8 = .{ .gate = d.g + q, .xq = d.xq + @as(u64, p.r0) * c.q_width, .xsc = d.xsc + @as(u64, p.r0) * (c.q_width / 256) * 4 };
             const is_verify = p.g1 - p.g0 < p.r1 - p.r0;
-            if (is_verify and p.chunks[k] == 1 and (pool.cache == .bf16 or pool.cache == .i8_wht) and (window == 0 or window >= 256)) {
-                try attn.verifyQ8(&e.launcher, pool, r, mq8, ma.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, softmax_scale, s);
+            const can_q8 = (pool.cache == .bf16 or pool.cache == .i8_wht) and (window == 0 or window >= 256);
+            if (is_verify and p.chunks[k] == 1 and can_q8 and (pool.cache != .i8_wht or p.g1 - p.g0 > 8)) {
+                if (qk) |qp| try attn.verifyQ8Qk(&e.launcher, pool, r, mq8, qp, ma.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, softmax_scale, s) else try attn.verifyQ8(&e.launcher, pool, r, mq8, ma.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, softmax_scale, s);
+            } else if (!is_verify and p.chunks[k] >= 1 and p.chunks[k] <= 4 and can_q8 and !(pool.cache == .i8_wht and qk != null and p.chunks[k] > 1 and @as(u64, r.rows) * p.chunks[k] <= 32)) {
+                if (qk) |qp| try attn.decodeQ8Qk(&e.launcher, pool, r, mq8, qp, softmax_scale, s) else try attn.decodeQ8(&e.launcher, pool, r, mq8, softmax_scale, s);
             } else {
                 if (is_verify) {
-                    try attn.verifyFor(&e.launcher, pool, r, ma.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, p.supers[k], p.max_group, softmax_scale, s);
-                } else try attn.decode(&e.launcher, pool, r, softmax_scale, s);
+                    if (qk) |qp| try attn.verifyForQk(&e.launcher, pool, r, qp, ma.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, p.supers[k], p.max_group, softmax_scale, s) else try attn.verifyFor(&e.launcher, pool, r, ma.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, p.supers[k], p.max_group, softmax_scale, s);
+                } else if (qk) |qp| try attn.decodeQk(&e.launcher, pool, r, qp, softmax_scale, s) else try attn.decode(&e.launcher, pool, r, softmax_scale, s);
                 try attn.mergeQ8For(&e.launcher, pool.cache, r, mq8, s);
             }
         }
@@ -524,6 +549,7 @@ pub const Engine = struct {
                 .taps = e.taps != null,
                 .prompt = true,
                 .slot = @intCast(slot),
+                .fused_qk = false,
             };
         }
         const vw: u8 = if (!e.round.verify) 0 else if (e.round.max_group <= 4) 4 else if (e.round.max_group <= 8) 8 else 16;
@@ -536,6 +562,7 @@ pub const Engine = struct {
             .taps = e.taps != null,
             .prompt = false,
             .slot = 0,
+            .fused_qk = e.round.distinct_seqs,
         };
     }
 
@@ -565,7 +592,9 @@ pub const Engine = struct {
             };
             at += seg.tokens.len;
         }
-        const hq: Scratch.Q8 = if (prompt) d.promptHiddenQ8(e.chunk) else .{ .xq = d.xq, .xsc = d.xsc };
+        const hq = e.hiddenQ8(prompt);
+        const oq: Scratch.Q8 = .{ .xq = d.xq, .xsc = d.xsc };
+        const mq: Scratch.Q8 = .{ .xq = d.xq, .xsc = d.xsc };
         if (prompt) {
             try e.ops.rms(s, d.h, e.w.layers[0].input_norm, d.x, rows, hidden, cfg.rms_norm_eps);
             const act_s = e.i8ActScratch(rows);
@@ -582,28 +611,25 @@ pub const Engine = struct {
                 try e.projectDecode(hq.xq, hq.xsc, &.{ l.q, l.k, l.v, l.gate }, &.{ d.q, d.k, d.v, d.g }, hidden, rows, .bf16);
             }
             const inv = if (l.sliding) e.w.inv else 0;
-            try e.qkKv(li, inv, rows, prompt, if (use_wide) slot else null);
-            try e.attend(li, segments, rows, prompt, use_wide, slot);
-            const o_ld = e.attStride(rows, prompt);
+            const cache = e.kv.pool(li, use_wide).cache;
+            const qk: ?attn.QkParams = if (!prompt and !e.round.split and e.round.distinct_seqs and (cache == .bf16 or cache == .i8_wht)) .{ .k = d.k, .v = d.v, .inv = inv, .qk_scale = cfg.qk_scale_factor, .eps = cfg.rms_norm_eps } else null;
+            if (qk == null) try e.qkKv(li, inv, rows, prompt, if (use_wide) slot else null);
+            try e.attend(li, segments, rows, prompt, use_wide, slot, qk);
             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
-            // Edge layers (0..3, 51) keep per-column W4A8 INT8 SwiGLU; interior layers (4..50) fuse FP8 SwiGLU + G=128 INT8 quantizer
-            // directly into d.act so mlp_down skips the separate quantI8_128 pass and BF16 d.act traffic.
-            if (prompt and li >= 4 and li + 1 < c.layers) {
-                const act_i8 = e.i8ActInterScratch(rows);
-                try e.projectAddQuantFp8(d.att, o_ld, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm);
-                try e.projectFp8SwigluQ128(&.{ l.mlp_gate, l.mlp_up }, act_i8.q, act_i8.xsc, hidden, rows);
-                try e.projectAddI8PreQuantized(act_i8.q, act_i8.xsc, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next);
-            } else {
-                if (prompt) {
+            if (prompt) {
+                const o_ld = e.attStride(rows, true);
+                // Edge layers (0..3, 51) keep per-column W4A8 INT8 SwiGLU; interior layers (4..50) fuse FP8 SwiGLU + G=128 INT8 quantizer
+                // directly into d.act so mlp_down skips the separate quantI8_128 pass and BF16 d.act traffic.
+                if (li >= 4 and li + 1 < c.layers) {
+                    const act_i8 = e.i8ActInterScratch(rows);
+                    try e.projectAddQuantFp8(d.att, o_ld, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm);
+                    try e.projectFp8SwigluQ128(&.{ l.mlp_gate, l.mlp_up }, act_i8.q, act_i8.xsc, hidden, rows);
+                    try e.projectAddI8PreQuantized(act_i8.q, act_i8.xsc, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next);
+                } else {
                     try e.projectAddQuantI8(d.att, o_ld, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm);
                     try e.projectI8Quantized(&.{ l.mlp_gate, l.mlp_up }, d.act, hidden, rows, .swiglu, false);
-                } else {
-                    try e.projectAddDecode(d.att, hq, hq, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, true);
-                    try e.projectDecode(hq.xq, hq.xsc, &.{ l.mlp_gate, l.mlp_up }, &.{ d.act, d.act }, hidden, rows, .swiglu);
-                }
-                // Edge layers (0, 1, 51) keep exact BF16 mlp_down; layers 2..3 use per-G=128 W4A8 INT8.
-                // Layers 0..50 fuse post-ffn norm with G=128 int8 quant into dead d.act for next layer's gate_proj; layer 51 emits Q8 for forwardHead.
-                if (prompt) {
+                    // Edge layers (0, 1, 51) keep exact BF16 mlp_down; layers 2..3 use per-G=128 W4A8 INT8.
+                    // Layers 0..50 fuse post-ffn norm with G=128 int8 quant into dead d.act for next layer's gate_proj; layer 51 emits Q8 for forwardHead.
                     if (li >= 2 and li + 1 < c.layers) {
                         try e.projectAddI8Dual(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, li < 4);
                     } else if (li + 1 < c.layers) {
@@ -612,9 +638,16 @@ pub const Engine = struct {
                         try e.projectPrompt(d.act, &.{l.mlp_down}, &.{d.o}, c.intermediate, rows, .bf16);
                         try e.ops.postAddRmsQ8(s, d.o, d.h, l.post_ffn_norm, cfg.post_norm_eps, next, cfg.rms_norm_eps, hq.xq, hq.xsc, rows, hidden);
                     }
-                } else {
-                    try e.projectAddDecode(d.act, hq, hq, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, false);
                 }
+            } else {
+                try e.projectAddDecode(d.att, oq, hq, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, true);
+                const fused_pair = rows <= 20 or rows > 64;
+                if (fused_pair) {
+                    try e.launcher.nvfp4_fp8.goPairQ256(&e.driver, hq.xq, hq.xsc, rows, hidden, .{ l.mlp_gate.partFp8(d.act), l.mlp_up.partFp8(d.act) }, .{ .xq = mq.xq, .xsc = mq.xsc, .ticket = d.pair_ticket }, s.handle);
+                } else {
+                    try e.projectDecode(hq.xq, hq.xsc, &.{ l.mlp_gate, l.mlp_up }, &.{ d.act, d.act }, hidden, rows, .swiglu);
+                }
+                try e.projectAddDecode(d.act, mq, hq, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, fused_pair);
             }
             if (e.taps) |t| if (std.mem.indexOfScalar(u32, t.layers, @intCast(li)) != null) {
                 if (t.takePlan != null and (!prompt or segments.len <= 1)) {
@@ -633,7 +666,7 @@ pub const Engine = struct {
         const s = e.stream;
         const cfg = &e.w.config;
         const hidden = c.hidden;
-        const hq: Scratch.Q8 = if (prompt) d.promptHiddenQ8(e.chunk) else .{ .xq = d.xq, .xsc = d.xsc };
+        const hq = e.hiddenQ8(prompt);
         const head_part = [_]hip.nvfp4_fp8.Part{e.w.head.partFp8(d.logits)};
         if (!prompt or segments.len == 1) {
             const off = rows - heads;
@@ -737,6 +770,17 @@ pub const Engine = struct {
     }
 };
 
+/// Max rows whose 52-CTA fused post-add tail can stay co-resident on the device (1 always safe: no spin-wait).
+fn postQ8Limit(r: *const hip.Runtime, ctx: *const hip.Context, k: *const hip.nvfp4_fp8.Kernels) usize {
+    const mp: i64 = ctx.attribute(.multiprocessor_count) catch return 1;
+    const grid = hip.nvfp4_fp8.post_q8_grid;
+    var b16: c_int = 0;
+    if (r.api.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&b16, k.f16_b256_post_q8_fn.handle, 256, 0) != 0 or mp * b16 < grid) return 1;
+    var b64: c_int = 0;
+    if (r.api.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&b64, k.f64_w128_16w_b256_post_q8_fn.handle, 512, 0) != 0 or mp * b64 < grid) return 16;
+    return hip.nvfp4_fp8.post_q8_max_m;
+}
+
 /// The global KV cache format TF_MG_HIP_KV names (i8_wht when unset).
 fn parseFullCache() !attn.Cache {
     const at = try @import("sys").environment.read(u32, "TF_MG_HIP_KV", 2);
@@ -753,7 +797,7 @@ pub fn cacheAsked(gib: ?f64) !?usize {
     return @intFromFloat(g * (1 << 30));
 }
 
-const GraphKey = struct { rows: u16, groups: u16, verify_w: u8, chunks: [2]u16, supers: [2]u16, taps: bool, prompt: bool, slot: u16 };
+const GraphKey = struct { rows: u16, groups: u16, verify_w: u8, chunks: [2]u16, supers: [2]u16, taps: bool, prompt: bool, slot: u16, fused_qk: bool };
 const Graphs = hip.graph_cache.Cache(GraphKey, void);
 
 fn hasSplice(segments: []const Segment) bool {

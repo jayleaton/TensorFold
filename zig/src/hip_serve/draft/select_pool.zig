@@ -3,11 +3,35 @@ const std = @import("std");
 const hip = @import("hip");
 const lanes = @import("lanes");
 const context = @import("context.zig");
+const frame = @import("frame.zig");
 const select = @import("select.zig");
 const util = @import("util.zig");
 
 const dr = lanes.drafter;
 const Ctx = context.Ctx;
+
+/// Whether this frame's greedy chain selection can run on device inside the drafter graph.
+pub fn canGpuChain(tree_nodes: usize, act: hip.ops.Kind, pred_dev: u64, succ_dev: u64, topk: usize, rank: usize, items: []const dr.Hold) bool {
+    if (tree_nodes > 0 or act != .bf16 or pred_dev == 0 or succ_dev == 0 or topk == 0 or topk > 20 or rank == 0) return false;
+    for (items) |it| if (it.sampling != null) return false;
+    return true;
+}
+
+/// Applies GPU-selected greedy chains from the packed `ChainOutLayout` download into each stream's context.
+pub fn applyGpuChain(bytes: []const u8, items: []const dr.Hold, contexts: []const *Ctx, per: usize) !void {
+    const cl = frame.ChainOutLayout.of(items.len, per);
+    const ids = std.mem.bytesAsSlice(u32, bytes[cl.ids..][0 .. 4 * items.len * per]);
+    const probs = std.mem.bytesAsSlice(f64, bytes[cl.probs..][0 .. 8 * items.len * per]);
+    const status = std.mem.bytesAsSlice(u32, bytes[cl.status..][0 .. 4 * items.len]);
+    for (items, contexts, 0..) |it, ctx, i| {
+        const held_n = @min(it.depth, per);
+        if (held_n > 0 and status[i] != 0) return error.ProposalNonfinite;
+        ctx.held_n = held_n;
+        @memcpy(ctx.held[0..held_n], ids[i * per ..][0..held_n]);
+        @memcpy(ctx.probs[0..held_n], probs[i * per ..][0..held_n]);
+        ctx.greedy = true;
+    }
+}
 
 pub const Job = struct {
     act: hip.ops.Kind,

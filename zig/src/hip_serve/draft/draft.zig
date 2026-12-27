@@ -249,11 +249,11 @@ pub const Draft = struct {
         try frame.absorb(o, d.net(), &.{.{ .taps = fake, .tap_rows = 1, .start = 0, .rows = null, .n = absorbs.limit(d.frame_streams, d.c.block), .put = 0, .ring = fake }}, fake);
         const most = arena.peak;
         arena.reset();
-        _ = try frame.forward(o, d.net(), d.layout, fake, d.frame_streams, d.c.block, false);
+        _ = try frame.forwardChain(o, d.net(), d.layout, fake, d.frame_streams, d.c.block, false, true);
         var peak = @max(most, arena.peak);
         if (d.shortlist_on) {
             arena.reset();
-            _ = try frame.forward(o, d.net(), d.layout, fake, d.frame_streams, d.c.block, true);
+            _ = try frame.forwardChain(o, d.net(), d.layout, fake, d.frame_streams, d.c.block, true, true);
             peak = @max(peak, arena.peak);
         }
         return peak;
@@ -381,17 +381,16 @@ pub const Draft = struct {
         d.queued = true;
         const narrow = d.isNarrow(contexts);
         if (narrow) d.times.narrow_frames += 1 else d.times.wide_frames += 1;
+        const chain_gpu = select_pool.canGpuChain(d.tree_nodes, d.t.act, d.w.predecessor_dev, d.w.successor_dev, c.topk, c.rank, items);
         const out = try frame.dispatch(&d.graphs, d.t.graphs, &d.queued, .{
-            .stream = d.t.stream,
-            .arena = &d.arena,
-            .ops = d.t.ops(&d.arena),
-            .net = d.net(),
-            .layout = l,
-            .dev = d.scalars_dev.base(),
-            .streams = items.len,
-            .block = block,
-            .narrow = narrow,
+            .stream = d.t.stream, .arena = &d.arena, .ops = d.t.ops(&d.arena), .net = d.net(), .layout = l,
+            .dev = d.scalars_dev.base(), .streams = items.len, .block = block, .narrow = narrow, .chain_gpu = chain_gpu,
         });
+        if (out.chain_bytes > 0 and l.top_ids + out.chain_bytes <= st.len) {
+            try d.fetch(l.top_ids, out.chain_dev, out.chain_bytes);
+            try d.syncClear();
+            return select_pool.applyGpuChain(st[l.top_ids..][0..out.chain_bytes], items, contexts, block - 1);
+        }
         const rows = items.len * (block - 1);
         const ol = frame.OutLayout.of(rows, c.topk, c.rank);
         const packed_fetch = out.packed_bytes == ol.total and l.top_ids + ol.total <= st.len;

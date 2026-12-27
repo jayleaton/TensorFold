@@ -7,6 +7,8 @@ const Error = t.Error;
 const Tensor = t.Tensor;
 
 pub const head = launches.head;
+pub const chunk = launches.chunk;
+pub const chunks = launches.chunks;
 pub const most_rows = launches.most_rows;
 pub const batch_max = launches.batch_max;
 pub const Segment = launches.Segment;
@@ -113,4 +115,26 @@ pub fn attention(o: Ops, q: u64, kb: u64, vb: Tensor, mask: ?u64, segments: u64,
 pub fn attentionQ8(o: Ops, q: u64, kb: u64, vb: Tensor, mask: ?u64, segments: u64, at: Attention, p: Partials, q_out: u64, sc_out: u64) Error!void {
     if (vb.kind != .bf16 or !at.check(mask != null)) return error.BadShape;
     try launches.attentionQ8(o.l, q, kb, vb.ptr, mask orelse 0, segments, at, p, q_out, sc_out, o.stream);
+}
+
+/// In-graph DFlash2 greedy chain selector over BF16 codebooks (`topk <= 20`).
+pub fn chainProbs(
+    o: Ops,
+    frame_ids: u64,
+    top_ids: u64,
+    top_vals: u64,
+    hp: u64,
+    pred_book: u64,
+    succ_book: u64,
+    streams: usize,
+    block_rows: usize,
+    per: usize,
+    topk: usize,
+    rank: usize,
+    vocab: usize,
+    out_ids: u64,
+    out_probs: u64,
+    status: u64,
+) Error!void {
+    try launches.chainProbs(o.l, frame_ids, top_ids, top_vals, hp, pred_book, succ_book, streams, block_rows, per, topk, rank, vocab, out_ids, out_probs, status, o.stream);
 }
