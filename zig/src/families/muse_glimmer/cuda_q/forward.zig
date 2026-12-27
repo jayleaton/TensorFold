@@ -479,24 +479,40 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
 
         // Attention gate + o_proj (per-head 128-col two-term W4A4 FSK on layers > 0; L0 stays W4A16)
         const use_o_head2 = li > 0 and (k.attn4 == .qg or k.attn4 == .qkvg_head2) and k.w4a4 != null and l.o == .nvfp4 and kern.W4a4.eligibleHead2(l.o.nvfp4);
+        const two = if (k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
+        var o_fsk: ?kern.W4a4.FskPending = null;
         if (use_o_head2) {
             const o_in = if (ag == null) x.att else x.y;
             const o_gate: u64 = if (ag == null) at[3] else 0;
-            try k.w4a4.?.oHead2Sk(s, o_in, o_gate, ld[3], l.o.nvfp4, x.q4_codes, x.q4_scales, x.xs, x.o, x.q4_sk, rows);
+            o_fsk = try k.w4a4.?.oHead2SkDefer(s, o_in, o_gate, ld[3], l.o.nvfp4, x.q4_codes, x.q4_scales, x.xs, x.o, x.q4_sk, rows, two != null);
         } else {
             if (ag == null) try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
             try p.attnProject(l.o, false, x.y, x.o, rows);
         }
         // TF_MG_MLP4=two: post-attention norm, add and pre-FFN norm hand gate|up its two-term rows in one launch
-        const two = if (k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
         if (two != null) {
-            try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_attn_norm, cfg.post_norm_eps, x.h, l.pre_ffn_norm, x.h, null, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
+            if (o_fsk) |fp| {
+                try k.w4a4.?.rmsAddRmsQuant2Fsk(s, x.o, fp, l.post_attn_norm, cfg.post_norm_eps, x.h, l.pre_ffn_norm, x.h, null, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
+            } else try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_attn_norm, cfg.post_norm_eps, x.h, l.pre_ffn_norm, x.h, null, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
         } else {
             // (rms(o) -> r, then addRmsH(r, h) -> h, x, in one launch with the same bits)
             try k.norms.rmsAddRmsH(s, x.o, l.post_attn_norm, cfg.post_norm_eps, x.h, l.pre_ffn_norm, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
         }
 
         // SwiGLU MLP + post-FFN centered RMSNorm (eps=1e-8) (2-way fused on NVFP4 decode; W4A4 as trained on prompts)
+        const next_norm = if (li + 1 < w.layers.len) w.layers[li + 1].input_norm else w.final_norm_scaled;
+        const next_qkvg = if (li + 2 < w.layers.len and k.attn4 == .qkvg_head2 and k.w4a4 != null) blk: {
+            const nl = w.layers[li + 1];
+            break :blk nl.qkvg != null and nl.qkvg.? == .nvfp4 and kern.W4a4.eligible2(nl.qkvg.?.nvfp4);
+        } else false;
+        const next_qg = if (!next_qkvg and li + 1 < w.layers.len and (k.attn4 == .qg or k.attn4 == .qkvg_head2) and k.w4a4 != null) blk: {
+            const nl = w.layers[li + 1];
+            break :blk nl.qg != null and nl.kv != null and nl.qg.? == .nvfp4 and kern.W4a4.eligible2(nl.qg.?.nvfp4);
+        } else false;
+        const next_head_q2 = li + 1 == w.layers.len and heads == rows and head0 == 0 and (!prompt or chains.len == 1) and
+            k.mlp4 == .two and k.w4a4 != null and w.head == .nvfp4 and kern.W4a4.eligible2(w.head.nvfp4);
+        const fuse_next = next_qkvg or next_qg or next_head_q2;
+        var down_fsk: ?kern.W4a4.FskPending = null;
         const w4a4 = if (mlp4) mlpW4a4(l) else null;
         if (two) |gu| {
             // Fused gate|up + SwiGLU + two-term NVFP4 quant (g = 4 / down.act) into x.y -> down FSK.
@@ -507,7 +523,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
                 const codes_out = x.y;
                 const sf_out = x.y + std.mem.alignForward(usize, pad_rows * m.w.inter, 256);
                 try k.w4a4.?.gateUp2RowsQ2(s, gu[0], gu[1], x.q4_codes, x.q4_scales, x.q4_inv, g_out, codes_out, sf_out, rows);
-                try k.w4a4.?.rows2PreSk(s, down, codes_out, sf_out, 0, down.scale / g_out, x.o, x.q4_sk, rows);
+                down_fsk = try k.w4a4.?.rows2PreSkDefer(s, down, codes_out, sf_out, 0, down.scale / g_out, x.o, x.q4_sk, rows, fuse_next);
             } else if ((prompt or rows > 16) and k.down4 == .two and l.mlp_down == .nvfp4 and kern.W4a4.eligible2(l.mlp_down.nvfp4)) {
                 try k.w4a4.?.gateUp2RowsAmax(m.d, s, gu[0], gu[1], x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, rows);
                 try k.w4a4.?.rows2AmaxSk(s, l.mlp_down.nvfp4, x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, x.o, x.q4_sk, rows);
@@ -527,19 +543,11 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             }
         } else try p.mlpW4a16(l, mg, mu, rows);
         // Post-FFN norm, residual add, and next input (or final) norm; fuse next two-term attention quant when active.
-        const next_norm = if (li + 1 < w.layers.len) w.layers[li + 1].input_norm else w.final_norm_scaled;
-        const next_qkvg = if (li + 2 < w.layers.len and k.attn4 == .qkvg_head2 and k.w4a4 != null) blk: {
-            const nl = w.layers[li + 1];
-            break :blk nl.qkvg != null and nl.qkvg.? == .nvfp4 and kern.W4a4.eligible2(nl.qkvg.?.nvfp4);
-        } else false;
-        const next_qg = if (!next_qkvg and li + 1 < w.layers.len and (k.attn4 == .qg or k.attn4 == .qkvg_head2) and k.w4a4 != null) blk: {
-            const nl = w.layers[li + 1];
-            break :blk nl.qg != null and nl.kv != null and nl.qg.? == .nvfp4 and kern.W4a4.eligible2(nl.qg.?.nvfp4);
-        } else false;
-        const next_head_q2 = li + 1 == w.layers.len and heads == rows and head0 == 0 and (!prompt or chains.len == 1) and
-            k.mlp4 == .two and k.w4a4 != null and w.head == .nvfp4 and kern.W4a4.eligible2(w.head.nvfp4);
-        if (next_qkvg or next_qg or next_head_q2) {
-            try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.h, if (next_qkvg or next_head_q2) null else x.x, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
+        if (fuse_next) {
+            const next_y: ?u64 = if (next_qkvg or next_head_q2) null else x.x;
+            if (down_fsk) |fp| {
+                try k.w4a4.?.rmsAddRmsQuant2Fsk(s, x.o, fp, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.h, next_y, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
+            } else try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.h, next_y, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
             pre_q2 = true;
         } else {
             try k.norms.rmsAddRmsH(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.x, null, rows, c.hidden, cfg.rms_norm_eps);

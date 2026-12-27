@@ -57,7 +57,7 @@ pub const W4a4 = struct {
     gemm2_d64_fsk_cl: Function, gemm2_fsk: Function, fixup_fsk: Function,
     gemm2_argmax_sc: Function, gemm2_argmax_sc_d64: Function, gemm2_argmax_sc_d64_cl: Function,
     gemm2_argmax_sc_d96: Function, gemm2_argmax_sc_p2_cl: Function, argmax_merge: Function,
-    add_rms_quant2: Function, rms_add_rms_quant2: Function,
+    add_rms_quant2: Function, rms_add_rms_quant2: Function, rms_add_rms_quant2_fsk: Function,
 
     /// Activation scales: the package's static input_scale, or the QAT recipe's per-token 2688 / row amax.
     pub const Scales = enum { static, token };
@@ -193,6 +193,7 @@ pub const W4a4 = struct {
             .gemm2_argmax_sc_p2_cl = try mod.function("tf_mg4_gemm2_argmax_sc_p2_cl"),
             .argmax_merge = try mod.function("tf_mg4_argmax_merge"),
             .add_rms_quant2 = try mod.function("tf_mg4_add_rms_quant2"), .rms_add_rms_quant2 = try mod.function("tf_mg4_rms_add_rms_quant2"),
+            .rms_add_rms_quant2_fsk = try mod.function("tf_mg4_rms_add_rms_quant2_fsk"),
         };
         for ([_]struct { Function, u32 }{
             .{ q.gemm, smem }, .{ q.gemm_narrow, smem_narrow }, .{ q.gemm_swiglu, smem },
@@ -254,7 +255,12 @@ pub const W4a4 = struct {
 
     /// Per-head 128-col two-term W4A4 o_proj with Fixed-Zone Split-K (z_col=6144, splits=8) when `partials != 0`.
     pub fn oHead2Sk(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: usize, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv_head: u64, out: u64, partials: u64, rows: usize) !void {
-        return head2.oHead2Sk(q, s, att, gate, gate_ld, w, codes, sf, inv_head, out, partials, rows);
+        _ = try head2.oHead2SkDefer(q, s, att, gate, gate_ld, w, codes, sf, inv_head, out, partials, rows, false);
+    }
+
+    /// oHead2Sk that skips fixup_fsk when `defer_fixup` holds (rows <= 256) and returns the pending FSK slice.
+    pub fn oHead2SkDefer(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: usize, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv_head: u64, out: u64, partials: u64, rows: usize, defer_fixup: bool) !?FskPending {
+        return head2.oHead2SkDefer(q, s, att, gate, gate_ld, w, codes, sf, inv_head, out, partials, rows, defer_fixup);
     }
 
     /// x [rows, k] bf16 to two-term per-token rows (hi + lo on one g) in gemm2's tiles; codes, sf: rows to 128 x k.
@@ -266,15 +272,16 @@ pub const W4a4 = struct {
         for ([_]u64{ codes, sf, inv }) |v| a.add(v);
         try goDep(q.quant_row2, s, .{ rows, 1, 1 }, 256, 0, &a, rows <= 256);
     }
-    /// Fixed-Zone Split-K plan: cols [0, z_col) full K, cols [z_col, N) split K (`splits` chunks); bit-exact across M.
+    /// Fixed-Zone Split-K plan and deferred fixup state for fusion into rms_add_rms_quant2_fsk.
     pub const FskPlan = struct { z_col: usize, splits: usize };
+    pub const FskPending = struct { partials: u64, inv: u64, alpha: f32, z_col: usize, splits: usize };
     pub fn fskPlan(w: cuda.qmmf.Weight, rows: usize) ?FskPlan {
         if (w.n == 6656 and w.k == 19968) return .{ .z_col = 6144, .splits = 6 };
         if (w.n == 1664 and w.k == 6656 and rows <= 16) return .{ .z_col = 0, .splits = 2 };
         return null;
     }
 
-    fn rows2PreFskChunk(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, partials: u64, rows: usize, pl: FskPlan) !void {
+    fn rows2PreFskChunk(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, partials: u64, rows: usize, pl: FskPlan, defer_fixup: bool) !void {
         const use_cl64 = rows > 64 and rows <= 128;
         const bm_t: usize = if (rows <= 16) 16 else if (rows <= 128) 64 else bm;
         const bn_t: usize = if (rows <= 64) 64 else 128;
@@ -291,6 +298,7 @@ pub const W4a4 = struct {
         if (use_cl64) {
             try goCl2(f, s, 2 * (c0 + c1 * pl.splits), thr, sm, &a, true);
         } else try goDep(f, s, .{ rows_t * (c0 + c1 * pl.splits), 1, 1 }, thr, sm, &a, true);
+        if (defer_fixup) return;
         const split_w = w.n - pl.z_col;
         var fa: Args = .{};
         for ([_]u64{ partials, inv }) |v| fa.add(v);
@@ -301,16 +309,26 @@ pub const W4a4 = struct {
 
     /// Two-term GEMM on quantized rows, using Fixed-Zone Split-K when `partials != 0` and shape has a plan.
     pub fn rows2PreSk(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, partials: u64, rows: usize) !void {
+        _ = try q.rows2PreSkDefer(s, w, codes, sf, inv, alpha, out, partials, rows, false);
+    }
+
+    /// rows2PreSk that skips fixup_fsk when `defer_fixup` holds (rows <= 256) and returns the pending FSK slice.
+    pub fn rows2PreSkDefer(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, partials: u64, rows: usize, defer_fixup: bool) !?FskPending {
         if (partials != 0) if (fskPlan(w, rows)) |pl| {
+            if (defer_fixup and rows <= 256) {
+                try q.rows2PreFskChunk(s, w, codes, sf, inv, alpha, out, partials, rows, pl, true);
+                return .{ .partials = partials, .inv = inv, .alpha = alpha, .z_col = pl.z_col, .splits = pl.splits };
+            }
             var r0: usize = 0;
             while (r0 < rows) : (r0 += 256) {
                 const n = @min(256, rows - r0);
                 const inv_r: u64 = if (inv != 0) inv + r0 * 4 else 0;
-                try q.rows2PreFskChunk(s, w, codes + r0 * w.k, sf + r0 * (w.k / 8), inv_r, alpha, out + r0 * w.n * 2, partials, n, pl);
+                try q.rows2PreFskChunk(s, w, codes + r0 * w.k, sf + r0 * (w.k / 8), inv_r, alpha, out + r0 * w.n * 2, partials, n, pl, false);
             }
-            return;
+            return null;
         };
         try q.rows2Pre(s, w, codes, sf, inv, alpha, out, rows);
+        return null;
     }
 
     pub fn rows2Sk(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, out: u64, partials: u64, rows: usize) !void {
@@ -473,8 +491,7 @@ pub const W4a4 = struct {
         if (rows == 0) return;
         var a: Args = .{};
         for ([_]u64{ x, r, w, h, y orelse 0 }) |v| a.add(v);
-        a.add(int(width));
-        a.add(eps);
+        a.add(int(width)); a.add(eps);
         for ([_]u64{ codes, sf, inv }) |v| a.add(v);
         try goDep(q.add_rms_quant2, s, .{ rows, 1, 1 }, 256, @intCast(width * 2), &a, true);
     }
@@ -491,35 +508,38 @@ pub const W4a4 = struct {
         try goDep(q.rms_add_rms_quant2, s, .{ rows, 1, 1 }, 256, @intCast(width * 2), &a, true);
     }
 
-    /// x [rows, k] bf16 to NVFP4 codes and e4m3 scales in the GEMMs' 128-row tiles, and (token) fp32 inv [rows].
+    /// Fused fixup_fsk + rmsAddRmsQuant2 (NT=512, bit-exact) consuming deferred FSK partials on cols [z_col, width).
+    pub fn rmsAddRmsQuant2Fsk(q: *const W4a4, s: Stream, o: u64, fsk: FskPending, wb: u64, eps_b: f32, r: u64, w: u64, h: u64, y: ?u64, rows: usize, width: usize, eps: f32, codes: u64, sf: u64, inv: u64) !void {
+        if (width % 64 != 0 or width > 8192) return error.RowShape;
+        if (rows == 0) return;
+        var a: Args = .{};
+        a.add(o); a.add(fsk.partials); a.add(fsk.inv); a.add(fsk.alpha); a.add(int(fsk.z_col)); a.add(int(fsk.splits));
+        a.add(wb); a.add(eps_b);
+        for ([_]u64{ r, w, h, y orelse 0 }) |v| a.add(v);
+        a.add(int(width)); a.add(eps);
+        for ([_]u64{ codes, sf, inv }) |v| a.add(v);
+        try goDep(q.rms_add_rms_quant2_fsk, s, .{ rows, 1, 1 }, 512, @intCast(width * 2), &a, true);
+    }
+
     fn quantize(q: *const W4a4, s: Stream, scales: Scales, x: u64, rows: usize, k: usize, act: f32, codes: u64, sf: u64, inv: u64) !void {
         return q.quantizeDep(s, scales, x, rows, k, act, codes, sf, inv, false);
     }
 
     fn quantizeDep(q: *const W4a4, s: Stream, scales: Scales, x: u64, rows: usize, k: usize, act: f32, codes: u64, sf: u64, inv: u64, pdl: bool) !void {
         var a: Args = .{};
-        a.add(x);
-        a.add(int(k));
+        a.add(x); a.add(int(k));
         switch (scales) {
             .static => {
-                a.add(int(rows));
-                a.add(int(k));
-                a.add(1.0 / act);
-                a.add(codes);
-                a.add(sf);
+                a.add(int(rows)); a.add(int(k)); a.add(1.0 / act); a.add(codes); a.add(sf);
                 try goDep(q.quant, s, .{ (rows * (k / 16) + 127) / 128, 1, 1 }, 128, 0, &a, pdl);
             },
             .token => {
-                a.add(int(k));
-                a.add(codes);
-                a.add(sf);
-                a.add(inv);
+                a.add(int(k)); a.add(codes); a.add(sf); a.add(inv);
                 try go(q.quant_row, s, .{ rows, 1, 1 }, 256, 0, &a);
             },
         }
     }
 
-    /// One GEMM launch over row tiles x column tiles of `cols` outputs (SwiGLU: gate and up features each).
     fn product(s: Stream, f: Function, shared_bytes: u32, cols: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize) !void {
         return productTile(s, f, bm, threads, shared_bytes, cols, band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, false);
     }
@@ -532,16 +552,11 @@ pub const W4a4 = struct {
         return productTile(s, f, bm, block_threads, shared_bytes, cols, grp_band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, pdl);
     }
 
-    /// One launch over `bm_t`-row tiles x `cols`-output tiles, `grp_band` row tiles a raster band.
     fn productTile(s: Stream, f: Function, bm_t: usize, block_threads: usize, shared_bytes: u32, cols: usize, grp_band: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
         const rows_t = (rows + bm_t - 1) / bm_t;
         var a: Args = .{};
         for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
-        a.add(alpha);
-        a.add(if (w2) |u| u.codes else 0);
-        a.add(if (w2) |u| u.scales else 0);
-        a.add(alpha2);
-        a.add(out);
+        a.add(alpha); a.add(if (w2) |u| u.codes else 0); a.add(if (w2) |u| u.scales else 0); a.add(alpha2); a.add(out);
         for ([_]usize{ rows, w.n, w.k, @min(rows_t, grp_band) }) |v| a.add(int(v));
         try goDep(f, s, .{ rows_t * ((w.n + cols - 1) / cols), 1, 1 }, block_threads, shared_bytes, &a, pdl);
     }

@@ -15,7 +15,12 @@ pub fn oHead2(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: usize, w:
 
 /// Per-head 128-col two-term W4A4 o_proj with Fixed-Zone Split-K (z_col=6144, splits=8) when `partials != 0`.
 pub fn oHead2Sk(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: usize, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv_head: u64, out: u64, partials: u64, rows: usize) !void {
-    if (rows == 0) return;
+    _ = try oHead2SkDefer(q, s, att, gate, gate_ld, w, codes, sf, inv_head, out, partials, rows, false);
+}
+
+/// oHead2Sk that skips fixup_fsk when `defer_fixup` holds (rows <= 256) and returns the pending FSK slice.
+pub fn oHead2SkDefer(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: usize, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv_head: u64, out: u64, partials: u64, rows: usize, defer_fixup: bool) !?W4a4.FskPending {
+    if (rows == 0) return null;
     const pdl = rows <= 256;
     var qa: Args = .{};
     qa.add(att); qa.add(gate); qa.add(int(gate_ld)); qa.add(int(w.k));
@@ -27,6 +32,7 @@ pub fn oHead2Sk(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: usize, 
         const splits: usize = 8;
         const split_w = w.n - z_col;
         const n_heads = w.k / 128;
+        const defer_now = defer_fixup and rows <= 256;
         var r0: usize = 0;
         while (r0 < rows) : (r0 += 256) {
             const n = @min(256, rows - r0);
@@ -49,12 +55,13 @@ pub fn oHead2Sk(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: usize, 
             const c0 = z_col / bn_t;
             const c1 = (w.n - z_col + bn_t - 1) / bn_t;
             try w4a4.goDep(f, s, .{ rows_t * (c0 + c1 * splits), 1, 1 }, thr, sm, &ga, true);
+            if (defer_now) return .{ .partials = partials, .inv = 0, .alpha = w.scale, .z_col = z_col, .splits = splits };
             var fa: Args = .{};
             fa.add(partials); fa.add(@as(u64, 0)); fa.add(w.scale); fa.add(o_ptr);
             for ([_]usize{ n, w.n, z_col, splits }) |v| fa.add(int(v));
             try w4a4.goDep(q.fixup_fsk, s, .{ (n * (split_w / 2) + 255) / 256, 1, 1 }, 256, 0, &fa, true);
         }
-        return;
+        return null;
     }
     const use_n192 = rows > 64 and rows <= 128;
     const bm_t: usize = if (use_n192) 128 else 64;
@@ -68,4 +75,5 @@ pub fn oHead2Sk(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: usize, 
     const f = if (rows <= 64) q.gemm2_head128_s3 else if (use_n192) q.gemm2_head128_n192 else q.gemm2_head128_s4;
     const sm = if (rows <= 64) W4a4.smem2_h64s3 else if (use_n192) W4a4.smem2_h128n192 else W4a4.smem2_h64s4;
     try w4a4.goDep(f, s, .{ rows_t * ((w.n + bn_t - 1) / bn_t), 1, 1 }, W4a4.threads, sm, &ga, pdl);
+    return null;
 }

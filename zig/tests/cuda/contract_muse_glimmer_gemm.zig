@@ -445,7 +445,7 @@ pub const Set = struct {
     quants: [6]quant.Quant = undefined,
     gemms: [2 * meta.count]Gemm = undefined,
     norms: ?cuda.norms.Norms = null,
-    fuses: [7]fuse.Fuse = undefined,
+    fuses: [10]fuse.Fuse = undefined,
     used: bool = false,
 
     pub fn add(self: *Set, gpu: tc.Gpu, s: cuda.Stream, kernels: *std.ArrayList(g.Kernel)) !void {
@@ -466,10 +466,17 @@ pub const Set = struct {
             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .base_f = b, .pack = &self.pack.?, .kind = kind, .control = i % 2 == 1 };
         }
         self.norms = try cuda.norms.Norms.load(gpu.d);
-        const plants = [7]struct { fuse.Kind, fuse.Plant, bool }{ .{ .stored, .none, false }, .{ .served, .none, false }, .{ .served, .narrow, false }, .{ .stored, .short, false }, .{ .stored, .none, true }, .{ .served, .none, true }, .{ .served, .narrow, true } };
+        const plants = [10]struct { fuse.Kind, fuse.Plant, bool, bool }{
+            .{ .stored, .none, false, false }, .{ .served, .none, false, false }, .{ .served, .narrow, false, false },
+            .{ .stored, .short, false, false }, .{ .stored, .none, true, false }, .{ .served, .none, true, false },
+            .{ .served, .narrow, true, false }, .{ .stored, .none, true, true }, .{ .served, .none, true, true },
+            .{ .served, .narrow, true, true },
+        };
+        const fixup = try m.function("tf_mg4_fixup_fsk");
         for (&self.fuses, plants) |*x, p| {
-            const f = try m.function(if (p[2]) "tf_mg4_rms_add_rms_quant2" else "tf_mg4_add_rms_quant2");
-            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .quant2 = try m.function("tf_mg4_quant_row2"), .norms = &self.norms.?, .kind = p[0], .plant = p[1], .pre = p[2] };
+            const sym = if (p[3]) "tf_mg4_rms_add_rms_quant2_fsk" else if (p[2]) "tf_mg4_rms_add_rms_quant2" else "tf_mg4_add_rms_quant2";
+            const f = try m.function(sym);
+            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .quant2 = try m.function("tf_mg4_quant_row2"), .fixup = if (p[3]) fixup else null, .norms = &self.norms.?, .kind = p[0], .plant = p[1], .pre = p[2], .fsk = p[3] };
         }
         self.used = true;
         for (&self.quants) |*q| try kernels.append(gpu.gpa, q.kernel());

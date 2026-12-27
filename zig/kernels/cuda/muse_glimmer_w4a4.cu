@@ -172,6 +172,18 @@ extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT, 6)
     tf_mg4::add_rms_quant2<true>(o, wb, eps_b, r, w, h, y, width, eps, codes, scales, inv);
 }
 
+// Fused FSK fixup (cols [z_col, width)) + tf_mg4_rms_add_rms_quant2 in one launch; bit-exact across M.
+extern "C" __global__ void __launch_bounds__(512, 3)
+    tf_mg4_rms_add_rms_quant2_fsk(const __nv_bfloat16* __restrict__ o, const float* __restrict__ partials,
+                                  const float* __restrict__ fsk_inv, float fsk_alpha, int z_col, int splits,
+                                  const float* __restrict__ wb, float eps_b, const __nv_bfloat16* __restrict__ r,
+                                  const float* __restrict__ w, __nv_bfloat16* __restrict__ h,
+                                  __nv_bfloat16* __restrict__ y, int width, float eps, uint8_t* __restrict__ codes,
+                                  uint8_t* __restrict__ scales, float* __restrict__ inv) {
+    tf_mg4::add_rms_quant2_fsk(o, partials, fsk_inv, fsk_alpha, z_col, splits, wb, eps_b, r, w, h, y, width, eps, codes,
+                               scales, inv);
+}
+
 #define TF_MG4_ARGS                                                                                                   \
     const uint8_t *__restrict__ codes, const uint8_t *__restrict__ xs, const float *__restrict__ inv,                \
         const uint32_t *__restrict__ w, const uint8_t *__restrict__ ws, float alpha, const uint32_t *__restrict__ w2, \
