@@ -71,12 +71,12 @@ pub const records = [_]Record{
         .{ .vgprs = 0, .served = false },
         .{ .vgprs = 0, .served = false },
         .{ .vgprs = 0, .served = false },
-        .{ .vgprs = 135, .sgprs = 44, .lds = 8240, .private = 0, .bound = 128, .wave = 32 },
+        .{ .vgprs = 140, .sgprs = 44, .lds = 8240, .private = 0, .bound = 128, .wave = 32 },
     } },
     .{ .launch = .{ .name = "Muse Glimmer tf_mg_nv4_tail_r32", .symbol = "tf_mg_nv4_tail_r32", .image = "muse_glimmer", .threads = 256 }, .usage = .{
         .{ .vgprs = 0, .served = false },
         .{ .vgprs = 0, .served = false },
         .{ .vgprs = 0, .served = false },
-        .{ .vgprs = 148, .sgprs = 42, .lds = 16464, .private = 0, .bound = 256, .wave = 32 },
+        .{ .vgprs = 146, .sgprs = 42, .lds = 16464, .private = 0, .bound = 256, .wave = 32 },
     } },
 };

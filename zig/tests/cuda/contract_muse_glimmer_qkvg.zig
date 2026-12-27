@@ -380,17 +380,7 @@ pub const QkvgSliding = struct {
     }
 };
 
-const AttnSegsI8 = extern struct {
-    kc: [8]u64,
-    vc: [8]u64,
-    ks: [8]u64,
-    vs: [8]u64,
-    meta: [8]u64,
-    pt: [8]u64,
-    ps: i64,
-    row0: [8]c_int,
-    n: c_int,
-};
+const AttnSegsI8 = @import("contract_muse_glimmer_kv8_ref.zig").AttnSegsI8;
 const QkW = extern struct { q: u64, k: u64, bf16: i32 };
 
 /// Bit-exact contract for `tf_mg4_gemm2_qkvg_full` vs unfused `tf_mg4_gemm2` + `tf_mg_qk_kv_fp8_wht`.

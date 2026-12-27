@@ -83,23 +83,22 @@ __device__ __forceinline__ u32x4 dq8_bf16(unsigned v, float s) {
 }
 
 // The FP8 arm's 8 e4m3, rounded to nearest even.
-template <bool REC>
 __device__ __forceinline__ u32x2 dq8_fp8(unsigned v, float s) {
     float e[4], o[4];
     codes8(v, s, e, o);
-    unsigned lo, hi;
-    if constexpr (REC) {
-        lo = __builtin_amdgcn_cvt_pk_fp8_f32(e[0], e[1], 0, false);
-        lo = __builtin_amdgcn_cvt_pk_fp8_f32(e[2], e[3], lo, true);
-        hi = __builtin_amdgcn_cvt_pk_fp8_f32(o[0], o[1], 0, false);
-        hi = __builtin_amdgcn_cvt_pk_fp8_f32(o[2], o[3], hi, true);
-    } else {
-        lo = __builtin_amdgcn_cvt_pk_fp8_f32(e[0], o[0], 0, false);
-        lo = __builtin_amdgcn_cvt_pk_fp8_f32(e[1], o[1], lo, true);
-        hi = __builtin_amdgcn_cvt_pk_fp8_f32(e[2], o[2], 0, false);
-        hi = __builtin_amdgcn_cvt_pk_fp8_f32(e[3], o[3], hi, true);
-    }
+    unsigned lo = __builtin_amdgcn_cvt_pk_fp8_f32(e[0], o[0], 0, false);
+    lo = __builtin_amdgcn_cvt_pk_fp8_f32(e[1], o[1], lo, true);
+    unsigned hi = __builtin_amdgcn_cvt_pk_fp8_f32(e[2], o[2], 0, false);
+    hi = __builtin_amdgcn_cvt_pk_fp8_f32(e[3], o[3], hi, true);
     return u32x2{lo, hi};
+}
+
+// Re-interleaves a decode-record word [k4:k0, k5:k1, k6:k2, k7:k3] back to checkpoint order [k1:k0..k7:k6].
+__device__ __forceinline__ unsigned rec_reinterleave(unsigned w) {
+    const unsigned t2 = ((w >> 4) ^ w) & 0x00f000f0u;
+    w ^= t2 | (t2 << 4);
+    const unsigned t1 = ((w >> 8) ^ w) & 0x0000ff00u;
+    return w ^ t1 ^ (t1 << 8);
 }
 
 // Exact dq8_fp8 with zero dead v_mov_b16 instructions via inline v_cvt_pk_fp8_f32 pair (gfx12).
@@ -523,7 +522,8 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
     };
     auto stash_w = [&](int buf, int idx, unsigned word, float sc) {
         if constexpr (F8) {
-            ws[buf][idx] = dq8_fp8<REC>(word, sc);
+            if constexpr (REC) word = rec_reinterleave(word);
+            ws[buf][idx] = dq8_fp8(word, sc);
         } else {
             ws[buf][idx] = dq8_bf16<REC>(word, sc);
         }
