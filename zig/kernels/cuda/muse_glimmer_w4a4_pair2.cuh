@@ -275,8 +275,8 @@ __device__ __forceinline__ uint32_t block4f_lut(float (&f)[16], float g, uint2& 
         const float deq = s_deq[sf8 & 127u];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const float2 d0 = cvt_f32x2_e2m1x2((c[0] >> (8 * j)) & 0xffu);
-            const float2 d1 = cvt_f32x2_e2m1x2((c[1] >> (8 * j)) & 0xffu);
+            const float2 d0 = cvt_e2m1x2_f32((c[0] >> (8 * j)) & 0xffu);
+            const float2 d1 = cvt_e2m1x2_f32((c[1] >> (8 * j)) & 0xffu);
             f[2 * j] = __fsub_rn(f[2 * j], __fmul_rn(d0.x, deq));
             f[2 * j + 1] = __fsub_rn(f[2 * j + 1], __fmul_rn(d0.y, deq));
             f[8 + 2 * j] = __fsub_rn(f[8 + 2 * j], __fmul_rn(d1.x, deq));
