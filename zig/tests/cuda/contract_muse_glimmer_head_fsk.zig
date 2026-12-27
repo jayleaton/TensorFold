@@ -150,7 +150,7 @@ pub const HeadFskCase = struct {
         const bn = headBn(self.kind);
         return .{
             .spec = .{
-                .name = names[@intFromEnum(self.kind)][@intFromBool(self.control)],
+                .name = names[@backingInt(self.kind)][@intFromBool(self.control)],
                 .accum = .f32,
                 .depth = stepDepthHead,
                 .ops = 2,

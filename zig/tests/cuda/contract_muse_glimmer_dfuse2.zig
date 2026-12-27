@@ -9,9 +9,15 @@ const quant = @import("contract_muse_glimmer_quant.zig");
 const c = core.contract.spec;
 const g = core.contract.gates;
 
-fn noSums(_: c.Shape) usize { return 0; }
-fn int(v: usize) c_int { return @intCast(v); }
-fn ceil(n: usize, d: usize) u32 { return @intCast((n + d - 1) / d); }
+fn noSums(_: c.Shape) usize {
+    return 0;
+}
+fn int(v: usize) c_int {
+    return @intCast(v);
+}
+fn ceil(n: usize, d: usize) u32 {
+    return @intCast((n + d - 1) / d);
+}
 
 fn fillBf16(rng: std.Random, buf: []u16, scale: f32) void {
     for (buf) |*x| x.* = c.toBf16(rng.floatNorm(f32) * scale);
@@ -62,10 +68,25 @@ pub const DraftFuse2Case = struct {
     shape: c.Shape = undefined,
     eps: f32 = 1e-5,
     r_init: []u16 = &.{},
-    dev_r: u64 = 0, dev_y: u64 = 0, dev_d: u64 = 0, dev_base: u64 = 0, dev_ws: u64 = 0, dev_wh: u64 = 0,
-    dev_extra: u64 = 0, dev_codes: u64 = 0, dev_sf: u64 = 0, dev_inv: u64 = 0,
-    dev_ref_r: u64 = 0, dev_ref_yc: u64 = 0, dev_ref_x: u64 = 0, dev_ref_yh: u64 = 0,
-    dev_ref_extra: u64 = 0, dev_ref_head: u64 = 0, dev_ref_c: u64 = 0, dev_ref_s: u64 = 0, dev_ref_i: u64 = 0,
+    dev_r: u64 = 0,
+    dev_y: u64 = 0,
+    dev_d: u64 = 0,
+    dev_base: u64 = 0,
+    dev_ws: u64 = 0,
+    dev_wh: u64 = 0,
+    dev_extra: u64 = 0,
+    dev_codes: u64 = 0,
+    dev_sf: u64 = 0,
+    dev_inv: u64 = 0,
+    dev_ref_r: u64 = 0,
+    dev_ref_yc: u64 = 0,
+    dev_ref_x: u64 = 0,
+    dev_ref_yh: u64 = 0,
+    dev_ref_extra: u64 = 0,
+    dev_ref_head: u64 = 0,
+    dev_ref_c: u64 = 0,
+    dev_ref_s: u64 = 0,
+    dev_ref_i: u64 = 0,
     msg: [240]u8 = undefined,
 
     const vt = g.hooks(DraftFuse2Case);
@@ -78,7 +99,7 @@ pub const DraftFuse2Case = struct {
         };
         return .{
             .spec = .{
-                .name = names[@intFromEnum(self.kind)][@intFromBool(self.control)],
+                .name = names[@backingInt(self.kind)][@intFromBool(self.control)],
                 .accum = .none,
                 .depth = noSums,
                 .out = .raw,
@@ -97,23 +118,40 @@ pub const DraftFuse2Case = struct {
         self.rig.deinit();
     }
 
-    fn inRows(self: *const DraftFuse2Case) usize { return if (self.kind == .tail) self.shape.rows * 16 else self.shape.rows; }
-    fn qRows(self: *const DraftFuse2Case) usize { return if (self.kind == .tail) self.shape.rows * 15 else self.shape.rows; }
-    fn rOutBytes(self: *const DraftFuse2Case) usize { return if (self.kind == .conv_an) self.inRows() * self.shape.n * 2 else 0; }
-    fn extraBytes(self: *const DraftFuse2Case) usize { return if (self.kind == .conv) 0 else self.qRows() * self.shape.n * 2; }
+    fn inRows(self: *const DraftFuse2Case) usize {
+        return if (self.kind == .tail) self.shape.rows * 16 else self.shape.rows;
+    }
+    fn qRows(self: *const DraftFuse2Case) usize {
+        return if (self.kind == .tail) self.shape.rows * 15 else self.shape.rows;
+    }
+    fn rOutBytes(self: *const DraftFuse2Case) usize {
+        return if (self.kind == .conv_an) self.inRows() * self.shape.n * 2 else 0;
+    }
+    fn extraBytes(self: *const DraftFuse2Case) usize {
+        return if (self.kind == .conv) 0 else self.qRows() * self.shape.n * 2;
+    }
     fn outSizes(self: *const DraftFuse2Case) [5]usize {
         const m = self.qRows();
         const p = quant.padRows(m);
         return .{ self.rOutBytes(), self.extraBytes(), p * self.shape.n, p * self.shape.n / 8, m * 4 };
     }
-    pub fn count(self: *const DraftFuse2Case) usize { const sz = self.outSizes(); return sz[0] + sz[1] + sz[2] + sz[3] + sz[4]; }
-    pub fn reference(_: *DraftFuse2Case, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
+    pub fn count(self: *const DraftFuse2Case) usize {
+        const sz = self.outSizes();
+        return sz[0] + sz[1] + sz[2] + sz[3] + sz[4];
+    }
+    pub fn reference(_: *DraftFuse2Case, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
 
     pub fn prepare(self: *DraftFuse2Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
         if (shape.rows == 0 or (self.kind == .tail and shape.rows > 8) or shape.n < 64 or shape.n % 64 != 0 or shape.n > 8192) return false;
         self.rig.reset();
         const a = self.rig.gpu.gpa;
-        if (self.r_init.len > 0) { a.free(self.r_init); self.r_init = &.{}; }
+        if (self.r_init.len > 0) {
+            a.free(self.r_init);
+            self.r_init = &.{};
+        }
         self.shape = shape;
         const rows = self.inRows();
         const groups = shape.n / 16;
@@ -135,7 +173,11 @@ pub const DraftFuse2Case = struct {
         fillBf16(rng, y, sc);
         fillBf16(rng, d, 0.5);
         fillBf16(rng, base, 0.5);
-        for (ws, wh) |*v, *f| { const wv = 0.5 + rng.float(f32); v.* = c.toBf16(wv); f.* = c.fromBf16(v.*) * 0.75; }
+        for (ws, wh) |*v, *f| {
+            const wv = 0.5 + rng.float(f32);
+            v.* = c.toBf16(wv);
+            f.* = c.fromBf16(v.*) * 0.75;
+        }
         if (fill == .nonfinite) {
             if (rows > 1) self.r_init[shape.n] = c.toBf16(std.math.nan(f32)) else self.r_init[0] = c.toBf16(std.math.nan(f32));
             y[0] = c.toBf16(std.math.nan(f32));
@@ -246,14 +288,18 @@ pub const DraftFuse2Case = struct {
             const ref_r = try gpa.dupe(u8, try self.rig.bytes(self.dev_ref_r, sz[0]));
             defer gpa.free(ref_r);
             if (std.mem.indexOfDiff(u8, got[0..sz[0]], ref_r)) |pos| return try std.fmt.bufPrint(&self.msg, "r byte {d}: 0x{x:0>2} vs 0x{x:0>2}", .{ pos, got[pos], ref_r[pos] });
-            for (std.mem.bytesAsSlice(u16, got[0..sz[0]])) |h| if (std.math.isNan(c.fromBf16(h))) { nans += 1; };
+            for (std.mem.bytesAsSlice(u16, got[0..sz[0]])) |h| if (std.math.isNan(c.fromBf16(h))) {
+                nans += 1;
+            };
             off += sz[0];
         }
         if (sz[1] > 0) {
             const ref_e = try gpa.dupe(u8, try self.rig.bytes(self.dev_ref_extra, sz[1]));
             defer gpa.free(ref_e);
             if (std.mem.indexOfDiff(u8, got[off..][0..sz[1]], ref_e)) |pos| return try std.fmt.bufPrint(&self.msg, "extra byte {d}: 0x{x:0>2} vs 0x{x:0>2}", .{ pos, got[off + pos], ref_e[pos] });
-            for (std.mem.bytesAsSlice(u16, got[off..][0..sz[1]])) |h| if (std.math.isNan(c.fromBf16(h))) { nans += 1; };
+            for (std.mem.bytesAsSlice(u16, got[off..][0..sz[1]])) |h| if (std.math.isNan(c.fromBf16(h))) {
+                nans += 1;
+            };
             off += sz[1];
         }
         if (try checkQuant2(&self.rig, self.qRows(), x.n, got[off..][0..sz[2]], got[off + sz[2] ..][0..sz[3]], got[off + sz[2] + sz[3] ..][0..sz[4]], self.dev_ref_c, self.dev_ref_s, self.dev_ref_i, &nans, &self.msg)) |e| return e;
@@ -287,7 +333,7 @@ pub const Set = struct {
             try m.function("tf_mg4_draft_tail_dual_norm_quant2"),
         };
         for (0..6) |i| {
-            const k: Fuse2Kind = @enumFromInt(i / 2);
+            const k: Fuse2Kind = @fromBackingInt(@intCast(i / 2));
             self.f2[i] = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f2_fns[i / 2], .ref_conv_f = f_conv, .ref_an_f = f_an, .ref_rms_f = f_rms, .ref_q2_f = f_q2, .kind = k, .control = i % 2 == 1 };
             try kernels.append(gpu.gpa, self.f2[i].kernel());
         }

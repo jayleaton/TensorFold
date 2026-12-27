@@ -9,9 +9,15 @@ const quant = @import("contract_muse_glimmer_quant.zig");
 const c = core.contract.spec;
 const g = core.contract.gates;
 
-fn noSums(_: c.Shape) usize { return 0; }
-fn int(v: usize) c_int { return @intCast(v); }
-fn ceil(n: usize, d: usize) u32 { return @intCast((n + d - 1) / d); }
+fn noSums(_: c.Shape) usize {
+    return 0;
+}
+fn int(v: usize) c_int {
+    return @intCast(v);
+}
+fn ceil(n: usize, d: usize) u32 {
+    return @intCast((n + d - 1) / d);
+}
 
 fn fillBf16(rng: std.Random, buf: []u16, scale: f32) void {
     for (buf) |*x| x.* = c.toBf16(rng.floatNorm(f32) * scale);
@@ -83,9 +89,16 @@ pub const DraftConvQuant1Case = struct {
     control: bool = false,
     shape: c.Shape = undefined,
     side: usize = 0,
-    dev_x: u64 = 0, dev_d: u64 = 0, dev_base: u64 = 0,
-    dev_codes: u64 = 0, dev_sf: u64 = 0, dev_inv: u64 = 0,
-    dev_xc: u64 = 0, dev_ref_c: u64 = 0, dev_ref_s: u64 = 0, dev_ref_i: u64 = 0,
+    dev_x: u64 = 0,
+    dev_d: u64 = 0,
+    dev_base: u64 = 0,
+    dev_codes: u64 = 0,
+    dev_sf: u64 = 0,
+    dev_inv: u64 = 0,
+    dev_xc: u64 = 0,
+    dev_ref_c: u64 = 0,
+    dev_ref_s: u64 = 0,
+    dev_ref_i: u64 = 0,
     msg: [240]u8 = undefined,
 
     const vt = g.hooks(DraftConvQuant1Case);
@@ -107,7 +120,9 @@ pub const DraftConvQuant1Case = struct {
         };
     }
 
-    pub fn deinit(self: *DraftConvQuant1Case) void { self.rig.deinit(); }
+    pub fn deinit(self: *DraftConvQuant1Case) void {
+        self.rig.deinit();
+    }
 
     fn outSizes(self: *const DraftConvQuant1Case) [3]usize {
         const p = quant.padRows(self.shape.rows);
@@ -119,7 +134,10 @@ pub const DraftConvQuant1Case = struct {
         return sz[0] + sz[1] + sz[2];
     }
 
-    pub fn reference(_: *DraftConvQuant1Case, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
+    pub fn reference(_: *DraftConvQuant1Case, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
 
     pub fn prepare(self: *DraftConvQuant1Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
         if (shape.rows == 0 or shape.n < 64 or shape.n % 64 != 0 or shape.n > 8192) return false;
@@ -201,9 +219,21 @@ pub const DraftConvAddNormQuant1Case = struct {
     with_q: bool = true,
     eps: f32 = 1e-6,
     r_init: []u16 = &.{},
-    dev_r: u64 = 0, dev_y: u64 = 0, dev_d: u64 = 0, dev_base: u64 = 0, dev_w: u64 = 0, dev_x: u64 = 0,
-    dev_codes: u64 = 0, dev_sf: u64 = 0, dev_inv: u64 = 0,
-    dev_ref_r: u64 = 0, dev_ref_yc: u64 = 0, dev_ref_x: u64 = 0, dev_ref_c: u64 = 0, dev_ref_s: u64 = 0, dev_ref_i: u64 = 0,
+    dev_r: u64 = 0,
+    dev_y: u64 = 0,
+    dev_d: u64 = 0,
+    dev_base: u64 = 0,
+    dev_w: u64 = 0,
+    dev_x: u64 = 0,
+    dev_codes: u64 = 0,
+    dev_sf: u64 = 0,
+    dev_inv: u64 = 0,
+    dev_ref_r: u64 = 0,
+    dev_ref_yc: u64 = 0,
+    dev_ref_x: u64 = 0,
+    dev_ref_c: u64 = 0,
+    dev_ref_s: u64 = 0,
+    dev_ref_i: u64 = 0,
     msg: [240]u8 = undefined,
 
     const vt = g.hooks(DraftConvAddNormQuant1Case);
@@ -241,7 +271,10 @@ pub const DraftConvAddNormQuant1Case = struct {
         return sz[0] + sz[1] + sz[2] + sz[3] + sz[4];
     }
 
-    pub fn reference(_: *DraftConvAddNormQuant1Case, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
+    pub fn reference(_: *DraftConvAddNormQuant1Case, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
 
     pub fn prepare(self: *DraftConvAddNormQuant1Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
         if (shape.rows == 0 or shape.n < 64 or shape.n % 64 != 0 or shape.n > 8192) return false;
@@ -338,7 +371,9 @@ pub const DraftConvAddNormQuant1Case = struct {
         if (std.mem.indexOfDiff(u8, got_r, ref_r)) |pos| return try std.fmt.bufPrint(&self.msg, "R byte {d}: 0x{x:0>2} vs 0x{x:0>2}", .{ pos, got_r[pos], ref_r[pos] });
         if (std.mem.indexOfDiff(u8, got_x, ref_x)) |pos| return try std.fmt.bufPrint(&self.msg, "X byte {d}: 0x{x:0>2} vs 0x{x:0>2}", .{ pos, got_x[pos], ref_x[pos] });
         var nans: usize = 0;
-        for (std.mem.bytesAsSlice(u16, got_x)) |h| if (std.math.isNan(c.fromBf16(h))) { nans += 1; };
+        for (std.mem.bytesAsSlice(u16, got_x)) |h| if (std.math.isNan(c.fromBf16(h))) {
+            nans += 1;
+        };
         if (self.with_q) {
             const o2 = sz[0] + sz[1];
             if (try checkQuant1(&self.rig, x, got[o2..][0..sz[2]], got[o2 + sz[2] ..][0..sz[3]], got[o2 + sz[2] + sz[3] ..][0..sz[4]], self.dev_ref_c, self.dev_ref_s, self.dev_ref_i, &nans, &self.msg)) |e| return e;
@@ -364,10 +399,25 @@ pub const DraftTailDualNormQuant1Case = struct {
     shape: c.Shape = undefined,
     eps: f32 = 1e-5,
     r_init: []u16 = &.{},
-    dev_r: u64 = 0, dev_y: u64 = 0, dev_d: u64 = 0, dev_base: u64 = 0, dev_ws: u64 = 0, dev_wh: u64 = 0,
-    dev_sel: u64 = 0, dev_codes: u64 = 0, dev_sf: u64 = 0, dev_inv: u64 = 0,
-    dev_ref_r: u64 = 0, dev_ref_yc: u64 = 0, dev_ref_x: u64 = 0, dev_ref_yh: u64 = 0,
-    dev_ref_sel: u64 = 0, dev_ref_head: u64 = 0, dev_ref_c: u64 = 0, dev_ref_s: u64 = 0, dev_ref_i: u64 = 0,
+    dev_r: u64 = 0,
+    dev_y: u64 = 0,
+    dev_d: u64 = 0,
+    dev_base: u64 = 0,
+    dev_ws: u64 = 0,
+    dev_wh: u64 = 0,
+    dev_sel: u64 = 0,
+    dev_codes: u64 = 0,
+    dev_sf: u64 = 0,
+    dev_inv: u64 = 0,
+    dev_ref_r: u64 = 0,
+    dev_ref_yc: u64 = 0,
+    dev_ref_x: u64 = 0,
+    dev_ref_yh: u64 = 0,
+    dev_ref_sel: u64 = 0,
+    dev_ref_head: u64 = 0,
+    dev_ref_c: u64 = 0,
+    dev_ref_s: u64 = 0,
+    dev_ref_i: u64 = 0,
     msg: [240]u8 = undefined,
 
     const vt = g.hooks(DraftTailDualNormQuant1Case);
@@ -394,8 +444,12 @@ pub const DraftTailDualNormQuant1Case = struct {
         self.rig.deinit();
     }
 
-    fn inRows(self: *const DraftTailDualNormQuant1Case) usize { return self.shape.rows * 16; }
-    fn n1(self: *const DraftTailDualNormQuant1Case) usize { return self.shape.rows * 15; }
+    fn inRows(self: *const DraftTailDualNormQuant1Case) usize {
+        return self.shape.rows * 16;
+    }
+    fn n1(self: *const DraftTailDualNormQuant1Case) usize {
+        return self.shape.rows * 15;
+    }
 
     fn outSizes(self: *const DraftTailDualNormQuant1Case) [4]usize {
         const m = self.n1();
@@ -408,7 +462,10 @@ pub const DraftTailDualNormQuant1Case = struct {
         return sz[0] + sz[1] + sz[2] + sz[3];
     }
 
-    pub fn reference(_: *DraftTailDualNormQuant1Case, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
+    pub fn reference(_: *DraftTailDualNormQuant1Case, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
 
     pub fn prepare(self: *DraftTailDualNormQuant1Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
         if (shape.rows == 0 or shape.rows > 32 or shape.n < 64 or shape.n % 64 != 0 or shape.n > 8192) return false;
@@ -515,7 +572,9 @@ pub const DraftTailDualNormQuant1Case = struct {
         defer gpa.free(ref_sel);
         if (std.mem.indexOfDiff(u8, got_sel, ref_sel)) |pos| return try std.fmt.bufPrint(&self.msg, "sel byte {d}: 0x{x:0>2} vs 0x{x:0>2}", .{ pos, got_sel[pos], ref_sel[pos] });
         var nans: usize = 0;
-        for (std.mem.bytesAsSlice(u16, got_sel)) |h| if (std.math.isNan(c.fromBf16(h))) { nans += 1; };
+        for (std.mem.bytesAsSlice(u16, got_sel)) |h| if (std.math.isNan(c.fromBf16(h))) {
+            nans += 1;
+        };
         if (try checkQuant1(&self.rig, qx, got[sz[0]..][0..sz[1]], got[sz[0] + sz[1] ..][0..sz[2]], got[sz[0] + sz[1] + sz[2] ..][0..sz[3]], self.dev_ref_c, self.dev_ref_s, self.dev_ref_i, &nans, &self.msg)) |e| return e;
         if (at == .nonfinite and nans == 0) return try std.fmt.bufPrint(&self.msg, "no NaN propagated", .{});
         return null;

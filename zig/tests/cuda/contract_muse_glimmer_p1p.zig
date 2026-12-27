@@ -9,7 +9,9 @@ const quant = @import("contract_muse_glimmer_quant.zig");
 const c = core.contract.spec;
 const g = core.contract.gates;
 
-fn noSums(_: c.Shape) usize { return 0; }
+fn noSums(_: c.Shape) usize {
+    return 0;
+}
 
 fn packAct1(a: std.mem.Allocator, xc: []const u8, xs: []const u8, rows: usize, k: usize) !struct { c: []u8, s: []u8 } {
     const p = quant.padRows(rows);
@@ -45,8 +47,18 @@ fn packWeight(rig: *rig_.Rig, pack: *const cuda.modelopt.Packer, wc: []const u8,
 
 pub const Kind = enum { d64, d64_cl, d128_cl };
 
-fn bmOf(k: Kind) usize { return switch (k) { .d64, .d64_cl => 64, .d128_cl => 128 }; }
-fn smemOf(k: Kind) u32 { return switch (k) { .d64, .d64_cl => 97920, .d128_cl => 94304 }; }
+fn bmOf(k: Kind) usize {
+    return switch (k) {
+        .d64, .d64_cl => 64,
+        .d128_cl => 128,
+    };
+}
+fn smemOf(k: Kind) u32 {
+    return switch (k) {
+        .d64, .d64_cl => 97920,
+        .d128_cl => 94304,
+    };
+}
 fn symOf(k: Kind) [:0]const u8 {
     return switch (k) {
         .d64 => "tf_mg4_gemm_swiglu_p1_d64_amax",
@@ -69,9 +81,14 @@ pub const SwigluP1AmaxCase = struct {
     control: bool = false,
     shape: c.Shape = undefined,
     alpha: [2]f32 = .{ 0.02, 0.025 },
-    dev_xc: u64 = 0, dev_xs: u64 = 0, dev_inv: u64 = 0,
-    dev_w: [2]u64 = .{ 0, 0 }, dev_ws: [2]u64 = .{ 0, 0 },
-    dev_out: u64 = 0, dev_amax: u64 = 0, dev_ref_y: u64 = 0,
+    dev_xc: u64 = 0,
+    dev_xs: u64 = 0,
+    dev_inv: u64 = 0,
+    dev_w: [2]u64 = .{ 0, 0 },
+    dev_ws: [2]u64 = .{ 0, 0 },
+    dev_out: u64 = 0,
+    dev_amax: u64 = 0,
+    dev_ref_y: u64 = 0,
     msg: [240]u8 = undefined,
 
     const vt = g.hooks(SwigluP1AmaxCase);
@@ -84,13 +101,17 @@ pub const SwigluP1AmaxCase = struct {
         };
         return .{
             .spec = .{
-                .name = names[@intFromEnum(self.kind)][@intFromBool(self.control)],
+                .name = names[@backingInt(self.kind)][@intFromBool(self.control)],
                 .accum = .none,
                 .depth = noSums,
                 .out = .raw,
                 .nan = .{ .stated = swi_rule },
                 .tiles = .{ .{ .size = bmOf(self.kind) }, .{ .size = 64, .step = 64, .min = 64 }, .{ .size = 128, .step = 128, .min = 128 } },
-                .served = switch (self.kind) { .d64 => &d64_served, .d64_cl => &d64_cl_served, .d128_cl => &d128_cl_served },
+                .served = switch (self.kind) {
+                    .d64 => &d64_served,
+                    .d64_cl => &d64_cl_served,
+                    .d128_cl => &d128_cl_served,
+                },
             },
             .ctx = self,
             .vt = &vt,
@@ -98,13 +119,18 @@ pub const SwigluP1AmaxCase = struct {
         };
     }
 
-    pub fn deinit(self: *SwigluP1AmaxCase) void { self.rig.deinit(); }
+    pub fn deinit(self: *SwigluP1AmaxCase) void {
+        self.rig.deinit();
+    }
 
     pub fn count(self: *const SwigluP1AmaxCase) usize {
         return self.shape.rows * self.shape.n * 2 + self.shape.rows * 4;
     }
 
-    pub fn reference(_: *SwigluP1AmaxCase, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
+    pub fn reference(_: *SwigluP1AmaxCase, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
 
     pub fn prepare(self: *SwigluP1AmaxCase, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
         if (shape.rows == 0 or shape.n < 64 or shape.n % 64 != 0 or shape.k < 128 or shape.k % 128 != 0) return false;
@@ -130,7 +156,10 @@ pub const SwigluP1AmaxCase = struct {
             xs[3 * shape.k / 16 + 2] = 0x7f;
         }
         const pa = try packAct1(a, xc, xs, shape.rows, shape.k);
-        defer { a.free(pa.c); a.free(pa.s); }
+        defer {
+            a.free(pa.c);
+            a.free(pa.s);
+        }
         self.dev_xc = try self.rig.input(pa.c);
         self.dev_xs = try self.rig.input(pa.s);
         self.dev_inv = if (fill == .nonfinite or shape.rows % 2 == 1) try self.rig.input(std.mem.sliceAsBytes(inv)) else 0;
@@ -254,8 +283,17 @@ pub const P1TopkKs2ClCase = struct {
     control: bool = false,
     shape: c.Shape = undefined,
     alpha: f32 = 0.05,
-    dev_xc: u64 = 0, dev_xs: u64 = 0, dev_inv: u64 = 0, dev_w: u64 = 0, dev_ws: u64 = 0,
-    dev_pv: u64 = 0, dev_pi: u64 = 0, dev_pbad: u64 = 0, dev_logits: u64 = 0, dev_out: u64 = 0, dev_ref: u64 = 0,
+    dev_xc: u64 = 0,
+    dev_xs: u64 = 0,
+    dev_inv: u64 = 0,
+    dev_w: u64 = 0,
+    dev_ws: u64 = 0,
+    dev_pv: u64 = 0,
+    dev_pi: u64 = 0,
+    dev_pbad: u64 = 0,
+    dev_logits: u64 = 0,
+    dev_out: u64 = 0,
+    dev_ref: u64 = 0,
     msg: [240]u8 = undefined,
 
     const vt = g.hooks(P1TopkKs2ClCase);
@@ -283,9 +321,16 @@ pub const P1TopkKs2ClCase = struct {
         };
     }
 
-    pub fn deinit(self: *P1TopkKs2ClCase) void { self.rig.deinit(); }
-    pub fn count(self: *const P1TopkKs2ClCase) usize { return self.shape.rows * 16 * 8; }
-    pub fn reference(_: *P1TopkKs2ClCase, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
+    pub fn deinit(self: *P1TopkKs2ClCase) void {
+        self.rig.deinit();
+    }
+    pub fn count(self: *const P1TopkKs2ClCase) usize {
+        return self.shape.rows * 16 * 8;
+    }
+    pub fn reference(_: *P1TopkKs2ClCase, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
 
     pub fn prepare(self: *P1TopkKs2ClCase, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
         if (shape.rows == 0 or shape.n < 64 or shape.n % 64 != 0 or shape.k < 128 or shape.k % 128 != 0) return false;
@@ -321,7 +366,10 @@ pub const P1TopkKs2ClCase = struct {
             xs[3 * shape.k / 16 + 2] = 0x7f;
         }
         const pa = try packAct1(a, xc, xs, shape.rows, shape.k);
-        defer { a.free(pa.c); a.free(pa.s); }
+        defer {
+            a.free(pa.c);
+            a.free(pa.s);
+        }
         self.dev_xc = try self.rig.input(pa.c);
         self.dev_xs = try self.rig.input(pa.s);
         self.dev_inv = try self.rig.input(std.mem.sliceAsBytes(inv));
@@ -425,7 +473,7 @@ pub const Set = struct {
         try topk_cl_f.allowDynamicShared(96272);
         try p1_f.allowDynamicShared(46160);
         for (&self.swi, 0..) |*x, i| {
-            const kind: Kind = @enumFromInt(i / 2);
+            const kind: Kind = @fromBackingInt(@intCast(i / 2));
             const f = try m.function(symOf(kind));
             try f.allowDynamicShared(smemOf(kind));
             x.* = .{

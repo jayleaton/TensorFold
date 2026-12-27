@@ -10,11 +10,20 @@ const c = core.contract.spec;
 const g = core.contract.gates;
 const fp4 = [16]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
 
-fn noSums(_: c.Shape) usize { return 0; }
-fn stepDepthP1(s: c.Shape) usize { return s.k / 64 + 72; }
+fn noSums(_: c.Shape) usize {
+    return 0;
+}
+fn stepDepthP1(s: c.Shape) usize {
+    return s.k / 64 + 72;
+}
 
-fn fillE4m3Lut(lut: *[256]f32) void { for (lut, 0..) |*v, i| v.* = @floatCast(core.quant.fp8.e4m3(@intCast(i))); }
-fn putNibble(codes: []u8, i: usize, v: u8) void { const b = &codes[i / 2]; b.* = if (i % 2 == 0) (b.* & 0xf0) | v else (b.* & 0x0f) | (v << 4); }
+fn fillE4m3Lut(lut: *[256]f32) void {
+    for (lut, 0..) |*v, i| v.* = @floatCast(core.quant.fp8.e4m3(@intCast(i)));
+}
+fn putNibble(codes: []u8, i: usize, v: u8) void {
+    const b = &codes[i / 2];
+    b.* = if (i % 2 == 0) (b.* & 0xf0) | v else (b.* & 0x0f) | (v << 4);
+}
 
 fn packAct1(a: std.mem.Allocator, xc: []const u8, xs: []const u8, rows: usize, k: usize) !struct { c: []u8, s: []u8 } {
     const p = quant.padRows(rows);
@@ -87,9 +96,16 @@ pub const SwigluP1Case = struct {
         };
     }
 
-    pub fn deinit(self: *SwigluP1Case) void { self.rig.deinit(); }
-    pub fn count(self: *const SwigluP1Case) usize { return self.shape.rows * self.shape.n * 2; }
-    pub fn reference(_: *SwigluP1Case, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
+    pub fn deinit(self: *SwigluP1Case) void {
+        self.rig.deinit();
+    }
+    pub fn count(self: *const SwigluP1Case) usize {
+        return self.shape.rows * self.shape.n * 2;
+    }
+    pub fn reference(_: *SwigluP1Case, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
 
     pub fn prepare(self: *SwigluP1Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
         if (shape.rows == 0 or shape.n < 128 or shape.n % 128 != 0 or shape.k < 128 or shape.k % 128 != 0) return false;
@@ -115,7 +131,10 @@ pub const SwigluP1Case = struct {
             xs[3 * shape.k / 16 + 2] = 0x7f;
         }
         const pa = try packAct1(a, xc, xs, shape.rows, shape.k);
-        defer { a.free(pa.c); a.free(pa.s); }
+        defer {
+            a.free(pa.c);
+            a.free(pa.s);
+        }
         self.dev_xc = try self.rig.input(pa.c);
         self.dev_xs = try self.rig.input(pa.s);
         self.dev_inv = try self.rig.input(std.mem.sliceAsBytes(inv));
@@ -230,7 +249,9 @@ pub const P1FskCase = struct {
         self.rig.deinit();
     }
 
-    pub fn count(self: *const P1FskCase) usize { return self.shape.rows * self.shape.n; }
+    pub fn count(self: *const P1FskCase) usize {
+        return self.shape.rows * self.shape.n;
+    }
 
     pub fn prepare(self: *P1FskCase, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
         if (shape.rows == 0 or shape.rows > 256 or shape.n < 256 or shape.n % 128 != 0 or shape.k < 256 or shape.k % 128 != 0) return false;
@@ -289,7 +310,10 @@ pub const P1FskCase = struct {
             self.ws[self.z_col * (shape.k / 16) + 1] = 0x7f;
         }
         const pa = try packAct1(a, self.xc, self.xs, shape.rows, shape.k);
-        defer { a.free(pa.c); a.free(pa.s); }
+        defer {
+            a.free(pa.c);
+            a.free(pa.s);
+        }
         self.dev_xc = try self.rig.input(pa.c);
         self.dev_xs = try self.rig.input(pa.s);
         self.dev_inv = try self.rig.input(std.mem.sliceAsBytes(self.inv));
@@ -325,8 +349,12 @@ pub const P1FskCase = struct {
         try self.rig.s.synchronize();
     }
 
-    pub fn reference(self: *P1FskCase, want: []f64, mag: []f64) !void { return self.eval(null, want, mag); }
-    pub fn simulate(self: *P1FskCase, acc: c.Accum, order: g.Order, out: []f64) !void { return self.eval(.{ .acc = acc, .order = order }, out, &.{}); }
+    pub fn reference(self: *P1FskCase, want: []f64, mag: []f64) !void {
+        return self.eval(null, want, mag);
+    }
+    pub fn simulate(self: *P1FskCase, acc: c.Accum, order: g.Order, out: []f64) !void {
+        return self.eval(.{ .acc = acc, .order = order }, out, &.{});
+    }
 
     fn eval(self: *P1FskCase, sim: ?struct { acc: c.Accum, order: g.Order }, out: []f64, mag: []f64) !void {
         const a = self.rig.gpu.gpa;
@@ -364,7 +392,11 @@ pub const P1FskCase = struct {
                 } else {
                     var sum: f64 = 0;
                     var m: f64 = 0;
-                    for (0..k) |t| { const p = x_deq[r * k + t] * col[t]; sum += p; m += @abs(p); }
+                    for (0..k) |t| {
+                        const p = x_deq[r * k + t] * col[t];
+                        sum += p;
+                        m += @abs(p);
+                    }
                     out[r * n + j] = sum * sc;
                     mag[r * n + j] = m * @abs(sc);
                 }
@@ -390,8 +422,17 @@ pub const P1TopkCase = struct {
     control: bool = false,
     shape: c.Shape = undefined,
     alpha: f32 = 0.05,
-    dev_xc: u64 = 0, dev_xs: u64 = 0, dev_inv: u64 = 0, dev_w: u64 = 0, dev_ws: u64 = 0,
-    dev_pv: u64 = 0, dev_pi: u64 = 0, dev_pbad: u64 = 0, dev_logits: u64 = 0, dev_out: u64 = 0, dev_ref: u64 = 0,
+    dev_xc: u64 = 0,
+    dev_xs: u64 = 0,
+    dev_inv: u64 = 0,
+    dev_w: u64 = 0,
+    dev_ws: u64 = 0,
+    dev_pv: u64 = 0,
+    dev_pi: u64 = 0,
+    dev_pbad: u64 = 0,
+    dev_logits: u64 = 0,
+    dev_out: u64 = 0,
+    dev_ref: u64 = 0,
     msg: [240]u8 = undefined,
 
     const vt = g.hooks(P1TopkCase);
@@ -419,9 +460,16 @@ pub const P1TopkCase = struct {
         };
     }
 
-    pub fn deinit(self: *P1TopkCase) void { self.rig.deinit(); }
-    pub fn count(self: *const P1TopkCase) usize { return self.shape.rows * 16 * 8; }
-    pub fn reference(_: *P1TopkCase, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
+    pub fn deinit(self: *P1TopkCase) void {
+        self.rig.deinit();
+    }
+    pub fn count(self: *const P1TopkCase) usize {
+        return self.shape.rows * 16 * 8;
+    }
+    pub fn reference(_: *P1TopkCase, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
 
     pub fn prepare(self: *P1TopkCase, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
         if (shape.rows == 0 or shape.n < 64 or shape.n % 64 != 0 or shape.k < 128 or shape.k % 128 != 0) return false;
@@ -458,7 +506,10 @@ pub const P1TopkCase = struct {
             xs[3 * shape.k / 16 + 2] = 0x7f;
         }
         const pa = try packAct1(a, xc, xs, shape.rows, shape.k);
-        defer { a.free(pa.c); a.free(pa.s); }
+        defer {
+            a.free(pa.c);
+            a.free(pa.s);
+        }
         self.dev_xc = try self.rig.input(pa.c);
         self.dev_xs = try self.rig.input(pa.s);
         self.dev_inv = try self.rig.input(std.mem.sliceAsBytes(inv));

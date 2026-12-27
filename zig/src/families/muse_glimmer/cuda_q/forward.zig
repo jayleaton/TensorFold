@@ -585,9 +585,15 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
                 try p.projectMany(&.{ l.k, l.v }, x.x, &.{ k_raw, v_raw }, rows);
             }
             const src: cuda.qk_rows.Src = .{
-                .q = at[0], .q_ld = @intCast(ld[0]), .q_hs = c.head_dim,
-                .k = at[1], .k_ld = @intCast(ld[1]), .k_hs = c.head_dim,
-                .v = at[2], .v_ld = @intCast(ld[2]), .v_hs = c.head_dim,
+                .q = at[0],
+                .q_ld = @intCast(ld[0]),
+                .q_hs = c.head_dim,
+                .k = at[1],
+                .k_ld = @intCast(ld[1]),
+                .k_hs = c.head_dim,
+                .v = at[2],
+                .v_ld = @intCast(ld[2]),
+                .v_hs = c.head_dim,
             };
             ag = if (prompt) at[3] else null;
             gate_ld = ld[3];
@@ -601,9 +607,12 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
                     try k.qk.rowsTree(s, src, w.qk_norms, m.inv, x.rope_pos, x.pos, x.slot, x.q, m.ringOf(sliding_at, false), m.ringOf(sliding_at, true), ring, w.q_heads, w.kv_heads, cfg.rms_norm_eps, rows);
                 } else {
                     const qk_shape: cuda.qk_rows.Shape = .{
-                        .norms = w.qk_norms, .norms_bf16 = false,
-                        .inv = if (l.sliding) m.inv else null, .rot = if (l.sliding) c.head_dim else 0,
-                        .eps = cfg.rms_norm_eps, .round = false,
+                        .norms = w.qk_norms,
+                        .norms_bf16 = false,
+                        .inv = if (l.sliding) m.inv else null,
+                        .rot = if (l.sliding) c.head_dim else 0,
+                        .eps = cfg.rms_norm_eps,
+                        .round = false,
                     };
                     var qk_out: cuda.qk_rows.Out = .{ .q = x.q, .k = x.kv, .v = x.kv + kvw * 2, .kv_ld = 2 * kvw };
                     if (l.sliding) {

@@ -7,7 +7,9 @@ const Args = cuda.Args;
 const Stream = cuda.Stream;
 const W4a4 = w4a4.W4a4;
 
-fn int(x: usize) c_int { return @intCast(x); }
+fn int(x: usize) c_int {
+    return @intCast(x);
+}
 
 /// One-term per-token row quantization (drafter W4A4).
 pub fn quantize1(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, rows: usize, codes: u64, sf: u64, inv: u64) !void {
@@ -38,7 +40,11 @@ pub fn rows1Pre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: 
         const n_chunks: usize = @min((w.n + 127) / 128, 24);
         var a: Args = .{};
         for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
-        a.add(alpha); a.add(@as(u64, 0)); a.add(@as(u64, 0)); a.add(@as(f32, 0)); a.add(out);
+        a.add(alpha);
+        a.add(@as(u64, 0));
+        a.add(@as(u64, 0));
+        a.add(@as(f32, 0));
+        a.add(out);
         for ([_]usize{ rows, w.n, w.k, n_chunks }) |v| a.add(int(v));
         try w4a4.goCl2(q.gemm_p1_ks2_pers_cl, s, 2 * n_chunks, W4a4.threads2, W4a4.smem_p1_ks2_pers, &a, true);
     } else if (w.k % 128 == 0 and w.n >= 1664 and (rows <= 192 or w.n <= 2048)) {

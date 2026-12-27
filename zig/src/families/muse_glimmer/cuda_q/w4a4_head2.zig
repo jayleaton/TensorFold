@@ -6,7 +6,9 @@ const Args = cuda.Args;
 const Stream = cuda.Stream;
 const W4a4 = w4a4.W4a4;
 
-fn int(x: usize) c_int { return @intCast(x); }
+fn int(x: usize) c_int {
+    return @intCast(x);
+}
 
 /// Fused output gate (when gate != 0) + per-head 128-col two-term W4A4 o_proj; bit-exact across row counts.
 pub fn oHead2(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: usize, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv_head: u64, out: u64, rows: usize) !void {
@@ -23,7 +25,10 @@ pub fn oHead2SkDefer(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: us
     if (rows == 0) return null;
     const pdl = rows <= 256;
     var qa: Args = .{};
-    qa.add(att); qa.add(gate); qa.add(int(gate_ld)); qa.add(int(w.k));
+    qa.add(att);
+    qa.add(gate);
+    qa.add(int(gate_ld));
+    qa.add(int(w.k));
     for ([_]u64{ codes, sf, inv_head }) |v| qa.add(v);
     const head_blocks = (w.k / 128 + 7) / 8;
     try w4a4.goDep(q.gate_quant2_head128, s, .{ rows, head_blocks, 1 }, 256, 0, &qa, pdl);
@@ -42,7 +47,9 @@ pub fn oHead2SkDefer(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: us
             const o_ptr = out + r0 * w.n * 2;
             var ga: Args = .{};
             for ([_]u64{ c_ptr, s_ptr, ih_ptr, w.codes, w.scales }) |v| ga.add(v);
-            ga.add(w.scale); ga.add(o_ptr); ga.add(partials);
+            ga.add(w.scale);
+            ga.add(o_ptr);
+            ga.add(partials);
             for ([_]usize{ n, w.n, w.k, z_col, splits }) |v| ga.add(int(v));
             const use_16 = n <= 16;
             const use_96 = n > 128 and n <= 192;
@@ -57,7 +64,10 @@ pub fn oHead2SkDefer(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: us
             try w4a4.goDep(f, s, .{ rows_t * (c0 + c1 * splits), 1, 1 }, thr, sm, &ga, true);
             if (defer_now) return .{ .partials = partials, .inv = 0, .alpha = w.scale, .z_col = z_col, .splits = splits };
             var fa: Args = .{};
-            fa.add(partials); fa.add(@as(u64, 0)); fa.add(w.scale); fa.add(o_ptr);
+            fa.add(partials);
+            fa.add(@as(u64, 0));
+            fa.add(w.scale);
+            fa.add(o_ptr);
             for ([_]usize{ n, w.n, z_col, splits }) |v| fa.add(int(v));
             try w4a4.goDep(q.fixup_fsk, s, .{ (n * (split_w / 2) + 255) / 256, 1, 1 }, 256, 0, &fa, true);
         }

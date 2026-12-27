@@ -467,9 +467,9 @@ pub const Set = struct {
         }
         self.norms = try cuda.norms.Norms.load(gpu.d);
         const plants = [10]struct { fuse.Kind, fuse.Plant, bool, bool }{
-            .{ .stored, .none, false, false }, .{ .served, .none, false, false }, .{ .served, .narrow, false, false },
-            .{ .stored, .short, false, false }, .{ .stored, .none, true, false }, .{ .served, .none, true, false },
-            .{ .served, .narrow, true, false }, .{ .stored, .none, true, true }, .{ .served, .none, true, true },
+            .{ .stored, .none, false, false },  .{ .served, .none, false, false }, .{ .served, .narrow, false, false },
+            .{ .stored, .short, false, false }, .{ .stored, .none, true, false },  .{ .served, .none, true, false },
+            .{ .served, .narrow, true, false }, .{ .stored, .none, true, true },   .{ .served, .none, true, true },
             .{ .served, .narrow, true, true },
         };
         const fixup = try m.function("tf_mg4_fixup_fsk");

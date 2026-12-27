@@ -10,9 +10,15 @@ const c = core.contract.spec;
 const g = core.contract.gates;
 
 const TopkArgs = extern struct { rows: u32, vocab: u32, k: u32, stride: u32 };
-fn noSums(_: c.Shape) usize { return 0; }
-fn int(v: usize) c_int { return @intCast(v); }
-fn ceil(n: usize, d: usize) u32 { return @intCast((n + d - 1) / d); }
+fn noSums(_: c.Shape) usize {
+    return 0;
+}
+fn int(v: usize) c_int {
+    return @intCast(v);
+}
+fn ceil(n: usize, d: usize) u32 {
+    return @intCast((n + d - 1) / d);
+}
 
 fn packAct(a: std.mem.Allocator, xc: []const u8, xs: []const u8, rows: usize, pk: usize) !struct { c: []u8, s: []u8 } {
     const p = quant.padRows(rows);
@@ -59,8 +65,13 @@ pub const P1Ks2PersClCase = struct {
     control: bool = false,
     shape: c.Shape = undefined,
     alpha: f32 = 0.05,
-    dev_xc: u64 = 0, dev_xs: u64 = 0, dev_inv: u64 = 0, dev_w: u64 = 0, dev_ws: u64 = 0,
-    dev_out: u64 = 0, dev_ref: u64 = 0,
+    dev_xc: u64 = 0,
+    dev_xs: u64 = 0,
+    dev_inv: u64 = 0,
+    dev_w: u64 = 0,
+    dev_ws: u64 = 0,
+    dev_out: u64 = 0,
+    dev_ref: u64 = 0,
     msg: [240]u8 = undefined,
 
     const vt = g.hooks(P1Ks2PersClCase);
@@ -82,9 +93,16 @@ pub const P1Ks2PersClCase = struct {
         };
     }
 
-    pub fn deinit(self: *P1Ks2PersClCase) void { self.rig.deinit(); }
-    pub fn count(self: *const P1Ks2PersClCase) usize { return self.shape.rows * self.shape.n * 2; }
-    pub fn reference(_: *P1Ks2PersClCase, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
+    pub fn deinit(self: *P1Ks2PersClCase) void {
+        self.rig.deinit();
+    }
+    pub fn count(self: *const P1Ks2PersClCase) usize {
+        return self.shape.rows * self.shape.n * 2;
+    }
+    pub fn reference(_: *P1Ks2PersClCase, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
 
     pub fn prepare(self: *P1Ks2PersClCase, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
         if (shape.rows == 0 or shape.rows > 256 or shape.n < 64 or shape.n % 64 != 0 or shape.k < 128 or shape.k % 128 != 0) return false;
@@ -116,7 +134,10 @@ pub const P1Ks2PersClCase = struct {
             xs[3 * shape.k / 16 + 2] = 0x7f;
         }
         const pa = try packAct(a, xc, xs, shape.rows, shape.k);
-        defer { a.free(pa.c); a.free(pa.s); }
+        defer {
+            a.free(pa.c);
+            a.free(pa.s);
+        }
         self.dev_xc = try self.rig.input(pa.c);
         self.dev_xs = try self.rig.input(pa.s);
         self.dev_inv = try self.rig.input(std.mem.sliceAsBytes(inv));
@@ -184,8 +205,17 @@ pub const LmD16Topk16Case = struct {
     control: bool = false,
     shape: c.Shape = undefined,
     alpha: f32 = 0.05,
-    dev_xc: u64 = 0, dev_xs: u64 = 0, dev_inv: u64 = 0, dev_w: u64 = 0, dev_ws: u64 = 0,
-    dev_pv: u64 = 0, dev_pi: u64 = 0, dev_pbad: u64 = 0, dev_logits: u64 = 0, dev_out: u64 = 0, dev_ref: u64 = 0,
+    dev_xc: u64 = 0,
+    dev_xs: u64 = 0,
+    dev_inv: u64 = 0,
+    dev_w: u64 = 0,
+    dev_ws: u64 = 0,
+    dev_pv: u64 = 0,
+    dev_pi: u64 = 0,
+    dev_pbad: u64 = 0,
+    dev_logits: u64 = 0,
+    dev_out: u64 = 0,
+    dev_ref: u64 = 0,
     msg: [240]u8 = undefined,
 
     const vt = g.hooks(LmD16Topk16Case);
@@ -213,9 +243,16 @@ pub const LmD16Topk16Case = struct {
         };
     }
 
-    pub fn deinit(self: *LmD16Topk16Case) void { self.rig.deinit(); }
-    pub fn count(self: *const LmD16Topk16Case) usize { return self.shape.rows * 16 * 8; }
-    pub fn reference(_: *LmD16Topk16Case, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
+    pub fn deinit(self: *LmD16Topk16Case) void {
+        self.rig.deinit();
+    }
+    pub fn count(self: *const LmD16Topk16Case) usize {
+        return self.shape.rows * 16 * 8;
+    }
+    pub fn reference(_: *LmD16Topk16Case, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
 
     pub fn prepare(self: *LmD16Topk16Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
         if (shape.rows == 0 or shape.rows > 16 or shape.n < 64 or shape.n % 64 != 0 or shape.k < 128 or shape.k % 128 != 0) return false;
@@ -252,7 +289,10 @@ pub const LmD16Topk16Case = struct {
             xs[3 * pk / 16 + 2] = 0x7f;
         }
         const pa = try packAct(a, xc, xs, shape.rows, pk);
-        defer { a.free(pa.c); a.free(pa.s); }
+        defer {
+            a.free(pa.c);
+            a.free(pa.s);
+        }
         self.dev_xc = try self.rig.input(pa.c);
         self.dev_xs = try self.rig.input(pa.s);
         self.dev_inv = try self.rig.input(std.mem.sliceAsBytes(inv));

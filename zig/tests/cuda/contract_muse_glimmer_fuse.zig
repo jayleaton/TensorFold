@@ -240,9 +240,14 @@ pub const Fuse = struct {
             const z_col = fskZCol(n);
             const split_w = n - z_col;
             var fa: cuda.Args = .{};
-            fa.add(self.dev[10]); fa.add(self.dev[11]); fa.add(fsk_alpha); fa.add(self.dev[12]);
-            fa.add(@as(c_int, @intCast(rows))); fa.add(@as(c_int, @intCast(n)));
-            fa.add(@as(c_int, @intCast(z_col))); fa.add(@as(c_int, @intCast(fsk_splits)));
+            fa.add(self.dev[10]);
+            fa.add(self.dev[11]);
+            fa.add(fsk_alpha);
+            fa.add(self.dev[12]);
+            fa.add(@as(c_int, @intCast(rows)));
+            fa.add(@as(c_int, @intCast(n)));
+            fa.add(@as(c_int, @intCast(z_col)));
+            fa.add(@as(c_int, @intCast(fsk_splits)));
             try cuda.launch.launch(self.fixup.?, .{ .grid = .{ .x = @intCast((rows * (split_w / 2) + 255) / 256) }, .block = .{ .x = 256 } }, self.rig.s, &fa);
             x_in = self.dev[12];
         }

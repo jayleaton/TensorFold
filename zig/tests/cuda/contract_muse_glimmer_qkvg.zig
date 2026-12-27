@@ -17,8 +17,12 @@ const smem2: u32 = 41520;
 const threads2: u32 = 288;
 const qk_eps: f32 = 1e-6;
 
-fn noSums(_: c.Shape) usize { return 0; }
-fn qkDepth(_: c.Shape) usize { return head_dim; }
+fn noSums(_: c.Shape) usize {
+    return 0;
+}
+fn qkDepth(_: c.Shape) usize {
+    return head_dim;
+}
 
 /// Contract for `tf_mg4_rope_cs` (precomputed prompt RoPE cos/sin table) + planted shifted-p0 red control.
 pub const RopeCs = struct {
@@ -40,16 +44,27 @@ pub const RopeCs = struct {
         return .{
             .spec = .{
                 .name = if (self.control) "control: muse_glimmer tf_mg4_rope_cs shifted p0" else "cuda muse_glimmer tf_mg4_rope_cs",
-                .accum = .none, .depth = noSums, .ops = 4, .out = .f32,
+                .accum = .none,
+                .depth = noSums,
+                .ops = 4,
+                .out = .f32,
                 .tiles = .{ .{ .size = 4 }, .{}, .{ .size = 64 } },
                 .served = &served,
             },
-            .ctx = self, .vt = &vt, .control = if (self.control) .shapes else null,
+            .ctx = self,
+            .vt = &vt,
+            .control = if (self.control) .shapes else null,
         };
     }
 
-    pub fn deinit(self: *RopeCs) void { self.rig.gpu.gpa.free(self.inv); self.inv = &.{}; self.rig.deinit(); }
-    pub fn count(self: *const RopeCs) usize { return 2 * self.shape.rows * 64; }
+    pub fn deinit(self: *RopeCs) void {
+        self.rig.gpu.gpa.free(self.inv);
+        self.inv = &.{};
+        self.rig.deinit();
+    }
+    pub fn count(self: *const RopeCs) usize {
+        return 2 * self.shape.rows * 64;
+    }
 
     pub fn prepare(self: *RopeCs, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
         if (shape.rows == 0 or shape.rows > 512 or shape.n != 64) return false;
@@ -226,16 +241,24 @@ pub const QkvgSliding = struct {
         return .{
             .spec = .{
                 .name = if (self.control) "control: muse_glimmer tf_mg4_gemm2_qkvg_sliding told one row fewer" else "cuda muse_glimmer tf_mg4_gemm2_qkvg_sliding",
-                .accum = .f32, .depth = qkDepth, .ops = 8, .out = .bf16,
+                .accum = .f32,
+                .depth = qkDepth,
+                .ops = 8,
+                .out = .bf16,
                 .sums = .{ .bf16 = 0, .why = "bf16 output follows ss^-1/2 so a bf16 sum error is a few output ulps", .exact = false },
                 .tiles = .{ .{ .size = bm }, .{ .size = 4, .step = 4, .min = 4 }, .{ .size = 128, .step = 128, .min = 128 } },
                 .served = &served,
             },
-            .ctx = self, .vt = &vt, .control = if (self.control) .shapes else null,
+            .ctx = self,
+            .vt = &vt,
+            .control = if (self.control) .shapes else null,
         };
     }
 
-    pub fn deinit(self: *QkvgSliding) void { self.freeHost(); self.rig.deinit(); }
+    pub fn deinit(self: *QkvgSliding) void {
+        self.freeHost();
+        self.rig.deinit();
+    }
 
     fn freeHost(self: *QkvgSliding) void {
         const a = self.rig.gpu.gpa;
@@ -358,7 +381,15 @@ pub const QkvgSliding = struct {
 };
 
 const AttnSegsI8 = extern struct {
-    kc: [8]u64, vc: [8]u64, ks: [8]u64, vs: [8]u64, meta: [8]u64, pt: [8]u64, ps: i64, row0: [8]c_int, n: c_int,
+    kc: [8]u64,
+    vc: [8]u64,
+    ks: [8]u64,
+    vs: [8]u64,
+    meta: [8]u64,
+    pt: [8]u64,
+    ps: i64,
+    row0: [8]c_int,
+    n: c_int,
 };
 const QkW = extern struct { q: u64, k: u64, bf16: i32 };
 
@@ -392,13 +423,17 @@ pub const QkvgFull = struct {
         return .{
             .spec = .{
                 .name = if (self.control) "control: muse_glimmer tf_mg4_gemm2_qkvg_full told one row fewer" else "cuda muse_glimmer tf_mg4_gemm2_qkvg_full (frag bit-exact)",
-                .accum = .none, .depth = noSums, .out = .raw,
+                .accum = .none,
+                .depth = noSums,
+                .out = .raw,
                 .replaces = "tf_mg4_gemm2 then tf_mg_qk_kv_fp8_wht",
                 .nan = .{ .stated = "NaN/+Inf/-Inf inv and 0x7f e4m3 weight scale match unfused gemm2 + qk_kv_fp8_wht bytes" },
                 .tiles = .{ .{ .size = bm }, .{ .size = 4, .step = 4, .min = 4 }, .{ .size = 128, .step = 128, .min = 128 } },
                 .served = &served,
             },
-            .ctx = self, .vt = &vt, .control = if (self.control) .shapes else null,
+            .ctx = self,
+            .vt = &vt,
+            .control = if (self.control) .shapes else null,
         };
     }
 
@@ -411,9 +446,16 @@ pub const QkvgFull = struct {
         self.rig.deinit();
     }
 
-    fn arenaBytes(self: *const QkvgFull) usize { return self.np * fp8_ref.fp8_layer_page_bytes; }
-    pub fn count(self: *const QkvgFull) usize { return 2 * self.shape.rows * self.shape.n * head_dim * 2 + self.arenaBytes(); }
-    pub fn reference(_: *QkvgFull, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
+    fn arenaBytes(self: *const QkvgFull) usize {
+        return self.np * fp8_ref.fp8_layer_page_bytes;
+    }
+    pub fn count(self: *const QkvgFull) usize {
+        return 2 * self.shape.rows * self.shape.n * head_dim * 2 + self.arenaBytes();
+    }
+    pub fn reference(_: *QkvgFull, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
 
     pub fn prepare(self: *QkvgFull, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
         if (shape.rows == 0 or shape.rows > 320 or shape.n < 4 or shape.n > 32 or shape.n % 4 != 0 or shape.k == 0 or shape.k % 128 != 0) return false;
@@ -480,9 +522,15 @@ pub const QkvgFull = struct {
         try self.rig.zero(self.base_arena, self.arenaBytes());
         const cb = fp8_ref.page_tokens * fp8_ref.kv_width;
         const src: cuda.qk_rows.Src = .{
-            .q = self.dev[8], .q_ld = @intCast(n), .q_hs = head_dim,
-            .k = self.dev[8] + 2 * qw * 2, .k_ld = @intCast(n), .k_hs = head_dim,
-            .v = self.dev[8] + (2 * qw + kvw) * 2, .v_ld = @intCast(n), .v_hs = head_dim,
+            .q = self.dev[8],
+            .q_ld = @intCast(n),
+            .q_hs = head_dim,
+            .k = self.dev[8] + 2 * qw * 2,
+            .k_ld = @intCast(n),
+            .k_hs = head_dim,
+            .v = self.dev[8] + (2 * qw + kvw) * 2,
+            .v_ld = @intCast(n),
+            .v_hs = head_dim,
         };
         const nw: QkW = .{ .q = self.dev[7], .k = self.dev[7] + head_dim * 4, .bf16 = 0 };
         var sg = std.mem.zeroes(AttnSegsI8);

@@ -16,7 +16,9 @@ const d64_cl_served = [_]c.Shape{ .{ .rows = 65, .n = 4096, .k = 6656 }, .{ .row
 const d96_served = [_]c.Shape{ .{ .rows = 129, .n = 4096, .k = 6656 }, .{ .rows = 160, .n = 8192, .k = 6656 }, .{ .rows = 192, .n = 16384, .k = 6656 } };
 const p2_cl_served = [_]c.Shape{ .{ .rows = 193, .n = 4096, .k = 6656 }, .{ .rows = 224, .n = 8192, .k = 6656 }, .{ .rows = 256, .n = 16384, .k = 6656 } };
 
-fn noSums(_: c.Shape) usize { return 0; }
+fn noSums(_: c.Shape) usize {
+    return 0;
+}
 
 const LmKind = enum { d64, d64_cl, d96, p2_cl };
 
@@ -256,7 +258,7 @@ pub const Set = struct {
         const ref_f = try m.function("tf_mg4_gemm2");
         try ref_f.allowDynamicShared(41520);
         for (&self.cases, 0..) |*x, i| {
-            const kind: LmKind = @enumFromInt(i / 2);
+            const kind: LmKind = @fromBackingInt(@intCast(i / 2));
             const f = try m.function(lmSymbol(kind));
             try f.allowDynamicShared(lmSmem(kind));
             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .fused_f = f, .merge_f = merge_f, .ref_gemm_f = ref_f, .round_k = &self.round_k.?, .pack = &self.pack.?, .kind = kind, .control = i % 2 == 1 };

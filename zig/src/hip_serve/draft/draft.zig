@@ -383,8 +383,16 @@ pub const Draft = struct {
         if (narrow) d.times.narrow_frames += 1 else d.times.wide_frames += 1;
         const chain_gpu = select_pool.canGpuChain(d.tree_nodes, d.t.act, d.w.predecessor_dev, d.w.successor_dev, c.topk, c.rank, items);
         const out = try frame.dispatch(&d.graphs, d.t.graphs, &d.queued, .{
-            .stream = d.t.stream, .arena = &d.arena, .ops = d.t.ops(&d.arena), .net = d.net(), .layout = l,
-            .dev = d.scalars_dev.base(), .streams = items.len, .block = block, .narrow = narrow, .chain_gpu = chain_gpu,
+            .stream = d.t.stream,
+            .arena = &d.arena,
+            .ops = d.t.ops(&d.arena),
+            .net = d.net(),
+            .layout = l,
+            .dev = d.scalars_dev.base(),
+            .streams = items.len,
+            .block = block,
+            .narrow = narrow,
+            .chain_gpu = chain_gpu,
         });
         if (out.chain_bytes > 0 and l.top_ids + out.chain_bytes <= st.len) {
             try d.fetch(l.top_ids, out.chain_dev, out.chain_bytes);

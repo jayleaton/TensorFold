@@ -16,12 +16,41 @@ const fp4 = [16]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -
 
 pub const FskKind = enum { d16, d64, d64_cl, d192, pair2 };
 
-fn fskBm(kind: FskKind) usize { return switch (kind) { .d16 => 16, .d64, .d64_cl => 64, .d192 => 192, .pair2 => 128 }; }
-fn fskBn(kind: FskKind) usize { return if (kind == .d16 or kind == .d64) 64 else 128; }
-fn fskThreads(kind: FskKind) u32 { return switch (kind) { .d16, .d64 => 128, .d64_cl => 256, .pair2 => 288, .d192 => 416 }; }
-fn fskSmem(kind: FskKind) u32 { return switch (kind) { .d16, .d64 => 27712, .d64_cl => 36928, .d192 => 92240, .pair2 => 41520 }; }
+fn fskBm(kind: FskKind) usize {
+    return switch (kind) {
+        .d16 => 16,
+        .d64, .d64_cl => 64,
+        .d192 => 192,
+        .pair2 => 128,
+    };
+}
+fn fskBn(kind: FskKind) usize {
+    return if (kind == .d16 or kind == .d64) 64 else 128;
+}
+fn fskThreads(kind: FskKind) u32 {
+    return switch (kind) {
+        .d16, .d64 => 128,
+        .d64_cl => 256,
+        .pair2 => 288,
+        .d192 => 416,
+    };
+}
+fn fskSmem(kind: FskKind) u32 {
+    return switch (kind) {
+        .d16, .d64 => 27712,
+        .d64_cl => 36928,
+        .d192 => 92240,
+        .pair2 => 41520,
+    };
+}
 fn fskSymbol(kind: FskKind) [:0]const u8 {
-    return switch (kind) { .d16 => "tf_mg4_gemm2_d16_fsk", .d64 => "tf_mg4_gemm2_d64_fsk", .d64_cl => "tf_mg4_gemm2_d64_fsk_cl", .d192 => "tf_mg4_gemm2_d192_fsk", .pair2 => "tf_mg4_gemm2_fsk" };
+    return switch (kind) {
+        .d16 => "tf_mg4_gemm2_d16_fsk",
+        .d64 => "tf_mg4_gemm2_d64_fsk",
+        .d64_cl => "tf_mg4_gemm2_d64_fsk_cl",
+        .d192 => "tf_mg4_gemm2_d192_fsk",
+        .pair2 => "tf_mg4_gemm2_fsk",
+    };
 }
 
 const FskPlan = struct { z_col: usize, splits: usize };
@@ -124,13 +153,25 @@ pub const FskCase = struct {
         const base_name = if (self.kind == .pair2) "tf_mg4_gemm2_d64_fsk (cross-tile batch invariance)" else "tf_mg4_gemm2_fsk (cross-tile batch invariance)";
         return .{
             .spec = .{
-                .name = names[@intFromEnum(self.kind)][@intFromBool(self.control)],
-                .accum = .f32, .depth = stepDepthFsk, .ops = 2, .out = .bf16, .nan = .{ .stated = fsk_rule },
+                .name = names[@backingInt(self.kind)][@intFromBool(self.control)],
+                .accum = .f32,
+                .depth = stepDepthFsk,
+                .ops = 2,
+                .out = .bf16,
+                .nan = .{ .stated = fsk_rule },
                 .replaces = if (self.control) null else base_name,
                 .tiles = .{ .{ .size = fskBm(self.kind) }, .{ .size = fskBn(self.kind), .step = 64, .min = 64 }, .{ .size = 256, .step = 256, .min = 256 } },
-                .served = switch (self.kind) { .d16 => &fsk_d16_served, .d64 => &fsk_d64_served, .d64_cl => &fsk_d64_cl_served, .d192 => &fsk_d192_served, .pair2 => &fsk_p2_served },
+                .served = switch (self.kind) {
+                    .d16 => &fsk_d16_served,
+                    .d64 => &fsk_d64_served,
+                    .d64_cl => &fsk_d64_cl_served,
+                    .d192 => &fsk_d192_served,
+                    .pair2 => &fsk_p2_served,
+                },
             },
-            .ctx = self, .vt = &vt, .control = if (self.control) .shapes else null,
+            .ctx = self,
+            .vt = &vt,
+            .control = if (self.control) .shapes else null,
         };
     }
 
@@ -254,7 +295,9 @@ pub const FskCase = struct {
         const c1 = (x.n - self.plan.z_col + bn_t - 1) / bn_t;
         var a: cuda.Args = .{};
         for ([_]u64{ self.dev_xc, self.dev_xs, self.dev_inv, self.dev_w, self.dev_ws }) |p| a.add(p);
-        a.add(self.alpha); a.add(out); a.add(self.dev_part);
+        a.add(self.alpha);
+        a.add(out);
+        a.add(self.dev_part);
         for ([_]usize{ x.rows, x.n, x.k, self.plan.z_col, self.plan.splits }) |v| a.add(@as(c_int, @intCast(v)));
         if (kind == .d64_cl) {
             const rt_pairs = (rows_t + 1) / 2;
@@ -538,7 +581,7 @@ pub const Set = struct {
         try p2_f.allowDynamicShared(41520);
         try d64_f.allowDynamicShared(27712);
         for (&self.fsk, 0..) |*x, i| {
-            const kind: FskKind = @enumFromInt(i / 2);
+            const kind: FskKind = @fromBackingInt(@intCast(i / 2));
             const f = try m.function(fskSymbol(kind));
             try f.allowDynamicShared(fskSmem(kind));
             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .base_f = if (kind == .pair2) d64_f else p2_f, .fixup_f = fixup_f, .pack = &self.pack.?, .kind = kind, .control = i % 2 == 1 };
@@ -548,7 +591,7 @@ pub const Set = struct {
         try h64_f.allowDynamicShared(27712);
         try h128_f.allowDynamicShared(46144);
         for (&self.head_fsk, 0..) |*x, i| {
-            const kind: head_fsk.HeadFskKind = @enumFromInt(i / 2);
+            const kind: head_fsk.HeadFskKind = @fromBackingInt(@intCast(i / 2));
             const f = try m.function(head_fsk.headSymbol(kind));
             try f.allowDynamicShared(head_fsk.headSmem(kind));
             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .base_f = if (kind == .h128) h64_f else h128_f, .fixup_f = fixup_f, .pack = &self.pack.?, .kind = kind, .control = i % 2 == 1 };

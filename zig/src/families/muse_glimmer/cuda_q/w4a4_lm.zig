@@ -6,7 +6,9 @@ const Args = cuda.Args;
 const Stream = cuda.Stream;
 const W4a4 = w4a4.W4a4;
 
-fn int(x: usize) c_int { return @intCast(x); }
+fn int(x: usize) c_int {
+    return @intCast(x);
+}
 
 /// Fused lm_head + softcap + argmax on pre-quantized two-term rows into Pick[rows].
 pub fn rows2ArgmaxSoftcapPre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, cap: f32, scratch_tp: u64, picks: u64, rows: usize) !void {

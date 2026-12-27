@@ -364,10 +364,14 @@ fn runConvAddNormProj(self: *const Drafter, use_dfuse: bool, use_dfuse2: bool, y
         const iv: u64 = if (ok) ms.q4_inv else 0;
         if (use_dfuse) {
             try kern.W4a4.draft.convAddNormQuant1(q4, self.s, self.resid, y_in, self.dyn, base, norm, self.x, rows, cfg.hidden, cfg.block_size, groups, 1, cfg.conv_k, cfg.eps, c, sf, iv);
-            if (ok) { try kern.W4a4.draft.rows1SkPre(q4, self.s, proj.nvfp4, c, sf, iv, proj.nvfp4.scale, self.dyn, ms.q4_sk, rows); } else try project1(self, proj, self.x, self.dyn, rows);
+            if (ok) {
+                try kern.W4a4.draft.rows1SkPre(q4, self.s, proj.nvfp4, c, sf, iv, proj.nvfp4.scale, self.dyn, ms.q4_sk, rows);
+            } else try project1(self, proj, self.x, self.dyn, rows);
         } else {
             try kern.W4a4.draft.convAddNormQuant2(q4, self.s, self.resid, y_in, self.dyn, base, norm, self.x, rows, cfg.hidden, cfg.block_size, groups, 1, cfg.conv_k, cfg.eps, c, sf, iv);
-            if (ok) { try q4.rows2PreSk(self.s, proj.nvfp4, c, sf, iv, proj.nvfp4.scale, self.dyn, ms.q4_sk, rows); } else try project2(self, proj, self.x, self.dyn, rows);
+            if (ok) {
+                try q4.rows2PreSk(self.s, proj.nvfp4, c, sf, iv, proj.nvfp4.scale, self.dyn, ms.q4_sk, rows);
+            } else try project2(self, proj, self.x, self.dyn, rows);
         }
         return;
     }
