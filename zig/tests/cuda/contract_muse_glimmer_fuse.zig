@@ -11,6 +11,13 @@ const eps: f32 = 1e-5; // config.zig default_rms_eps, the model's rms_norm_eps
 const eps_b: f32 = 1e-6; // the branch norm's eps (post_norm_eps)
 const replaces = "tf_add_rms_rows_bf16h_f32w then tf_mg4_quant_row2";
 const replaces_pre = "tf_rms_rows_bf16, tf_add_rms_rows_bf16h_f32w then tf_mg4_quant_row2";
+const replaces_fsk = "tf_mg4_fixup_fsk, tf_rms_rows_bf16, tf_add_rms_rows_bf16h_f32w then tf_mg4_quant_row2";
+const fsk_splits: usize = 6;
+const fsk_alpha: f32 = 0.73;
+
+fn fskZCol(n: usize) usize {
+    return if (n >= 512) n - 512 else 0;
+}
 
 /// stored: y written, r its own input (in place on odd rows); served: y null and r in place over h, as decode calls it.
 pub const Kind = enum { stored, served };
@@ -31,9 +38,10 @@ const served = [_]c.Shape{
     .{ .rows = 3, .n = 64, .k = 1 },
 };
 
-/// pre: tf_mg4_rms_add_rms_quant2, the branch normed from its input first.
-pub fn spec(kind: Kind, plant: Plant, pre: bool) c.Spec {
-    const names = [2][3][]const u8{ .{
+/// pre: tf_mg4_rms_add_rms_quant2 (and fsk: tf_mg4_rms_add_rms_quant2_fsk consuming FSK partials).
+pub fn spec(kind: Kind, plant: Plant, pre: bool, fsk: bool) c.Spec {
+    const mode: usize = if (fsk) 2 else @intFromBool(pre);
+    const names = [3][3][]const u8{ .{
         if (kind == .stored) "cuda muse_glimmer tf_mg4_add_rms_quant2 (add, RMS norm, two-term rows; y stored)" else "cuda muse_glimmer tf_mg4_add_rms_quant2 (served: y null, r in place)",
         "control: muse_glimmer tf_mg4_add_rms_quant2 told width - 64",
         "control: muse_glimmer tf_mg4_add_rms_quant2 told one row fewer",
@@ -41,13 +49,17 @@ pub fn spec(kind: Kind, plant: Plant, pre: bool) c.Spec {
         if (kind == .stored) "cuda muse_glimmer tf_mg4_rms_add_rms_quant2 (branch norm, add, RMS norm, two-term rows; y stored)" else "cuda muse_glimmer tf_mg4_rms_add_rms_quant2 (served: y null, r in place)",
         "control: muse_glimmer tf_mg4_rms_add_rms_quant2 told width - 64",
         "control: muse_glimmer tf_mg4_rms_add_rms_quant2 told one row fewer",
+    }, .{
+        if (kind == .stored) "cuda muse_glimmer tf_mg4_rms_add_rms_quant2_fsk (FSK fixup, branch norm, add, RMS norm, two-term rows; y stored)" else "cuda muse_glimmer tf_mg4_rms_add_rms_quant2_fsk (served: y null, r in place)",
+        "control: muse_glimmer tf_mg4_rms_add_rms_quant2_fsk told width - 64",
+        "control: muse_glimmer tf_mg4_rms_add_rms_quant2_fsk told one row fewer",
     } };
     return .{
-        .name = names[@intFromBool(pre)][@backingInt(plant)],
+        .name = names[mode][@backingInt(plant)],
         .accum = .none,
         .depth = noSums,
         .out = .raw,
-        .replaces = if (pre) replaces_pre else replaces,
+        .replaces = if (fsk) replaces_fsk else if (pre) replaces_pre else replaces,
         .nan = .{ .stated = rule },
         .tiles = .{ .{ .size = quant.bm }, .{ .size = 128, .step = 64, .min = 64 }, .{} },
         .served = &served,
@@ -60,14 +72,16 @@ pub const Fuse = struct {
     rig: rig_.Rig,
     f: cuda.Function,
     quant2: cuda.Function,
+    fixup: ?cuda.Function = null,
     norms: *const cuda.norms.Norms,
     kind: Kind,
     plant: Plant = .none,
     pre: bool = false,
+    fsk: bool = false,
     shape: c.Shape = undefined,
     alias: bool = false,
     r: []u16 = &.{},
-    dev: [10]u64 = @splat(0), // x, r, w, h, y, codes, scales, inv; pre: wb, the baseline's branch row
+    dev: [13]u64 = @splat(0), // x, r, w, h, y, codes, scales, inv; pre: wb, branch; fsk: partials, fsk_inv, x_fixed
     base: [5]u64 = @splat(0), // h, y, codes, scales, inv
     want: std.ArrayList(u8) = .empty,
     msg: [240]u8 = undefined,
@@ -75,7 +89,7 @@ pub const Fuse = struct {
     const vt = g.hooks(Fuse);
 
     pub fn kernel(self: *Fuse) g.Kernel {
-        return .{ .spec = spec(self.kind, self.plant, self.pre), .ctx = self, .vt = &vt, .control = if (self.plant != .none) .shapes else null };
+        return .{ .spec = spec(self.kind, self.plant, self.pre, self.fsk), .ctx = self, .vt = &vt, .control = if (self.plant != .none) .shapes else null };
     }
 
     pub fn deinit(self: *Fuse) void {
@@ -145,6 +159,25 @@ pub const Fuse = struct {
             self.dev[8] = try self.rig.input(std.mem.sliceAsBytes(w));
             self.dev[9] = try self.rig.scratch(sz[0]);
         }
+        if (self.fsk) {
+            const z_col = fskZCol(n);
+            const split_w = n - z_col;
+            const part = try a.alloc(f32, fsk_splits * shape.rows * split_w);
+            defer a.free(part);
+            for (part) |*v| v.* = rng.floatNorm(f32) * 0.5;
+            if (fill == .nonfinite and shape.rows >= 3) {
+                part[3] = std.math.nan(f32);
+                part[2 * split_w + 7] = std.math.inf(f32);
+            }
+            self.dev[10] = try self.rig.input(std.mem.sliceAsBytes(part));
+            if (self.stored()) {
+                const fi = try a.alloc(f32, shape.rows);
+                defer a.free(fi);
+                for (fi) |*v| v.* = 0.25 + rng.float(f32) * 1.5;
+                self.dev[11] = try self.rig.input(std.mem.sliceAsBytes(fi));
+            } else self.dev[11] = 0;
+            self.dev[12] = try self.rig.scratch(sz[0]);
+        }
         return true;
     }
 
@@ -160,6 +193,13 @@ pub const Fuse = struct {
         if (rows > 0 and width > 0) {
             var a: cuda.Args = .{};
             a.add(self.dev[0]);
+            if (self.fsk) {
+                a.add(self.dev[10]);
+                a.add(self.dev[11]);
+                a.add(fsk_alpha);
+                a.add(@as(c_int, @intCast(fskZCol(width))));
+                a.add(@as(c_int, @intCast(fsk_splits)));
+            }
             if (self.pre) {
                 a.add(self.dev[8]);
                 a.add(eps_b);
@@ -168,7 +208,8 @@ pub const Fuse = struct {
             a.add(@as(c_int, @intCast(width)));
             a.add(eps);
             for (self.dev[5..8]) |p| a.add(p);
-            try cuda.launch.launch(self.f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 }, .shared = @intCast(width * 2) }, self.rig.s, &a);
+            const nt: u32 = if (self.fsk) 512 else 256;
+            try cuda.launch.launch(self.f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = nt }, .shared = @intCast(width * 2) }, self.rig.s, &a);
         }
         try self.rig.s.synchronize();
     }
@@ -193,8 +234,20 @@ pub const Fuse = struct {
         for (self.base, sz) |p, len| try self.buffer(p, len).upload(0, poison[0..len]);
         const rows = self.shape.rows;
         const n = self.shape.n;
-        const branch = if (self.pre) self.dev[9] else self.dev[0];
-        if (self.pre) try self.norms.rms(self.rig.s, self.dev[0], .bf16, self.dev[8], branch, .bf16, rows, n, eps_b);
+        var x_in = self.dev[0];
+        if (self.fsk) {
+            try self.rig.gpu.d.check(self.rig.gpu.d.api.cuMemcpyDtoDAsync_v2(self.dev[12], self.dev[0], sz[0], self.rig.s.handle), "cuMemcpyDtoDAsync");
+            const z_col = fskZCol(n);
+            const split_w = n - z_col;
+            var fa: cuda.Args = .{};
+            fa.add(self.dev[10]); fa.add(self.dev[11]); fa.add(fsk_alpha); fa.add(self.dev[12]);
+            fa.add(@as(c_int, @intCast(rows))); fa.add(@as(c_int, @intCast(n)));
+            fa.add(@as(c_int, @intCast(z_col))); fa.add(@as(c_int, @intCast(fsk_splits)));
+            try cuda.launch.launch(self.fixup.?, .{ .grid = .{ .x = @intCast((rows * (split_w / 2) + 255) / 256) }, .block = .{ .x = 256 } }, self.rig.s, &fa);
+            x_in = self.dev[12];
+        }
+        const branch = if (self.pre) self.dev[9] else x_in;
+        if (self.pre) try self.norms.rms(self.rig.s, x_in, .bf16, self.dev[8], branch, .bf16, rows, n, eps_b);
         try self.norms.addRmsH(self.rig.s, branch, self.dev[1], self.dev[2], .f32, self.base[0], self.base[1], null, rows, n, eps);
         var q: cuda.Args = .{};
         q.add(self.base[1]);
@@ -245,7 +298,7 @@ pub const Fuse = struct {
         if (std.mem.indexOfDiff(u8, got, want)) |at| {
             const where = try a.dupe(u8, try self.locate(at));
             defer a.free(where);
-            return try std.fmt.bufPrint(&self.msg, "byte {d} ({s}) differs from {s}'s", .{ at, where, if (self.pre) replaces_pre else replaces });
+            return try std.fmt.bufPrint(&self.msg, "byte {d} ({s}) differs from {s}'s", .{ at, where, if (self.fsk) replaces_fsk else if (self.pre) replaces_pre else replaces });
         }
         for (0..self.shape.rows * self.shape.n) |i| if (c.classOf(c.read(.bf16, got, i)) != .finite) return null;
         return try std.fmt.bufPrint(&self.msg, "no h is non-finite: the plants prove nothing", .{});

@@ -11,27 +11,35 @@ const g = contract.gates;
 const threads = contract.reference_threads;
 const fp4 = [16]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
 
-pub const HeadFskKind = enum { h64, h128, h192 };
+pub const HeadFskKind = enum { h16, h64, h96, h128, h192 };
 
 pub fn headBm(kind: HeadFskKind) usize {
     return switch (kind) {
+        .h16 => 16,
         .h64 => 64,
+        .h96 => 96,
         .h128 => 128,
         .h192 => 192,
     };
 }
 
+pub fn headBn(kind: HeadFskKind) usize {
+    return if (kind == .h96) 128 else 64;
+}
+
 pub fn headThreads(kind: HeadFskKind) u32 {
     return switch (kind) {
-        .h64 => 128,
-        .h128 => 288,
+        .h16, .h64 => 128,
+        .h96, .h128 => 288,
         .h192 => 416,
     };
 }
 
 pub fn headSmem(kind: HeadFskKind) u32 {
     return switch (kind) {
-        .h64 => 27712,
+        .h16 => 27712,
+        .h64 => 41520,
+        .h96 => 92224,
         .h128 => 46144,
         .h192 => 80720,
     };
@@ -39,7 +47,9 @@ pub fn headSmem(kind: HeadFskKind) u32 {
 
 pub fn headSymbol(kind: HeadFskKind) [:0]const u8 {
     return switch (kind) {
+        .h16 => "tf_mg4_gemm2_head128_16_fsk",
         .h64 => "tf_mg4_gemm2_head128_64_fsk",
+        .h96 => "tf_mg4_gemm2_head128_96_fsk",
         .h128 => "tf_mg4_gemm2_head128_128_fsk",
         .h192 => "tf_mg4_gemm2_head128_192_fsk",
     };
@@ -50,7 +60,7 @@ const FskPlan = struct { z_col: usize, splits: usize };
 fn headPlanFor(n: usize, k: usize) FskPlan {
     if (n == 6656 and k == 4096) return .{ .z_col = 6144, .splits = 8 };
     const z_col = if (n > 128) ((n - 128) / 128) * 128 else 0;
-    const splits: usize = if (k >= 1024 and (k / 128) % 8 == 0) 8 else if (k >= 512 and (k / 128) % 4 == 0) 4 else 2;
+    const splits: usize = if (k >= 512 and (k / 128) % 4 == 0) 4 else 2;
     return .{ .z_col = z_col, .splits = splits };
 }
 
@@ -79,7 +89,8 @@ fn putNibble(codes: []u8, i: usize, v: u8) void {
 }
 
 const fsk_rule = "FP4 codes hold no NaN: NaN, +Inf, -Inf in inv_head and 0x7f e4m3 scale in a row and weight column; output class matches float64";
-const head_64_served = [_]c.Shape{ .{ .rows = 1, .n = 6656, .k = 4096 }, .{ .rows = 64, .n = 6656, .k = 4096 } };
+const head_16_served = [_]c.Shape{ .{ .rows = 1, .n = 6656, .k = 4096 }, .{ .rows = 16, .n = 6656, .k = 4096 } };
+const head_64_served = [_]c.Shape{ .{ .rows = 17, .n = 6656, .k = 4096 }, .{ .rows = 64, .n = 6656, .k = 4096 } };
 const head_128_served = [_]c.Shape{ .{ .rows = 65, .n = 6656, .k = 4096 }, .{ .rows = 128, .n = 6656, .k = 4096 }, .{ .rows = 256, .n = 6656, .k = 4096 } };
 const head_192_served = [_]c.Shape{ .{ .rows = 129, .n = 6656, .k = 4096 }, .{ .rows = 192, .n = 6656, .k = 4096 } };
 
@@ -128,12 +139,15 @@ pub const HeadFskCase = struct {
     const vt = g.hooks(HeadFskCase);
 
     pub fn kernel(self: *HeadFskCase) g.Kernel {
-        const names = [3][2][]const u8{
-            .{ "cuda muse_glimmer tf_mg4_gemm2_head128_64_fsk (batch-invariant FSK head128 64x64)", "control: muse_glimmer tf_mg4_gemm2_head128_64_fsk missing last split" },
+        const names = [5][2][]const u8{
+            .{ "cuda muse_glimmer tf_mg4_gemm2_head128_16_fsk (batch-invariant FSK head128 16x64 KS=2)", "control: muse_glimmer tf_mg4_gemm2_head128_16_fsk missing last split" },
+            .{ "cuda muse_glimmer tf_mg4_gemm2_head128_64_fsk (batch-invariant FSK head128 64x64 KS=2)", "control: muse_glimmer tf_mg4_gemm2_head128_64_fsk missing last split" },
+            .{ "cuda muse_glimmer tf_mg4_gemm2_head128_96_fsk (batch-invariant FSK head128 96x128 KS=2)", "control: muse_glimmer tf_mg4_gemm2_head128_96_fsk missing last split" },
             .{ "cuda muse_glimmer tf_mg4_gemm2_head128_128_fsk (batch-invariant FSK head128 128x64)", "control: muse_glimmer tf_mg4_gemm2_head128_128_fsk missing last split" },
             .{ "cuda muse_glimmer tf_mg4_gemm2_head128_192_fsk (batch-invariant FSK head128 192x64)", "control: muse_glimmer tf_mg4_gemm2_head128_192_fsk missing last split" },
         };
         const base_name = if (self.kind == .h128) "tf_mg4_gemm2_head128_64_fsk (cross-tile batch invariance)" else "tf_mg4_gemm2_head128_128_fsk (cross-tile batch invariance)";
+        const bn = headBn(self.kind);
         return .{
             .spec = .{
                 .name = names[@intFromEnum(self.kind)][@intFromBool(self.control)],
@@ -143,11 +157,12 @@ pub const HeadFskCase = struct {
                 .out = .bf16,
                 .nan = .{ .stated = fsk_rule },
                 .replaces = if (self.control) null else base_name,
-                .tiles = .{ .{ .size = headBm(self.kind) }, .{ .size = 64, .step = 64, .min = 64 }, .{ .size = 256, .step = 256, .min = 256 } },
+                .tiles = .{ .{ .size = headBm(self.kind) }, .{ .size = bn, .step = bn, .min = bn }, .{ .size = 256, .step = 256, .min = 256 } },
                 .served = switch (self.kind) {
+                    .h16 => &head_16_served,
                     .h64 => &head_64_served,
+                    .h96, .h192 => &head_192_served,
                     .h128 => &head_128_served,
-                    .h192 => &head_192_served,
                 },
             },
             .ctx = self,
@@ -184,7 +199,8 @@ pub const HeadFskCase = struct {
     }
 
     pub fn prepare(self: *HeadFskCase, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
-        if (shape.rows == 0 or shape.n < 64 or shape.n % 64 != 0 or shape.k < 256 or shape.k % 256 != 0) return false;
+        const bn = headBn(self.kind);
+        if (shape.rows == 0 or shape.n < bn or shape.n % bn != 0 or shape.k < 256 or shape.k % 256 != 0) return false;
         self.free();
         self.rig.reset();
         self.shape = shape;
@@ -270,16 +286,17 @@ pub const HeadFskCase = struct {
     fn launchHeadFsk(self: *HeadFskCase, f: cuda.Function, kind: HeadFskKind, out: u64, plant: bool) !void {
         const x = self.shape;
         const bm_t = headBm(kind);
+        const bn_t = headBn(kind);
         const rows_t = (x.rows + bm_t - 1) / bm_t;
-        const c0 = self.plan.z_col / 64;
-        const c1 = (x.n - self.plan.z_col + 63) / 64;
-        const grid: u32 = @intCast((c0 + self.plan.splits * c1) * rows_t);
+        const c0 = self.plan.z_col / bn_t;
+        const c1 = (x.n - self.plan.z_col + bn_t - 1) / bn_t;
         var a: cuda.Args = .{};
         for ([_]u64{ self.dev_xc, self.dev_xs, self.dev_inv, self.dev_w, self.dev_ws }) |p| a.add(p);
         a.add(self.alpha);
         a.add(out);
         a.add(self.dev_part);
         for ([_]usize{ x.rows, x.n, x.k, self.plan.z_col, self.plan.splits }) |v| a.add(@as(c_int, @intCast(v)));
+        const grid: u32 = @intCast((c0 + self.plan.splits * c1) * rows_t);
         try cuda.launch.launch(f, .{ .grid = .{ .x = grid }, .block = .{ .x = headThreads(kind) }, .shared = headSmem(kind) }, self.rig.s, &a);
         const fix_splits = if (plant) self.plan.splits - 1 else self.plan.splits;
         const total_pairs = x.rows * ((x.n - self.plan.z_col) / 2);

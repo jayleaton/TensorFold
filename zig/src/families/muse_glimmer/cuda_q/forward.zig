@@ -248,8 +248,8 @@ const Pass = struct {
         };
         var row0: usize = 0;
         var at: usize = 0;
-        while (at < p.chains.len) : (at += kern.max_segs) {
-            const group = p.chains[at..@min(p.chains.len, at + kern.max_segs)];
+        while (at < p.chains.len) : (at += kern.kv8_mod.max_segs) {
+            const group = p.chains[at..@min(p.chains.len, at + kern.kv8_mod.max_segs)];
             var sg = std.mem.zeroes(kern.AttnSegsI8);
             var rows: usize = 0;
             for (group, 0..) |ch, j| {
@@ -379,18 +379,18 @@ pub fn forwardEx(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const C
     try fmeta.uploadMeta(m, s, chains, rows, any_tree);
 
     // Single-chain/tree decode/verify (rows 1..16): replay slot-independent CUDA graph.
-    const use_graph = !prompt and !skip_softcap and fused_picks == 0 and chains.len == 1 and head0 == 0 and heads == rows and rows <= 16;
+    const use_graph = !prompt and (!skip_softcap or fused_picks != 0) and chains.len == 1 and head0 == 0 and heads == rows and rows <= 16;
     if (use_graph) {
         const ch = chains[0];
         const g_slot = if (any_tree) &m.tree_graphs[rows] else &m.graphs[rows];
         try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(m.s.cur_pt, m.tableOf(ch.slot), m.perSlot() * 4, s.handle), "cuMemcpyDtoDAsync");
-        if (g_slot.* == null or m.graph_taps != m.n_taps) {
-            if (m.graph_taps != m.n_taps) m.clearGraphs();
+        if (g_slot.* == null or m.graph_taps != m.n_taps or m.graph_picks != fused_picks) {
+            if (m.graph_taps != m.n_taps or m.graph_picks != fused_picks) m.clearGraphs();
             // Warm up once before capturing
-            try forwardBody(m, k, s, chains, rows, false, 0, rows, true, false, 0, any_tree);
+            try forwardBody(m, k, s, chains, rows, false, 0, rows, true, skip_softcap, fused_picks, any_tree);
             try s.synchronize();
             try cuda.graph.beginCapture(s, .thread_local);
-            forwardBody(m, k, s, chains, rows, false, 0, rows, true, false, 0, any_tree) catch |err| {
+            forwardBody(m, k, s, chains, rows, false, 0, rows, true, skip_softcap, fused_picks, any_tree) catch |err| {
                 if (cuda.graph.endCapture(s)) |g| {
                     var gg = g;
                     gg.deinit();
@@ -401,6 +401,7 @@ pub fn forwardEx(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const C
             defer g.deinit();
             g_slot.* = try g.instantiate();
             m.graph_taps = m.n_taps;
+            m.graph_picks = fused_picks;
             // Warm-up already computed this round outputs and staged tap_out; scatter taps and return!
             try fmeta.scatterTaps(m, s, ch);
             return;
@@ -631,6 +632,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             const ow = l.o.nvfp4;
             try k.w4a4.?.rows2PreRmsAddRmsQuant2(s, ow, x.y, x.y + rows_128 * qw, 0, ow.scale / attn_q2_g, x.o, l.post_attn_norm, cfg.post_norm_eps, cur_h, l.pre_ffn_norm, cur_h, cur_rows, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv, x.q4_row_state);
         } else {
+            var o_fsk: ?kern.W4a4.FskPending = null;
             if (attn_q2) {
                 const rows_128 = (cur_rows + 127) / 128 * 128;
                 const ow = l.o.nvfp4;
@@ -638,13 +640,15 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             } else if (use_o_head2) {
                 const o_in = if (ag == null) x.att else x.y;
                 const o_gate: u64 = if (ag == null) gate_at else 0;
-                try k.w4a4.?.oHead2Sk(s, o_in, o_gate, gate_ld, l.o.nvfp4, x.q4_codes, x.q4_scales, x.xs, x.o, if (prompt) 0 else x.q4_sk, cur_rows);
+                o_fsk = try k.w4a4.?.oHead2SkDefer(s, o_in, o_gate, gate_ld, l.o.nvfp4, x.q4_codes, x.q4_scales, x.xs, x.o, if (prompt) 0 else x.q4_sk, cur_rows, !prompt and two != null);
             } else {
                 if (ag == null) try k.act.outputGate(s, x.att, gate_at, gate_ld, c.head_dim, x.y, null, cur_rows, w.q_heads, c.head_dim);
                 try p.attnProject(l.o, false, x.y, x.o, cur_rows);
             }
             if (two != null) {
-                try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_attn_norm, cfg.post_norm_eps, cur_h, l.pre_ffn_norm, cur_h, null, cur_rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
+                if (o_fsk) |fp| {
+                    try k.w4a4.?.rmsAddRmsQuant2Fsk(s, x.o, fp, l.post_attn_norm, cfg.post_norm_eps, cur_h, l.pre_ffn_norm, cur_h, null, cur_rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
+                } else try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_attn_norm, cfg.post_norm_eps, cur_h, l.pre_ffn_norm, cur_h, null, cur_rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
             } else try k.norms.rmsAddRmsH(s, x.o, l.post_attn_norm, cfg.post_norm_eps, cur_h, l.pre_ffn_norm, x.x, null, cur_rows, c.hidden, cfg.rms_norm_eps);
         }
 
@@ -660,7 +664,9 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         } else false;
         const next_head_q2 = li + 1 == w.layers.len and heads == rows and head0 == 0 and (!prompt or chains.len == 1) and
             k.mlp4 == .two and k.w4a4 != null and w.head == .nvfp4 and kern.W4a4.eligible2(w.head.nvfp4);
+        const fuse_next = next_qkvg or next_qg or next_head_q2;
         var post_fused = false;
+        var down_fsk: ?kern.W4a4.FskPending = null;
         const w4a4 = if (mlp4) mlpW4a4(l) else null;
         if (two) |gu| {
             // Fused gate|up + SwiGLU + two-term NVFP4 quant (g = 4 / down.act) into x.y -> down (Last-K fused on prompt, FSK on decode).
@@ -678,7 +684,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
                 } else if (prompt) {
                     try k.w4a4.?.rows2Pre(s, down, codes_out, sf_out, 0, down.scale / g_out, x.o, cur_rows);
                 } else {
-                    try k.w4a4.?.rows2PreSk(s, down, codes_out, sf_out, 0, down.scale / g_out, x.o, x.q4_sk, cur_rows);
+                    down_fsk = try k.w4a4.?.rows2PreSkDefer(s, down, codes_out, sf_out, 0, down.scale / g_out, x.o, x.q4_sk, cur_rows, fuse_next);
                 }
             } else if ((prompt or cur_rows > 16) and k.down4 == .two and l.mlp_down == .nvfp4 and kern.W4a4.eligible2(l.mlp_down.nvfp4)) {
                 try k.w4a4.?.gateUp2RowsAmax(m.d, s, gu[0], gu[1], x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, cur_rows);
@@ -700,8 +706,11 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         } else try p.mlpW4a16(l, mg, mu, cur_rows);
         // Post-FFN norm, residual add, and next input (or final) norm; fuse next two-term attention/head quant when active.
         if (!post_fused) {
-            if (next_qkvg or next_qg or next_head_q2) {
-                try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, cur_h, next_norm, cur_h, if (next_qg) x.x else null, cur_rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
+            if (fuse_next) {
+                const next_y: ?u64 = if (next_qkvg or next_head_q2) null else x.x;
+                if (down_fsk) |fp| {
+                    try k.w4a4.?.rmsAddRmsQuant2Fsk(s, x.o, fp, l.post_ffn_norm, cfg.post_norm_eps, cur_h, next_norm, cur_h, next_y, cur_rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
+                } else try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, cur_h, next_norm, cur_h, next_y, cur_rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
                 pre_q2 = true;
             } else {
                 try k.norms.rmsAddRmsH(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, cur_h, next_norm, x.x, null, cur_rows, c.hidden, cfg.rms_norm_eps);
@@ -726,7 +735,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         }
         hx = x.r;
     }
-    if (fused_picks != 0 and k.mlp4 == .two and k.w4a4 != null and w.head == .nvfp4 and kern.W4a4.eligible2(w.head.nvfp4) and heads > 64) {
+    if (fused_picks != 0 and k.mlp4 == .two and k.w4a4 != null and w.head == .nvfp4 and kern.W4a4.eligible2(w.head.nvfp4)) {
         if (pre_q2) {
             try k.w4a4.?.rows2ArgmaxSoftcapPre(s, w.head.nvfp4, x.q4_codes, x.q4_scales, x.q4_inv, cfg.final_logit_softcapping, x.logits, fused_picks, heads);
         } else {
@@ -735,6 +744,14 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         return;
     }
     if (k.mlp4 == .two and k.w4a4 != null and w.head == .nvfp4 and kern.W4a4.eligible2(w.head.nvfp4)) {
+        if (!skip_softcap and heads > 16) {
+            if (pre_q2) {
+                try k.w4a4.?.rows2PreSoftcap(s, w.head.nvfp4, x.q4_codes, x.q4_scales, x.q4_inv, cfg.final_logit_softcapping, x.logits, heads);
+            } else {
+                try k.w4a4.?.rows2Softcap(s, w.head.nvfp4, hx, x.q4_codes, x.q4_scales, x.q4_inv, cfg.final_logit_softcapping, x.logits, heads);
+            }
+            return;
+        }
         if (pre_q2) {
             try k.w4a4.?.rows2Pre(s, w.head.nvfp4, x.q4_codes, x.q4_scales, x.q4_inv, w.head.nvfp4.scale, x.logits, heads);
         } else {

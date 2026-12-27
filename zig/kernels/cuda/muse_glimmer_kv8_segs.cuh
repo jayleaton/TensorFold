@@ -1,6 +1,7 @@
 // Batched multi-row decode/verify GQA attention over paged i8_wht KV caches (supports chain and tree masks).
 #pragma once
 
+#include "common/l2_policy.cuh"
 #include "muse_glimmer_kv8_gqa.cuh"
 
 namespace tf_mg_kv8 {
@@ -53,13 +54,13 @@ __device__ __forceinline__ void gqa_segs_i8_wht(const GqaSegsI8& sg, const __nv_
 
     const int r0 = g, r1 = g + 8;
     const int pos0 = p0 + r0, pos1 = p0 + r1;
-    const __nv_bfloat16* q_seg = q + static_cast<int64_t>(row_base) * H * D;
     __nv_bfloat16* out_seg = out + static_cast<int64_t>(row_base) * H * D;
 
     uint32_t qa[4][4];
     float sq0, sq1;
+    tf_common::pdl_wait_ptrs(q, kc, vc, ks_ptr, vs_ptr);
     {
-        const char* qb = reinterpret_cast<const char*>(q_seg + static_cast<int64_t>(head) * D + 4 * qd);
+        const char* qb = reinterpret_cast<const char*>(q + static_cast<int64_t>(row_base) * H * D + static_cast<int64_t>(head) * D + 4 * qd);
         const int64_t ld = static_cast<int64_t>(H) * D * 2;
         float mx[2] = {0.0f, 0.0f}, inv[2];
         auto load = [&](int s, int k) {
@@ -219,6 +220,7 @@ __device__ __forceinline__ void gqa_segs_i8_wht(const GqaSegsI8& sg, const __nv_
             *reinterpret_cast<uint2*>(out_seg + static_cast<int64_t>(row) * H * D + d) =
                 make_uint2(pack(y0, y1), pack(y2, y3));
         }
+    tf_common::pdl_launch();
 }
 
 }  // namespace tf_mg_kv8

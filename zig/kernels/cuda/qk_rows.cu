@@ -139,8 +139,8 @@ extern "C" __global__ void __launch_bounds__(128) tf_qk_rows_w(const QkSrc in, c
     }
 }
 
-// tf_qk_rows_w (dim 128) with separate rope_pos (tree depth position) and kv_pos (ring write position).
-extern "C" __global__ void __launch_bounds__(128) tf_qk_rows_w_tree(
+// tf_qk_rows_w (dim 128) with separate rope_pos (tree depth) and kv_pos (ring write): 1 CTA/row, 9 warps, SMEM cos/sin.
+extern "C" __global__ void __launch_bounds__(288) tf_qk_rows_w_tree(
     const QkSrc in, const QkW nw, const float* inv,
     const int* __restrict__ rope_pos, const int* __restrict__ kv_pos, const int* __restrict__ slot,
     const QkDst dst, __nv_bfloat16* kc, __nv_bfloat16* vc,
@@ -149,75 +149,90 @@ extern "C" __global__ void __launch_bounds__(128) tf_qk_rows_w_tree(
     asm volatile("griddepcontrol.wait;\n" ::: "memory");
     asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 #endif
-    constexpr int D = 128, J = D / 32;
-    const int lane = threadIdx.x & 31;
+    constexpr int D = 128;
+    __shared__ float s_cos[64], s_sin[64];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int64_t r = blockIdx.x;
-    const int hd = blockIdx.y * 4 + (threadIdx.x >> 5);
-    if (hd >= h + (in.v != nullptr ? 2 * hk : hk)) return;
-    const __nv_bfloat16* src = head_src(in, r, hd, h, hk);
     const int rp = rope_pos[r];
     const int kp = kv_pos[r];
-    __nv_bfloat16 raw[J];
-#pragma unroll
-    for (int j = 0; j < J; ++j) raw[j] = src[lane + 32 * j];
-    float c[2], sn[2], w[J];
-    const bool qk = hd < h + hk;
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        c[j] = sn[j] = 0.f;
-        if (qk && inv != nullptr) rope_at(nullptr, nullptr, inv, rp, D, lane + 32 * j, c[j], sn[j]);
-    }
-#pragma unroll
-    for (int j = 0; j < J; ++j) {
-        w[j] = qk && nw.q != nullptr ? wv(nw, hd >= h, lane + 32 * j) : 0.f;
+    if (inv != nullptr) {
+        if (tid < 64) {
+            const float a = __fmul_rn(static_cast<float>(rp), inv[tid]);
+            s_cos[tid] = cosf(a);
+            s_sin[tid] = sinf(a);
+        }
+        __syncthreads();
     }
     const int64_t pl = kp < len ? kp : kp % len;
     const int64_t at = slot != nullptr ? static_cast<int64_t>(slot[r]) * len + pl : pl;
-    if (hd >= h + hk) {
-        const int k = hd - h - hk;
-#pragma unroll
-        for (int j = 0; j < J; ++j) {
-            if (dst.v != nullptr) dst.v[r * dst.v_ld + k * dst.v_hs + lane + 32 * j] = raw[j];
-            if (vc != nullptr) vc[(at * hk + k) * D + lane + 32 * j] = raw[j];
-        }
-        return;
-    }
-    float x[J], y[J], yp[J];
-#pragma unroll
-    for (int j = 0; j < J; ++j) x[j] = __bfloat162float(raw[j]), y[j] = x[j], yp[j] = 0.f;
-    if (nw.q != nullptr) {
-        float part[J];
-#pragma unroll
-        for (int j = 0; j < J; ++j) part[j] = __fmul_rn(x[j], x[j]);
-        for (int m = 16; m > 0; m >>= 1)
-#pragma unroll
-            for (int j = 0; j < J; ++j) part[j] = __fadd_rn(part[j], __shfl_xor_sync(0xFFFFFFFFu, part[j], m));
-        float s = 0.f;
-#pragma unroll
-        for (int j = 0; j < J; ++j) s = __fadd_rn(s, part[j]);
-        const float rstd = tf_common::rms_scale(s, D, eps);
-#pragma unroll
-        for (int j = 0; j < J; ++j) {
-            y[j] = __fmul_rn(__fmul_rn(x[j], rstd), w[j]);
-            yp[j] = __fmul_rn(__fmul_rn(x[j ^ 2], rstd), w[j ^ 2]);
-        }
-    } else {
-#pragma unroll
-        for (int j = 0; j < J; ++j) yp[j] = x[j ^ 2];
-    }
+    const int total_heads = h + (in.v != nullptr ? 2 * hk : hk);
+    const int d0 = 4 * lane;
+    float c[4] = {0.f, 0.f, 0.f, 0.f}, sn[4] = {0.f, 0.f, 0.f, 0.f};
     if (inv != nullptr) {
-#pragma unroll
-        for (int j = 0; j < J; ++j) y[j] = __fadd_rn(__fmul_rn(y[j], c[j & 1]), __fmul_rn(j < 2 ? -yp[j] : yp[j], sn[j & 1]));
+        const int c0 = d0 & 63;
+        const float4 cv = *reinterpret_cast<const float4*>(s_cos + c0);
+        const float4 sv = *reinterpret_cast<const float4*>(s_sin + c0);
+        c[0] = cv.x, c[1] = cv.y, c[2] = cv.z, c[3] = cv.w;
+        sn[0] = sv.x, sn[1] = sv.y, sn[2] = sv.z, sn[3] = sv.w;
     }
+    float wq[4] = {0.f, 0.f, 0.f, 0.f}, wk[4] = {0.f, 0.f, 0.f, 0.f};
+    if (nw.q != nullptr) {
+        if (!nw.bf16) {
+            const float4 qv = *reinterpret_cast<const float4*>(static_cast<const float*>(nw.q) + d0);
+            const float4 kv = *reinterpret_cast<const float4*>(static_cast<const float*>(nw.k) + d0);
+            wq[0] = qv.x, wq[1] = qv.y, wq[2] = qv.z, wq[3] = qv.w;
+            wk[0] = kv.x, wk[1] = kv.y, wk[2] = kv.z, wk[3] = kv.w;
+        } else {
 #pragma unroll
-    for (int j = 0; j < J; ++j) {
-        const __nv_bfloat16 out = __float2bfloat16_rn(y[j]);
+            for (int e = 0; e < 4; ++e) wq[e] = wv(nw, false, d0 + e), wk[e] = wv(nw, true, d0 + e);
+        }
+    }
+    const bool lo = lane < 16;
+    for (int hd = warp; hd < total_heads; hd += 9) {
+        const __nv_bfloat16* src = head_src(in, r, hd, h, hk);
+        const uint2 raw = *reinterpret_cast<const uint2*>(src + d0);
+        if (hd >= h + hk) {
+            const int k = hd - h - hk;
+            if (dst.v != nullptr) *reinterpret_cast<uint2*>(dst.v + r * dst.v_ld + k * dst.v_hs + d0) = raw;
+            if (vc != nullptr) *reinterpret_cast<uint2*>(vc + (at * hk + k) * D + d0) = raw;
+            continue;
+        }
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+        float y[4] = {f0.x, f0.y, f1.x, f1.y};
+        if (nw.q != nullptr) {
+            float sq[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) sq[e] = __fmul_rn(y[e], y[e]);
+            for (int m = 4; m >= 1; m >>= 1)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) sq[e] = __fadd_rn(sq[e], __shfl_xor_sync(0xFFFFFFFFu, sq[e], m));
+            const float qsum = __fadd_rn(__fadd_rn(sq[0], sq[2]), __fadd_rn(sq[1], sq[3]));
+            const float p0 = __shfl_sync(0xFFFFFFFFu, qsum, 0);
+            const float p1 = __shfl_sync(0xFFFFFFFFu, qsum, 8);
+            const float p2 = __shfl_sync(0xFFFFFFFFu, qsum, 16);
+            const float p3 = __shfl_sync(0xFFFFFFFFu, qsum, 24);
+            const float s = __fadd_rn(__fadd_rn(__fadd_rn(p0, p1), p2), p3);
+            const float rstd = tf_common::rms_scale(s, D, eps);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) y[e] = __fmul_rn(__fmul_rn(y[e], rstd), hd < h ? wq[e] : wk[e]);
+        }
+        if (inv != nullptr) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float yp = __shfl_xor_sync(0xFFFFFFFFu, y[e], 16);
+                y[e] = __fadd_rn(__fmul_rn(y[e], c[e]), __fmul_rn(lo ? -yp : yp, sn[e]));
+            }
+        }
+        const __nv_bfloat162 o0 = __floats2bfloat162_rn(y[0], y[1]);
+        const __nv_bfloat162 o1 = __floats2bfloat162_rn(y[2], y[3]);
+        const uint2 out2 = make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
         if (hd < h) {
-            dst.q[r * dst.q_ld + hd * dst.q_hs + lane + 32 * j] = out;
+            *reinterpret_cast<uint2*>(dst.q + r * dst.q_ld + hd * dst.q_hs + d0) = out2;
         } else {
             const int k = hd - h;
-            if (dst.k != nullptr) dst.k[r * dst.k_ld + k * dst.k_hs + lane + 32 * j] = out;
-            if (kc != nullptr) kc[(at * hk + k) * D + lane + 32 * j] = out;
+            if (dst.k != nullptr) *reinterpret_cast<uint2*>(dst.k + r * dst.k_ld + k * dst.k_hs + d0) = out2;
+            if (kc != nullptr) *reinterpret_cast<uint2*>(kc + (at * hk + k) * D + d0) = out2;
         }
     }
 }

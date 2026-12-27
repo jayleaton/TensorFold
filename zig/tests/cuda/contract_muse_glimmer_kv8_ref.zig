@@ -22,14 +22,14 @@ const wht_scale_f64: f64 = 1.0 / @sqrt(@as(f64, head_dim));
 
 pub const QkW = extern struct { q: u64, k: u64, bf16: i32 };
 pub const AttnSegsI8 = extern struct {
-    kc: [8]u64,
-    vc: [8]u64,
-    ks: [8]u64,
-    vs: [8]u64,
-    meta: [8]u64,
-    pt: [8]u64,
+    kc: [16]u64,
+    vc: [16]u64,
+    ks: [16]u64,
+    vs: [16]u64,
+    meta: [16]u64,
+    pt: [16]u64,
     ps: i64,
-    row0: [8]c_int,
+    row0: [16]c_int,
     n: c_int,
 };
 

@@ -46,14 +46,14 @@ pub fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) a
         total += l.rows.items.len;
     }
     if (total > bmod.round_rows) return error.RoundTooWide;
-    const fuse_sc = chains.len > 1 and blk: {
+    const fuse_sc = windows.len > 0 and blk: {
         for (windows) |w| {
             const l = x.lanes.getPtr(w.stream).?;
             if (l.sampled or w.masks.len != 0) break :blk false;
         }
         break :blk true;
     };
-    const fuse_head_argmax = fuse_sc and total > 64 and x.k.mlp4 == .two and x.k.w4a4 != null and x.m.w.head == .nvfp4 and kern.W4a4.eligible2(x.m.w.head.nvfp4);
+    const fuse_head_argmax = fuse_sc and total > 0 and x.k.mlp4 == .two and x.k.w4a4 != null and x.m.w.head == .nvfp4 and kern.W4a4.eligible2(x.m.w.head.nvfp4);
     const picks_dst = x.picks.ptr + bmod.ring * @sizeOf(Pick);
     try mdl.forwardEx(x.m, x.k, x.s, chains, false, 0, total, fuse_sc, if (fuse_head_argmax) picks_dst else 0);
     var at: usize = 0;
@@ -82,10 +82,14 @@ pub fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) a
                 const start = at;
                 var pos_m: [bmod.round_rows]i32 = undefined;
                 var rule_m: [bmod.round_rows]cuda.sample.Rule = undefined;
+                const v = c.vocab;
+                const slices = (v + cuda.sample.Draws.draw_slice - 1) / cuda.sample.Draws.draw_slice;
+                var any_sliced = false;
                 while (i < windows.len) : (i += 1) {
                     const wl = x.lanes.getPtr(windows[i].stream).?;
                     if (!wl.sampled or windows[i].masks.len != 0) break;
                     const rv = wl.rule_val.?;
+                    if (rv.top_k != 0 and rv.top_k <= 32 and slices * rv.top_k <= 1024) any_sliced = true;
                     for (windows[i].positions) |pos| {
                         pos_m[at - start] = @intCast(pos - 1);
                         rule_m[at - start] = rv;
@@ -94,10 +98,9 @@ pub fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) a
                 }
                 const run_n = at - start;
                 @memset(x.greedy[bmod.ring + start ..][0..run_n], false);
-                const v = c.vocab;
                 const mp = x.meta.ptr + start * 4;
                 const rp = x.rules.ptr + start * @sizeOf(cuda.sample.Rule);
-                const sp = x.draw_scratch.ptr + start * cuda.sample.Draws.row_scratch;
+                const sp: ?u64 = if (any_sliced) x.draw_scratch.ptr + start * cuda.sample.Draws.row_scratch else null;
                 try x.upload(mp, std.mem.sliceAsBytes(pos_m[0..run_n]));
                 try x.upload(rp, std.mem.sliceAsBytes(rule_m[0..run_n]));
                 try x.k.draws.drawRows(x.s, x.m.s.logits + start * v * 2, v, rp, mp, x.tok.ptr + (bmod.ring + start) * 4, run_n, sp);

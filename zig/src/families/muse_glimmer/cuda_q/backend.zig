@@ -228,7 +228,9 @@ pub const Backend = struct {
         }
         const mp = x.meta.ptr + row_at * 4;
         const rp = x.rules.ptr + row_at * @sizeOf(cuda.sample.Rule);
-        const sp = x.draw_scratch.ptr + row_at * cuda.sample.Draws.row_scratch;
+        const slices = (v + cuda.sample.Draws.draw_slice - 1) / cuda.sample.Draws.draw_slice;
+        const use_slices = rv.top_k != 0 and rv.top_k <= 32 and slices * rv.top_k <= 1024;
+        const sp: ?u64 = if (use_slices) x.draw_scratch.ptr + row_at * cuda.sample.Draws.row_scratch else null;
         try x.upload(mp, std.mem.sliceAsBytes(pos_m[0..rows]));
         try x.upload(rp, std.mem.sliceAsBytes(rule_m[0..rows]));
         try x.k.draws.drawRows(x.s, src, v, rp, mp, x.tok.ptr + at * 4, rows, sp);

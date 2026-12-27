@@ -8,12 +8,15 @@ const Function = cuda.Function;
 const Stream = cuda.Stream;
 
 pub const page: usize = 512;
-pub const max_segs: usize = 8;
+pub const max_segs: usize = 16;
 pub const gqa_max_segs: usize = 16;
 pub const pattn_rows: usize = 16;
 pub const pattn_heads: usize = 4;
 pub const pattn_threads: usize = 128;
 pub const pattn_smem: u32 = 4 * (64 * 128 + 64 * 4);
+pub const gqa_smem: u32 = 2 * (64 * 128 + 64 * 4);
+pub const gqa_fp8_smem: u32 = 2 * 64 * 128;
+pub const gqa_tree_fp8_smem: u32 = 3 * 64 * 128;
 pub const pattn_fp8_rows: usize = 32;
 pub const pattn_fp8_threads: usize = 256;
 pub const pattn_fp8_smem: u32 = (6144 + 64 + 1) * 16; // 99344 bytes (fits 99 KiB opt-in on sm_89/120/121)
@@ -88,6 +91,7 @@ pub const Kv8 = struct {
     wattn_fp8: Function,
     wattn_fp8_gate: Function,
     wattn_fp8_gate_q2: ?Function = null,
+    pdl: bool = false,
 
     pub fn load(d: *const cuda.Driver, cap_major: u32) !Kv8 {
         var mod = try cuda.Module.load(d, cuda.kernels.muse_glimmer_kv8);
@@ -113,10 +117,10 @@ pub const Kv8 = struct {
         };
         try k.pattn.allowDynamicShared(pattn_smem);
         try k.pattn_gate.allowDynamicShared(pattn_smem);
-        try k.gqa_segs.allowDynamicShared(pattn_smem);
-        try k.gqa_tree_segs.allowDynamicShared(pattn_smem);
-        try k.gqa_segs_fp8.allowDynamicShared(pattn_smem);
-        try k.gqa_tree_segs_fp8.allowDynamicShared(pattn_smem);
+        try k.gqa_segs.allowDynamicShared(gqa_smem);
+        try k.gqa_tree_segs.allowDynamicShared(gqa_smem);
+        try k.gqa_segs_fp8.allowDynamicShared(gqa_fp8_smem);
+        try k.gqa_tree_segs_fp8.allowDynamicShared(gqa_tree_fp8_smem);
         try k.pattn_fp8.allowDynamicShared(pattn_fp8_smem);
         try k.pattn_fp8_gate.allowDynamicShared(pattn_fp8_smem);
         if (cap_major == 12) {
@@ -196,7 +200,7 @@ pub const Kv8 = struct {
         for ([_]usize{ h, hk, g }) |v| a.add(int(v));
         a.add(scale);
         a.add(@as(i64, @intCast(ps_bytes)));
-        try go(if (anc_mask != 0) k.gqa_tree_segs else k.gqa_segs, s, .{ n_segs, hk * (g / pattn_heads), 1 }, pattn_threads, pattn_smem, &a, false);
+        try go(if (anc_mask != 0) k.gqa_tree_segs else k.gqa_segs, s, .{ n_segs, hk * (g / pattn_heads), 1 }, pattn_threads, gqa_smem, &a, k.pdl);
     }
 
     /// Decode/verify split-K attention over paged i8_wht KV caches with inverse WHT-128 merge.
@@ -272,7 +276,7 @@ pub const Kv8 = struct {
         for ([_]usize{ h, hk, g }) |v| a.add(int(v));
         a.add(scale);
         a.add(@as(i64, @intCast(ps_bytes)));
-        try go(if (anc_mask != 0) k.gqa_tree_segs_fp8 else k.gqa_segs_fp8, s, .{ n_segs, hk * (g / pattn_heads), 1 }, pattn_threads, pattn_smem, &a, false);
+        try go(if (anc_mask != 0) k.gqa_tree_segs_fp8 else k.gqa_segs_fp8, s, .{ n_segs, hk * (g / pattn_heads), 1 }, pattn_threads, if (anc_mask != 0) gqa_tree_fp8_smem else gqa_fp8_smem, &a, false);
     }
 
     /// Prefill GQA attention over paged fp8_wht KV caches with fused gate and direct two-term NVFP4 output (sm_12xa).
@@ -387,8 +391,9 @@ test "kv8 format default, shared bytes, and AttnSegsI8 ABI size" {
     try std.testing.expectEqual(KvFmt.i8_wht, selectKvFmt(1, 121));
     try std.testing.expectEqual(KvFmt.fp8_wht, selectKvFmt(2, 121));
     try std.testing.expectEqual(@as(u32, 33792), pattn_smem);
+    try std.testing.expectEqual(@as(u32, 16896), gqa_smem);
     try std.testing.expectEqual(@as(u32, 99344), pattn_fp8_smem);
     try std.testing.expectEqual(@as(u32, 32784), wattn_fp8_smem);
-    try std.testing.expectEqual(@as(usize, 432), @sizeOf(AttnSegsI8));
+    try std.testing.expectEqual(@as(usize, 848), @sizeOf(AttnSegsI8));
     try std.testing.expectEqual(@as(usize, 384), @sizeOf(GqaSegsI8));
 }

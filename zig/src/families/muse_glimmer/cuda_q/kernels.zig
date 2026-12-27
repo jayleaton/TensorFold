@@ -136,13 +136,15 @@ pub const Kernels = struct {
         k.act = try cuda.act_rows.ActRows.load(d);
         errdefer k.act.unload();
         k.win = try cuda.window_attention.WindowAttention.load(d);
+        k.win.pdl = cap_major >= 9;
         k.norms.pdl = true;
         k.act.pdl = true;
         k.qk.pdl = true;
         errdefer k.win.unload();
         k.w4a4 = if (cap_major == 12) try W4a4.loadImage(d, if (k.frag) cuda.kernels.muse_glimmer_w4a4_frag else cuda.kernels.muse_glimmer_w4a4) else null;
-        errdefer if (k.w4a4) |*q| q.mod.unload();
+        errdefer if (k.w4a4) |*q| q.unload();
         k.kv8 = try kv8_mod.Kv8.load(d, cap_major);
+        k.kv8.pdl = cap_major >= 9;
         const env = @import("sys").environment;
         k.kv_fmt = kv8_mod.selectKvFmt(try env.read(?u32, "TF_MG_CUDA_KV", null), cap);
         const ffn = promptFfn(precision, try env.read(?u32, "TF_MG_MLP4", null), try env.read(?u32, "TF_MG_DOWN4", null));
@@ -154,7 +156,7 @@ pub const Kernels = struct {
 
     pub fn deinit(k: *Kernels) void {
         k.kv8.deinit();
-        if (k.w4a4) |*q| q.mod.unload();
+        if (k.w4a4) |*q| q.unload();
         k.win.unload();
         k.act.unload();
         k.qk.unload();

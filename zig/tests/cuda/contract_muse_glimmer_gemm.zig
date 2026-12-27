@@ -137,7 +137,7 @@ pub const Gemm = struct {
     /// Random codes, scales 2^-3 to 2^2 and alphas, inv on odd row counts; non-finite as `rule`, stress as `stress`.
     pub fn prepare(self: *Gemm, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
         const step: usize = if (paired(self.kind) and !meta.isDecode(self.kind)) 128 else 64;
-        if (shape.rows == 0 or shape.n == 0 or shape.n % step != 0 or shape.k == 0 or shape.k % 128 != 0) return false;
+        if (shape.rows == 0 or (self.kind == .d192_n192 and shape.rows > 192) or shape.n == 0 or shape.n % step != 0 or shape.k == 0 or shape.k % 128 != 0) return false;
         self.free();
         self.rig.reset();
         self.shape = shape;
@@ -172,6 +172,14 @@ pub const Gemm = struct {
             self.inv[0] = std.math.nan(f32);
             self.inv[1] = std.math.inf(f32);
             self.inv[2] = -std.math.inf(f32);
+            for (1..3) |r| {
+                @memset(self.xc[r * pk / 2 ..][0..8], 0x77); // keep +/-Inf rows away from FP32 sign cancellation
+                self.xs[r * pk / 16] = 0x70;
+            }
+            for (0..self.sides()) |s| for (0..n) |j| {
+                @memset(self.wc[s][j * k / 2 ..][0..8], if ((j >> @intCast(s)) & 1 == 0) 0x77 else 0xff);
+                self.ws[s][j * k / 16] = 0x58;
+            };
             self.xs[3 * pk / 16 + 4 * (rowTerms(self.kind) - 1)] = 0x7f; // gemm2: a lo term's scale
             self.ws[0][5 * k / 16 + 1] = 0x7f;
             if (paired(self.kind)) self.ws[1][6 * k / 16 + 2] = 0x7f;
@@ -272,6 +280,7 @@ pub const Gemm = struct {
         }
         if (rows > 0 and n > 0) {
             const rows_t = (rows + bm_t - 1) / bm_t;
+            const n_tiles = (n + w - 1) / w;
             var a: cuda.Args = .{};
             for (self.dev[0..5]) |p| a.add(p);
             a.add(self.alpha[0]);
@@ -279,10 +288,17 @@ pub const Gemm = struct {
             a.add(self.dev[6]);
             a.add(self.alpha[1]);
             a.add(out);
-            const b: usize = if (self.kind == .wide2 and x.k > 8192) 4 else band;
-            for ([_]usize{ rows, n, x.k, @min(rows_t, b) }) |v| a.add(@as(c_int, @intCast(v)));
-            const grid: u32 = @intCast(rows_t * ((n + w - 1) / w));
-            try cuda.launch.launch(f, .{ .grid = .{ .x = grid }, .block = .{ .x = blk }, .shared = sh }, self.rig.s, &a);
+            if ((self.kind == .d96 or self.kind == .ks2_pers_cl) and f.handle == self.f.handle) {
+                const rt_pairs = (rows_t + 1) / 2;
+                const n_chunks: usize = @min(n_tiles, 24);
+                for ([_]usize{ rows, n, x.k, n_chunks }) |v| a.add(@as(c_int, @intCast(v)));
+                try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(2 * rt_pairs * n_chunks) }, .block = .{ .x = blk }, .shared = sh, .cluster = .{ .x = 2 } }, self.rig.s, &a);
+            } else {
+                const b: usize = if (self.kind == .wide2 and x.k > 8192) 4 else band;
+                for ([_]usize{ rows, n, x.k, @min(rows_t, b) }) |v| a.add(@as(c_int, @intCast(v)));
+                const grid: u32 = @intCast(rows_t * n_tiles);
+                try cuda.launch.launch(f, .{ .grid = .{ .x = grid }, .block = .{ .x = blk }, .shared = sh }, self.rig.s, &a);
+            }
         }
         try self.rig.s.synchronize();
     }
@@ -429,7 +445,7 @@ pub const Set = struct {
     quants: [6]quant.Quant = undefined,
     gemms: [2 * meta.count]Gemm = undefined,
     norms: ?cuda.norms.Norms = null,
-    fuses: [7]fuse.Fuse = undefined,
+    fuses: [10]fuse.Fuse = undefined,
     used: bool = false,
 
     pub fn add(self: *Set, gpu: tc.Gpu, s: cuda.Stream, kernels: *std.ArrayList(g.Kernel)) !void {
@@ -450,10 +466,17 @@ pub const Set = struct {
             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .base_f = b, .pack = &self.pack.?, .kind = kind, .control = i % 2 == 1 };
         }
         self.norms = try cuda.norms.Norms.load(gpu.d);
-        const plants = [7]struct { fuse.Kind, fuse.Plant, bool }{ .{ .stored, .none, false }, .{ .served, .none, false }, .{ .served, .narrow, false }, .{ .stored, .short, false }, .{ .stored, .none, true }, .{ .served, .none, true }, .{ .served, .narrow, true } };
+        const plants = [10]struct { fuse.Kind, fuse.Plant, bool, bool }{
+            .{ .stored, .none, false, false }, .{ .served, .none, false, false }, .{ .served, .narrow, false, false },
+            .{ .stored, .short, false, false }, .{ .stored, .none, true, false }, .{ .served, .none, true, false },
+            .{ .served, .narrow, true, false }, .{ .stored, .none, true, true }, .{ .served, .none, true, true },
+            .{ .served, .narrow, true, true },
+        };
+        const fixup = try m.function("tf_mg4_fixup_fsk");
         for (&self.fuses, plants) |*x, p| {
-            const f = try m.function(if (p[2]) "tf_mg4_rms_add_rms_quant2" else "tf_mg4_add_rms_quant2");
-            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .quant2 = try m.function("tf_mg4_quant_row2"), .norms = &self.norms.?, .kind = p[0], .plant = p[1], .pre = p[2] };
+            const sym = if (p[3]) "tf_mg4_rms_add_rms_quant2_fsk" else if (p[2]) "tf_mg4_rms_add_rms_quant2" else "tf_mg4_add_rms_quant2";
+            const f = try m.function(sym);
+            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .quant2 = try m.function("tf_mg4_quant_row2"), .fixup = if (p[3]) fixup else null, .norms = &self.norms.?, .kind = p[0], .plant = p[1], .pre = p[2], .fsk = p[3] };
         }
         self.used = true;
         for (&self.quants) |*q| try kernels.append(gpu.gpa, q.kernel());
