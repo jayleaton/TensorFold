@@ -435,7 +435,7 @@ pub const W4a4 = struct {
         for ([_]u64{ nq, nk, rope_cos, rope_sin, q_out, gate_out, kr, vr }) |v| a.add(v);
         for ([_]usize{ p0, ring_len, rows, h, hk, w.k }) |v| a.add(int(v));
         a.add(eps);
-        a.add(int(@min(rows_t, 12)));
+        a.add(int(chooseBand(rows_t, band)));
         a.add(int(@intFromBool(q_fp8)));
         a.add(pos_arr);
         a.add(slot_arr);
@@ -455,7 +455,7 @@ pub const W4a4 = struct {
         a.add(@as(i64, @intCast(page_bytes)));
         for ([_]usize{ p0, rows, h, hk, w.k }) |v| a.add(int(v));
         a.add(eps);
-        a.add(int(@min(rows_t, band)));
+        a.add(int(chooseBand(rows_t, band)));
         a.add(int(@intFromBool(q_fp8)));
         a.add(pos_arr);
         a.add(slot_arr);
@@ -519,6 +519,13 @@ pub const W4a4 = struct {
         try q.rows2Pre(s, w, codes, sf, inv, w.scale, out, rows);
     }
 
+    /// Pick M-band height up to `target`, stepping down by 2 when `rows_t % target == 1` to avoid a 1-tile tail band.
+    fn chooseBand(rows_t: usize, target: usize) usize {
+        if (rows_t <= target) return rows_t;
+        if (target > 2 and rows_t % target == 1) return target - 2;
+        return target;
+    }
+
     /// Fused gate|up + SwiGLU + two-term NVFP4 quant (static g_out) into down's 128-row tiles; bit-exact across M.
     pub fn gateUp2RowsQ2(q: *const W4a4, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, g_out: f32, codes_out: u64, sf_out: u64, rows: usize) !void {
         const use_d16 = rows <= 16 and gate.k % 128 == 0;
@@ -535,8 +542,8 @@ pub const W4a4 = struct {
         a.add(g_out);
         a.add(codes_out);
         a.add(sf_out);
-        const grp: usize = if (rows <= 256) band else 16;
-        for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, grp) }) |v| a.add(int(v));
+        const grp: usize = if (rows <= 256) @min(rows_t, band) else chooseBand(rows_t, 12);
+        for ([_]usize{ rows, gate.n, gate.k, grp }) |v| a.add(int(v));
         const f = if (use_d16) q.gemm2_swiglu_d16_q2 else if (use_d64) q.gemm2_swiglu_d64_q2 else if (use_d96) q.gemm2_swiglu_d96_q2 else q.gemm2_swiglu_q2;
         const thr: usize = if (use_d16) 128 else if (use_d64) threads else threads2;
         const sm: u32 = if (use_d16) smem2_d16 else if (use_d64) smem2_d64 else if (use_d96) smem2_d96 else smem2;
@@ -616,14 +623,14 @@ pub const W4a4 = struct {
         inv_out: u64,
         row_state: u64,
     ) !void {
-        if (w.n % 64 != 0 or w.n > 8192 or rows > 16384) return error.RowShape;
+        if (w.n % 64 != 0 or w.n > 8192 or rows > 32768) return error.RowShape;
         if (rows == 0) return;
         const rows_t = (rows + bm - 1) / bm;
-        const grp: usize = @min(rows_t, 4);
-        const max_k: usize = if (q.sm_count < 12) 1 else @min(@as(usize, 20), (2 * q.sm_count - 16) / grp + 1);
-        const k_early: usize = @min(max_k, if (w.k > 8192) @as(usize, 2) else 6);
-        const k_mid: usize = @min(max_k, if (w.k > 8192) @as(usize, 4) else 8);
-        const k_last: usize = @min(max_k, if (w.k > 8192) @as(usize, 20) else 16);
+        const grp: usize = @min(rows_t, if (w.k > 8192) @as(usize, 4) else 2);
+        const max_k: usize = if (q.sm_count < 12) 1 else @min(@as(usize, 24), (2 * q.sm_count - 16) / grp + 1);
+        const k_early: usize = @min(max_k, if (w.k > 8192) @as(usize, 3) else 10);
+        const k_mid: usize = @min(max_k, if (w.k > 8192) @as(usize, 4) else 12);
+        const k_last: usize = @min(max_k, if (w.k > 8192) @as(usize, 20) else 24);
         var a: Args = .{};
         for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
         a.add(alpha);

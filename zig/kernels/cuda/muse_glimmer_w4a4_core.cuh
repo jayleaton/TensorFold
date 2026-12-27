@@ -26,7 +26,32 @@ __device__ __forceinline__ void unpack8(uint4 v, float (&f)[8]) {
 }
 
 // The larger, or a NaN when either is: a row or block holding a NaN keeps it.
-__device__ __forceinline__ float max_nan(float a, float b) { return (a > b || a != a) ? a : b; }
+__device__ __forceinline__ float max_nan(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float r;
+    asm("max.NaN.f32 %0, %1, %2;\n" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+#else
+    return (a > b || a != a) ? a : b;
+#endif
+}
+
+__device__ __forceinline__ uint4 ld_cs_u4(const uint4* ptr) {
+    uint4 r;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                 : "l"(ptr));
+    return r;
+}
+
+__device__ __forceinline__ void st_cs_u4(uint4* ptr, uint4 v) {
+    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};\n" ::"l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+                 : "memory");
+}
+
+__device__ __forceinline__ void st_cs_u32(uint32_t* ptr, uint32_t v) {
+    asm volatile("st.global.cs.u32 [%0], %1;\n" ::"l"(ptr), "r"(v) : "memory");
+}
 
 // Hardware E2M1x2 encode/decode on sm_12xa: bit-exact to nvfp4q::e2m1 and nvfp4q::e2m1_mag.
 __device__ __forceinline__ uint32_t cvt_e2m1x2(float a, float b) {
@@ -508,7 +533,7 @@ __device__ __forceinline__ void gemm_epilogue(const float (&acc)[G::MT][G::NT][4
                             const float gt = __bfloat162float(__float2bfloat16_rn(acc[i][j][2 * h + e] * alpha * iv));
                             const float u =
                                 __bfloat162float(__float2bfloat16_rn(acc[i][j + NT / 2][2 * h + e] * alpha2 * iv));
-                            v[e] = __fmul_rn(__fmul_rn(gt, tf_common::sigmoid_rn(gt)), u);
+                            v[e] = __fmul_rn(__fmul_rn(gt, tf_common::sigmoid_fast(gt)), u);
                         } else {
                             v[e] = acc[i][j][2 * h + e] * alpha * iv;
                         }
