@@ -8,6 +8,11 @@ const ops = @import("ops.zig");
 const Proj = ops.Proj;
 const wmma = hip.nvfp4_wmma;
 const bfr = core.bf16_round;
+const Checkpoint = core.checkpoint.Checkpoint;
+const Span = Checkpoint.Span;
+const ReadJob = Checkpoint.ReadJob;
+
+const read_threads: usize = 8;
 
 pub const Layer = struct {
     sliding: bool,
@@ -61,12 +66,6 @@ pub const Weights = struct {
     }
 };
 
-fn scalar(ck: *core.checkpoint.Checkpoint, name: []const u8) !f32 {
-    const t = try ck.get(name);
-    if (t.dtype != .f32 or t.bytes.len != 4) return error.UnexpectedMuseGlimmerTensor;
-    return @bitCast(std.mem.readInt(u32, t.bytes[0..4], .little));
-}
-
 /// RoPE inverse frequencies 1 / theta^(2i / 128) in f32, as transformers' default rope computes them.
 pub fn inverseFrequencies(theta: f64) [ops.head_dim / 2]f32 {
     var out: [ops.head_dim / 2]f32 = undefined;
@@ -78,165 +77,425 @@ pub fn inverseFrequencies(theta: f64) [ops.head_dim / 2]f32 {
     return out;
 }
 
-const Loader = struct {
-    w: *Weights,
-    r: *const hip.Runtime,
-    ck: *core.checkpoint.Checkpoint,
-    kernels: *const wmma.Kernels,
-    fp8: *const hip.nvfp4_fp8.Kernels,
-    stream: hip.Stream,
+const ScaleKind = enum { none, col, g128, fp8_col };
 
-    const Stored = struct { codes: []const u8, scales: []const u8, global: f32 };
+const ProjSpan = struct {
+    codes: Span,
+    scales: Span,
+    global: Span,
+    n: usize,
+    k: usize,
+    scale_kind: ScaleKind,
+};
 
-    fn stored(x: Loader, name: []const u8, n: usize, k: usize) !Stored {
-        var buf: [192]u8 = undefined;
-        const codes = try x.ck.expect(try std.fmt.bufPrint(&buf, "{s}.weight", .{name}), .u8, &.{ n, k / 2 });
-        const scales = try x.ck.expect(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{name}), .f8_e4m3, &.{ n, k / 16 });
-        const global = try scalar(x.ck, try std.fmt.bufPrint(&buf, "{s}.weight_scale_2", .{name}));
-        if (!std.math.isFinite(global) or global <= 0) return error.UnexpectedMuseGlimmerTensor;
-        return .{ .codes = codes.bytes, .scales = scales.bytes, .global = global };
-    }
+const LayerPlan = struct {
+    norms: [4]Span,
+    projs: [8]ProjSpan,
+};
 
-    const ScaleKind = enum { none, col, g128, fp8_col };
+const LayerSlotLayout = struct {
+    norm_bf16_off: [4]usize,
+    norm_f32_off: usize,
+    codes_off: [8]usize,
+    scales_off: [8]usize,
+    global_off: [8]usize,
+    total_bytes: usize,
+    max_proj_stage_bytes: usize,
 
-    /// The projection repacked into records on the device; the stored copy lives only while one projection packs.
-    /// Uploads per-column `[n]` (`.col` INT8, `.fp8_col` power-of-two FP8 fold) or per-G=128 `[k/128, n]` (`.g128`) f32 weight scales.
-    fn proj(x: Loader, name: []const u8, n: usize, k: usize, scale_kind: ScaleKind) !Proj {
-        if (!wmma.fits(n, k)) return error.UnexpectedMuseGlimmerShape;
-        const t = try x.stored(name, n, k);
-        const col_scale: u64 = switch (scale_kind) {
-            .none => 0,
-            .col, .fp8_col => blk: {
-                var e4_lut: [256]f32 = undefined;
-                for (&e4_lut, 0..) |*v, b| v.* = @abs(@as(f32, @floatCast(core.quant.fp8.e4m3(@intCast(b)))));
-                var e2_lut: [8]f32 = undefined;
-                for (&e2_lut, 0..) |*v, m| v.* = @floatCast(core.quant.nvfp4.e2m1(@intCast(m)));
-                const cs = try x.w.gpa.alloc(f32, n);
-                defer x.w.gpa.free(cs);
-                const k_half = k / 2;
-                const k_g = k / 16;
-                for (0..n) |col| {
-                    const cw = t.codes[col * k_half ..][0..k_half];
-                    const sw = t.scales[col * k_g ..][0..k_g];
-                    var amax: f32 = 0;
-                    for (0..k_g) |g| {
-                        const s = e4_lut[sw[g]];
-                        if (s * 6.0 <= amax) continue;
-                        var m4: u8 = 0;
-                        for (cw[g * 8 ..][0..8]) |b| m4 = @max(m4, @max(b & 7, (b >> 4) & 7));
-                        if (m4 != 0) amax = @max(amax, e2_lut[m4] * s);
-                    }
-                    cs[col] = if (amax > 0)
-                        (if (scale_kind == .fp8_col)
-                            @as(f32, @floatCast(std.math.pow(f64, 2.0, @ceil(std.math.log2(@as(f64, amax) / 448.0)))))
-                        else
-                            amax / 127.0)
-                    else
-                        1.0;
-                }
-                break :blk try x.w.upload(x.r, std.mem.sliceAsBytes(cs));
-            },
-            .g128 => blk: {
-                var e4_lut: [256]f32 = undefined;
-                for (&e4_lut, 0..) |*v, b| v.* = @abs(@as(f32, @floatCast(core.quant.fp8.e4m3(@intCast(b)))));
-                var e2_lut: [8]f32 = undefined;
-                for (&e2_lut, 0..) |*v, m| v.* = @floatCast(core.quant.nvfp4.e2m1(@intCast(m)));
-                const ng = k / 128;
-                const cs = try x.w.gpa.alloc(f32, ng * n);
-                defer x.w.gpa.free(cs);
-                const k_half = k / 2;
-                const k_g = k / 16;
-                for (0..n) |col| {
-                    const cw = t.codes[col * k_half ..][0..k_half];
-                    const sw = t.scales[col * k_g ..][0..k_g];
-                    for (0..ng) |gi| {
-                        var amax: f32 = 0;
-                        for (0..8) |gg| {
-                            const g = gi * 8 + gg;
-                            const s = e4_lut[sw[g]];
-                            if (s * 6.0 <= amax) continue;
-                            var m4: u8 = 0;
-                            for (cw[g * 8 ..][0..8]) |b| m4 = @max(m4, @max(b & 7, (b >> 4) & 7));
-                            if (m4 != 0) amax = @max(amax, e2_lut[m4] * s);
-                        }
-                        cs[gi * n + col] = if (amax > 0) amax / 127.0 else 1.0;
-                    }
-                }
-                break :blk try x.w.upload(x.r, std.mem.sliceAsBytes(cs));
-            },
-        };
-        var codes = try hip.DeviceBuffer.fromHost(x.r, t.codes);
-        defer codes.free();
-        var scales = try hip.DeviceBuffer.fromHost(x.r, t.scales);
-        defer scales.free();
-        var pack = try hip.DeviceBuffer.alloc(x.r, wmma.packBytes(n, k));
-        errdefer pack.free();
-        try x.kernels.pack(x.r, codes.base(), scales.base(), pack.base(), n, k, x.stream.handle);
-        var cf = try hip.DeviceBuffer.alloc(x.r, n * @sizeOf(f32));
-        errdefer cf.free();
-        try x.fp8.colFold(x.r, pack.base(), n, k, cf.base(), x.stream.handle);
-        try x.stream.synchronize();
-        return .{ .pack = try x.w.keep(pack), .cfold = try x.w.keep(cf), .col_scale = col_scale, .global = t.global, .n = n, .k = k };
-    }
-
-    fn table(x: Loader, name: []const u8, n: usize, k: usize) !ops.Table {
-        const t = try x.stored(name, n, k);
-        return .{ .codes = try x.w.upload(x.r, t.codes), .scales = try x.w.upload(x.r, t.scales), .global = t.global, .k = k };
-    }
-
-    fn norm(x: Loader, name: []const u8, add_one: bool, mult: f32) !u64 {
-        const t = try x.ck.expect(name, .bf16, &.{c.hidden});
-        var out: [c.hidden]f32 = undefined;
-        for (&out, 0..) |*o, i| {
-            const v = bfr.value(std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little));
-            o.* = (if (add_one) 1.0 + v else v) * mult;
+    fn compute() LayerSlotLayout {
+        const a = std.mem.alignForward;
+        var out: LayerSlotLayout = undefined;
+        var off: usize = 0;
+        for (0..4) |j| {
+            out.norm_bf16_off[j] = off;
+            off = a(usize, off + c.hidden * 2, 256);
         }
-        return x.w.upload(x.r, std.mem.sliceAsBytes(&out));
+        out.norm_f32_off = off;
+        off = a(usize, off + 4 * c.hidden * 4, 256);
+        const shapes = [8][2]usize{
+            .{ c.q_width, c.hidden },
+            .{ c.kv_width, c.hidden },
+            .{ c.kv_width, c.hidden },
+            .{ c.q_width, c.hidden },
+            .{ c.hidden, c.q_width },
+            .{ c.intermediate, c.hidden },
+            .{ c.intermediate, c.hidden },
+            .{ c.hidden, c.intermediate },
+        };
+        var max_stage: usize = 0;
+        for (shapes, 0..) |sh, j| {
+            const c_len = sh[0] * (sh[1] / 2);
+            const s_len = sh[0] * (sh[1] / 16);
+            out.codes_off[j] = off;
+            off = a(usize, off + c_len, 256);
+            out.scales_off[j] = off;
+            off = a(usize, off + s_len, 256);
+            out.global_off[j] = off;
+            off = a(usize, off + 4, 256);
+            const stage_need = a(usize, c_len, 256) + s_len;
+            max_stage = @max(max_stage, stage_need);
+        }
+        out.total_bytes = off;
+        out.max_proj_stage_bytes = max_stage;
+        return out;
     }
 };
 
+fn expectProj(ck: *Checkpoint, name: []const u8, n: usize, k: usize, scale_kind: ScaleKind) !ProjSpan {
+    if (!wmma.fits(n, k)) return error.UnexpectedMuseGlimmerShape;
+    var buf: [192]u8 = undefined;
+    const codes = try ck.expectSpan(try std.fmt.bufPrint(&buf, "{s}.weight", .{name}), .u8, &.{ n, k / 2 });
+    const scales = try ck.expectSpan(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{name}), .f8_e4m3, &.{ n, k / 16 });
+    const gname = try std.fmt.bufPrint(&buf, "{s}.weight_scale_2", .{name});
+    const gmeta = ck.meta(gname) orelse return error.MissingTensor;
+    if (gmeta.dtype != .f32 or gmeta.len != 4) return error.UnexpectedMuseGlimmerTensor;
+    const global = try ck.expectSpan(gname, .f32, gmeta.shape[0..gmeta.rank]);
+    return .{ .codes = codes, .scales = scales, .global = global, .n = n, .k = k, .scale_kind = scale_kind };
+}
+
+fn readScalar(ck: *const Checkpoint, sp: Span) !f32 {
+    var raw: [4]u8 = undefined;
+    try ck.readParallel(&.{.{ .file_idx = sp.file_idx, .offset = sp.offset, .dest = &raw }}, 1);
+    const v: f32 = @bitCast(std.mem.readInt(u32, &raw, .little));
+    if (!std.math.isFinite(v) or v <= 0) return error.UnexpectedMuseGlimmerTensor;
+    return v;
+}
+
+fn checkNoE4m3Nan(bytes: []const u8) !void {
+    const V = 32;
+    const mask: @Vector(V, u8) = @splat(0x7f);
+    var i: usize = 0;
+    while (i + V <= bytes.len) : (i += V) {
+        const v: @Vector(V, u8) = bytes[i..][0..V].*;
+        if (@reduce(.Or, (v & mask) == mask)) return error.UnexpectedMuseGlimmerTensor;
+    }
+    while (i < bytes.len) : (i += 1) {
+        if ((bytes[i] & 0x7f) == 0x7f) return error.UnexpectedMuseGlimmerTensor;
+    }
+}
+
+/// Streams `sp` from disk into `dev_dst` using the two pinned host buffers in chunks with multi-threaded pread.
+fn streamSpanToDevice(
+    r: *const hip.Runtime,
+    stream: hip.Stream,
+    ck: *const Checkpoint,
+    sp: Span,
+    dev_dst: u64,
+    hosts: *[2]hip.HostBuffer,
+    done: *[2]hip.Event,
+    busy: *[2]bool,
+    check_e4m3_nan: bool,
+) !void {
+    const chunk_cap = hosts[0].bytes.len;
+    var off: usize = 0;
+    var slot: usize = 0;
+    while (off < sp.len) : (slot ^= 1) {
+        const n = @min(chunk_cap, sp.len - off);
+        if (busy[slot]) {
+            try done[slot].synchronize();
+            busy[slot] = false;
+        }
+        try ck.readParallel(&.{.{ .file_idx = sp.file_idx, .offset = sp.offset + off, .dest = hosts[slot].bytes[0..n] }}, read_threads);
+        if (check_e4m3_nan) try checkNoE4m3Nan(hosts[slot].bytes[0..n]);
+        try hip.runtime.check(r.api.hipMemcpyHtoDAsync(@ptrFromInt(dev_dst + off), hosts[slot].bytes.ptr, n, stream.handle));
+        try done[slot].record(stream);
+        busy[slot] = true;
+        off += n;
+    }
+}
+
+fn readLayerInto(ck: *const Checkpoint, plan: *const LayerPlan, layout: LayerSlotLayout, dst: []u8) !void {
+    var jobs: [4 + 8 * 3]ReadJob = undefined;
+    var n: usize = 0;
+    for (plan.norms, 0..) |sp, j| {
+        jobs[n] = .{ .file_idx = sp.file_idx, .offset = sp.offset, .dest = dst[layout.norm_bf16_off[j]..][0..sp.len] };
+        n += 1;
+    }
+    for (plan.projs, 0..) |p, j| {
+        jobs[n] = .{ .file_idx = p.codes.file_idx, .offset = p.codes.offset, .dest = dst[layout.codes_off[j]..][0..p.codes.len] };
+        n += 1;
+        jobs[n] = .{ .file_idx = p.scales.file_idx, .offset = p.scales.offset, .dest = dst[layout.scales_off[j]..][0..p.scales.len] };
+        n += 1;
+        jobs[n] = .{ .file_idx = p.global.file_idx, .offset = p.global.offset, .dest = dst[layout.global_off[j]..][0..4] };
+        n += 1;
+    }
+    try ck.readParallel(jobs[0..n], read_threads);
+}
+
+const BgRead = struct {
+    ck: *const Checkpoint,
+    plan: *const LayerPlan,
+    layout: LayerSlotLayout,
+    dst: []u8,
+    err: ?anyerror = null,
+
+    fn run(self: *BgRead) void {
+        readLayerInto(self.ck, self.plan, self.layout, self.dst) catch |e| {
+            self.err = e;
+        };
+    }
+};
+
+fn enqueueProj(
+    w: *Weights,
+    r: *const hip.Runtime,
+    stream: hip.Stream,
+    kernels: *const wmma.Kernels,
+    fp8: *const hip.nvfp4_fp8.Kernels,
+    mg_ops: *const ops.Ops,
+    dev_stage: u64,
+    host_codes: [*]const u8,
+    host_scales: [*]const u8,
+    host_global: *const [4]u8,
+    p: ProjSpan,
+) !Proj {
+    const global: f32 = @bitCast(std.mem.readInt(u32, host_global, .little));
+    if (!std.math.isFinite(global) or global <= 0) return error.UnexpectedMuseGlimmerTensor;
+    const scales_dev_off = std.mem.alignForward(usize, p.codes.len, 256);
+    const dev_codes = dev_stage;
+    const dev_scales = dev_stage + scales_dev_off;
+    try hip.runtime.check(r.api.hipMemcpyHtoDAsync(@ptrFromInt(dev_codes), host_codes, p.codes.len, stream.handle));
+    try hip.runtime.check(r.api.hipMemcpyHtoDAsync(@ptrFromInt(dev_scales), host_scales, p.scales.len, stream.handle));
+    var pack = try hip.DeviceBuffer.alloc(r, wmma.packBytes(p.n, p.k));
+    errdefer pack.free();
+    try kernels.pack(r, dev_codes, dev_scales, pack.base(), p.n, p.k, stream.handle);
+    var cf = try hip.DeviceBuffer.alloc(r, p.n * @sizeOf(f32));
+    errdefer cf.free();
+    try fp8.colFold(r, pack.base(), p.n, p.k, cf.base(), stream.handle);
+    const col_scale: u64 = switch (p.scale_kind) {
+        .none => 0,
+        .col, .fp8_col, .g128 => blk: {
+            const count: usize = if (p.scale_kind == .g128) (p.k / 128) * p.n else p.n;
+            const mode: c_int = switch (p.scale_kind) {
+                .col => 0,
+                .fp8_col => 1,
+                .g128 => 2,
+                .none => unreachable,
+            };
+            var cs = try hip.DeviceBuffer.alloc(r, count * @sizeOf(f32));
+            errdefer cs.free();
+            try mg_ops.colScale(stream, dev_codes, dev_scales, cs.base(), p.n, p.k, mode);
+            break :blk try w.keep(cs);
+        },
+    };
+    return .{
+        .pack = try w.keep(pack),
+        .cfold = try w.keep(cf),
+        .col_scale = col_scale,
+        .global = global,
+        .n = p.n,
+        .k = p.k,
+    };
+}
+
 /// The NVFP4 text decoder and head; a BF16 checkpoint is refused (this family serves the ModelOpt one on HIP).
-pub fn load(gpa: std.mem.Allocator, io: std.Io, r: *const hip.Runtime, dir: []const u8, kernels: *const wmma.Kernels, fp8: *const hip.nvfp4_fp8.Kernels, stream: hip.Stream) !Weights {
+pub fn load(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    r: *const hip.Runtime,
+    dir: []const u8,
+    kernels: *const wmma.Kernels,
+    fp8: *const hip.nvfp4_fp8.Kernels,
+    mg_ops: *const ops.Ops,
+    stream: hip.Stream,
+) !Weights {
     const cfg = try c.Config.read(gpa, io, dir);
     if (cfg.scheme != .nvfp4) return error.MuseGlimmerHipNeedsNvfp4;
     var w: Weights = .{ .gpa = gpa, .config = cfg };
     errdefer w.deinit();
-    var ck = try core.checkpoint.Checkpoint.openModel(gpa, io, dir);
+
+    var ck = try Checkpoint.openModelLazy(gpa, io, dir);
     defer ck.close();
-    const x: Loader = .{ .w = &w, .r = r, .ck = &ck, .kernels = kernels, .fp8 = fp8, .stream = stream };
+
     const pre = if (cfg.text_prefix) "model.language_model." else "model.";
     var b1: [192]u8 = undefined;
     var b2: [192]u8 = undefined;
-    w.embed = try x.table(try std.fmt.bufPrint(&b1, "{s}embed_tokens", .{pre}), c.vocab, c.hidden);
-    w.head = try x.proj("lm_head", c.vocab, c.hidden, .none);
-    w.final_norm = try x.norm(try std.fmt.bufPrint(&b1, "{s}norm.weight", .{pre}), false, cfg.output_multiplier);
-    const inv = inverseFrequencies(cfg.rope_theta);
-    w.inv = try w.upload(r, std.mem.sliceAsBytes(&inv));
-    w.layers = try gpa.alloc(Layer, c.layers);
-    for (w.layers, 0..) |*l, i| {
+
+    // Validate every tensor header upfront before allocating device/pinned staging buffers.
+    const embed_sp = try expectProj(&ck, try std.fmt.bufPrint(&b1, "{s}embed_tokens", .{pre}), c.vocab, c.hidden, .none);
+    const head_sp = try expectProj(&ck, "lm_head", c.vocab, c.hidden, .none);
+    const final_norm_sp = try ck.expectSpan(try std.fmt.bufPrint(&b1, "{s}norm.weight", .{pre}), .bf16, &.{c.hidden});
+
+    const plans = try gpa.alloc(LayerPlan, c.layers);
+    defer gpa.free(plans);
+    for (plans, 0..) |*pl, i| {
         const lp = try std.fmt.bufPrint(&b1, "{s}layers.{d}.", .{ pre, i });
         const n = struct {
             fn at(buf: []u8, p: []const u8, s: []const u8) ![]const u8 {
                 return std.fmt.bufPrint(buf, "{s}{s}", .{ p, s });
             }
         }.at;
+        pl.* = .{
+            .norms = .{
+                try ck.expectSpan(try n(&b2, lp, "input_layernorm.weight"), .bf16, &.{c.hidden}),
+                try ck.expectSpan(try n(&b2, lp, "post_attention_layernorm.weight"), .bf16, &.{c.hidden}),
+                try ck.expectSpan(try n(&b2, lp, "pre_feedforward_layernorm.weight"), .bf16, &.{c.hidden}),
+                try ck.expectSpan(try n(&b2, lp, "post_feedforward_layernorm.weight"), .bf16, &.{c.hidden}),
+            },
+            .projs = .{
+                try expectProj(&ck, try n(&b2, lp, "self_attn.q_proj"), c.q_width, c.hidden, .none),
+                try expectProj(&ck, try n(&b2, lp, "self_attn.k_proj"), c.kv_width, c.hidden, .none),
+                try expectProj(&ck, try n(&b2, lp, "self_attn.v_proj"), c.kv_width, c.hidden, .none),
+                try expectProj(&ck, try n(&b2, lp, "self_attn.gate_proj"), c.q_width, c.hidden, .col),
+                try expectProj(&ck, try n(&b2, lp, "self_attn.o_proj"), c.hidden, c.q_width, .none),
+                try expectProj(&ck, try n(&b2, lp, "mlp.gate_proj"), c.intermediate, c.hidden, if (i >= 4 and i + 1 < c.layers) .fp8_col else .col),
+                try expectProj(&ck, try n(&b2, lp, "mlp.up_proj"), c.intermediate, c.hidden, if (i >= 4 and i + 1 < c.layers) .fp8_col else .col),
+                try expectProj(&ck, try n(&b2, lp, "mlp.down_proj"), c.hidden, c.intermediate, if (i >= 4 and i + 1 < c.layers) .col else if (i >= 2 and i < 4) .g128 else .none),
+            },
+        };
+    }
+
+    const layout = LayerSlotLayout.compute();
+    var hosts: [2]hip.HostBuffer = undefined;
+    hosts[0] = try hip.HostBuffer.alloc(r, layout.total_bytes);
+    errdefer hosts[0].free();
+    hosts[1] = try hip.HostBuffer.alloc(r, layout.total_bytes);
+    errdefer hosts[1].free();
+    defer {
+        stream.synchronize() catch {};
+        hosts[1].free();
+        hosts[0].free();
+    }
+    var done: [2]hip.Event = undefined;
+    done[0] = try hip.Event.init(r, false);
+    errdefer done[0].deinit();
+    done[1] = try hip.Event.init(r, false);
+    errdefer done[1].deinit();
+    defer {
+        done[1].deinit();
+        done[0].deinit();
+    }
+    var busy: [2]bool = .{ false, false };
+
+    // Embedding: stream codes & scales directly into permanent device buffers (and check E4M3 NaN for drafter Taps).
+    {
+        var emb_c = try hip.DeviceBuffer.alloc(r, embed_sp.codes.len);
+        errdefer emb_c.free();
+        var emb_s = try hip.DeviceBuffer.alloc(r, embed_sp.scales.len);
+        errdefer emb_s.free();
+        try streamSpanToDevice(r, stream, &ck, embed_sp.codes, emb_c.base(), &hosts, &done, &busy, false);
+        try streamSpanToDevice(r, stream, &ck, embed_sp.scales, emb_s.base(), &hosts, &done, &busy, true);
+        const emb_g = try readScalar(&ck, embed_sp.global);
+        w.embed = .{ .codes = try w.keep(emb_c), .scales = try w.keep(emb_s), .global = emb_g, .k = c.hidden };
+    }
+
+    // lm_head: stream into temporary device buffers, pack + colFold, sync & release temporaries before layer stage.
+    {
+        var hc = try hip.DeviceBuffer.alloc(r, head_sp.codes.len);
+        defer hc.free();
+        var hs = try hip.DeviceBuffer.alloc(r, head_sp.scales.len);
+        defer hs.free();
+        errdefer stream.synchronize() catch {};
+        try streamSpanToDevice(r, stream, &ck, head_sp.codes, hc.base(), &hosts, &done, &busy, false);
+        try streamSpanToDevice(r, stream, &ck, head_sp.scales, hs.base(), &hosts, &done, &busy, false);
+        const hg = try readScalar(&ck, head_sp.global);
+        var pack = try hip.DeviceBuffer.alloc(r, wmma.packBytes(c.vocab, c.hidden));
+        errdefer pack.free();
+        try kernels.pack(r, hc.base(), hs.base(), pack.base(), c.vocab, c.hidden, stream.handle);
+        var cf = try hip.DeviceBuffer.alloc(r, c.vocab * @sizeOf(f32));
+        errdefer cf.free();
+        try fp8.colFold(r, pack.base(), c.vocab, c.hidden, cf.base(), stream.handle);
+        try stream.synchronize();
+        busy = .{ false, false };
+        w.head = .{ .pack = try w.keep(pack), .cfold = try w.keep(cf), .col_scale = 0, .global = hg, .n = c.vocab, .k = c.hidden };
+    }
+
+    // Final norm + RoPE inverse frequencies.
+    {
+        var raw_fn: [c.hidden * 2]u8 = undefined;
+        try ck.readParallel(&.{.{ .file_idx = final_norm_sp.file_idx, .offset = final_norm_sp.offset, .dest = &raw_fn }}, 1);
+        var out_fn: [c.hidden]f32 = undefined;
+        for (&out_fn, 0..) |*o, j| o.* = bfr.value(std.mem.readInt(u16, raw_fn[2 * j ..][0..2], .little)) * cfg.output_multiplier;
+        w.final_norm = try w.upload(r, std.mem.sliceAsBytes(&out_fn));
+        const inv = inverseFrequencies(cfg.rope_theta);
+        w.inv = try w.upload(r, std.mem.sliceAsBytes(&inv));
+    }
+
+    // Reusable single-projection device staging buffer for all 52 layers.
+    var dev_stage = try hip.DeviceBuffer.alloc(r, layout.max_proj_stage_bytes);
+    defer {
+        stream.synchronize() catch {};
+        dev_stage.free();
+    }
+
+    w.layers = try gpa.alloc(Layer, c.layers);
+    // Prime slot 0 with layer 0.
+    try readLayerInto(&ck, &plans[0], layout, hosts[0].bytes);
+
+    for (w.layers, 0..) |*l, i| {
+        const cur: usize = i & 1;
+        const nxt: usize = 1 - cur;
+        var bg: BgRead = undefined;
+        var bg_thread: ?std.Thread = null;
+        errdefer if (bg_thread) |th| th.join();
+
+        if (i + 1 < c.layers) {
+            if (busy[nxt]) {
+                try done[nxt].synchronize();
+                busy[nxt] = false;
+            }
+            bg = .{ .ck = &ck, .plan = &plans[i + 1], .layout = layout, .dst = hosts[nxt].bytes };
+            bg_thread = std.Thread.spawn(.{}, BgRead.run, .{&bg}) catch null;
+            if (bg_thread == null) try readLayerInto(&ck, &plans[i + 1], layout, hosts[nxt].bytes);
+        }
+
+        const hb = hosts[cur].bytes;
+        // Convert all 4 layer norms to f32 inside pinned memory and upload in one async transfer.
+        const norms_f32: [*]f32 = @ptrCast(@alignCast(hb.ptr + layout.norm_f32_off));
+        for (0..4) |nj| {
+            const raw = hb[layout.norm_bf16_off[nj]..][0 .. c.hidden * 2];
+            const dst_f32 = norms_f32[nj * c.hidden ..][0..c.hidden];
+            for (dst_f32, 0..) |*o, k| o.* = 1.0 + bfr.value(std.mem.readInt(u16, raw[2 * k ..][0..2], .little));
+        }
+        var norm_buf = try hip.DeviceBuffer.alloc(r, 4 * c.hidden * @sizeOf(f32));
+        errdefer norm_buf.free();
+        try hip.runtime.check(r.api.hipMemcpyHtoDAsync(norm_buf.ptr, hb.ptr + layout.norm_f32_off, 4 * c.hidden * @sizeOf(f32), stream.handle));
+        const norm_base = try w.keep(norm_buf);
+        const norm_stride = c.hidden * @sizeOf(f32);
+
+        const pl = &plans[i];
+        var projs: [8]Proj = undefined;
+        for (pl.projs, 0..) |p, pj| {
+            projs[pj] = try enqueueProj(
+                &w,
+                r,
+                stream,
+                kernels,
+                fp8,
+                mg_ops,
+                dev_stage.base(),
+                hb.ptr + layout.codes_off[pj],
+                hb.ptr + layout.scales_off[pj],
+                hb[layout.global_off[pj]..][0..4],
+                p,
+            );
+        }
+        try done[cur].record(stream);
+        busy[cur] = true;
         l.* = .{
             .sliding = !c.isFull(i),
-            .input_norm = try x.norm(try n(&b2, lp, "input_layernorm.weight"), true, 1),
-            .post_attn_norm = try x.norm(try n(&b2, lp, "post_attention_layernorm.weight"), true, 1),
-            .pre_ffn_norm = try x.norm(try n(&b2, lp, "pre_feedforward_layernorm.weight"), true, 1),
-            .post_ffn_norm = try x.norm(try n(&b2, lp, "post_feedforward_layernorm.weight"), true, 1),
-            .q = try x.proj(try n(&b2, lp, "self_attn.q_proj"), c.q_width, c.hidden, .none),
-            .k = try x.proj(try n(&b2, lp, "self_attn.k_proj"), c.kv_width, c.hidden, .none),
-            .v = try x.proj(try n(&b2, lp, "self_attn.v_proj"), c.kv_width, c.hidden, .none),
-            .gate = try x.proj(try n(&b2, lp, "self_attn.gate_proj"), c.q_width, c.hidden, .col),
-            .o = try x.proj(try n(&b2, lp, "self_attn.o_proj"), c.hidden, c.q_width, .none),
-            .mlp_gate = try x.proj(try n(&b2, lp, "mlp.gate_proj"), c.intermediate, c.hidden, if (i >= 4 and i + 1 < c.layers) .fp8_col else .col),
-            .mlp_up = try x.proj(try n(&b2, lp, "mlp.up_proj"), c.intermediate, c.hidden, if (i >= 4 and i + 1 < c.layers) .fp8_col else .col),
-            .mlp_down = try x.proj(try n(&b2, lp, "mlp.down_proj"), c.hidden, c.intermediate, if (i >= 4 and i + 1 < c.layers) .col else if (i >= 2 and i < 4) .g128 else .none),
+            .input_norm = norm_base,
+            .post_attn_norm = norm_base + norm_stride,
+            .pre_ffn_norm = norm_base + 2 * norm_stride,
+            .post_ffn_norm = norm_base + 3 * norm_stride,
+            .q = projs[0],
+            .k = projs[1],
+            .v = projs[2],
+            .gate = projs[3],
+            .o = projs[4],
+            .mlp_gate = projs[5],
+            .mlp_up = projs[6],
+            .mlp_down = projs[7],
         };
-        ck.release();
+
+        if (bg_thread) |th| {
+            th.join();
+            bg_thread = null;
+            if (bg.err) |e| return e;
+        }
     }
+
+    try stream.synchronize();
     return w;
 }
 

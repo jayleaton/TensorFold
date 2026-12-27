@@ -722,4 +722,73 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_snap_copy(uint8_t* 
     mg_text::snap_copy_block(stage, b);
 }
 
+// Max |e2m1(nibble) * e4m3(scale)| over one 16-weight NVFP4 group (8 packed code bytes + 1 E4M3 scale byte).
+__device__ __forceinline__ float nvfp4_group_amax16(uint64_t c8, uint8_t sc_byte) {
+    const float s = fabsf(e4m3(sc_byte));
+    if (s == 0.f) return 0.f;
+    const uint32_t lo = static_cast<uint32_t>(c8) & 0x77777777u;
+    const uint32_t hi = static_cast<uint32_t>(c8 >> 32) & 0x77777777u;
+    uint32_t m4 = 0u;
+#pragma unroll
+    for (int sh = 0; sh < 32; sh += 4) {
+        m4 = max(m4, (lo >> sh) & 7u);
+        m4 = max(m4, (hi >> sh) & 7u);
+    }
+    return m4 != 0u ? e2m1(m4) * s : 0.f;
+}
+
+// Per-column (mode 0: .col INT8, mode 1: .fp8_col power-of-two FP8 fold) or per-G=128 (mode 2: .g128) NVFP4 weight scales.
+// mode 0/1: grid ((n + 7) / 8), block 256 (1 wave32 per column); mode 2: grid ((n * (k / 128) + 255) / 256), block 256.
+extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_col_scale(const uint8_t* __restrict__ codes,
+                                                                       const uint8_t* __restrict__ scales,
+                                                                       float* __restrict__ out,
+                                                                       int n, int k, int mode) {
+    const int k_g = k >> 4;
+    const uint64_t* c64 = reinterpret_cast<const uint64_t*>(codes);
+    if (mode == 2) {
+        const int ng = k >> 7;
+        const long long idx = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
+        if (idx >= static_cast<long long>(n) * ng) return;
+        const int col = static_cast<int>(idx % n);
+        const int gi = static_cast<int>(idx / n);
+        const long long row_g = static_cast<long long>(col) * k_g + gi * 8;
+        float amax = 0.f;
+#pragma unroll
+        for (int gg = 0; gg < 8; ++gg) amax = fmaxf(amax, nvfp4_group_amax16(c64[row_g + gg], scales[row_g + gg]));
+        out[idx] = amax > 0.f ? (amax / 127.0f) : 1.0f;
+        return;
+    }
+    const int col = static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    if (col >= n) return;
+    const int lane = threadIdx.x & 31;
+    const long long row_g = static_cast<long long>(col) * k_g;
+    float amax = 0.f;
+    for (int g = lane; g < k_g; g += 32) {
+        amax = fmaxf(amax, nvfp4_group_amax16(c64[row_g + g], scales[row_g + g]));
+    }
+    amax = wave_max32(amax);
+    if (lane == 0) {
+        if (amax > 0.f) {
+            if (mode == 1) {
+                int exp = 0;
+                const double mant = frexp(static_cast<double>(amax) / 448.0, &exp);
+                const int p = (mant == 0.5) ? (exp - 1) : exp;
+                out[col] = ldexpf(1.0f, p);
+            } else {
+                out[col] = amax / 127.0f;
+            }
+        } else {
+            out[col] = 1.0f;
+        }
+    }
+}
+
+// Exact OCP E4M3FN -> BF16 widening (3 mantissa bits fit in BF16's 7 bits without rounding).
+extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_e4m3_to_bf16(const uint8_t* __restrict__ src,
+                                                                          uint16_t* __restrict__ dst,
+                                                                          long long n) {
+    const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
+    if (i < n) dst[i] = static_cast<uint16_t>(__float_as_uint(e4m3(src[i])) >> 16);
+}
+
 #include "muse_glimmer/text_qk_row.hpp"

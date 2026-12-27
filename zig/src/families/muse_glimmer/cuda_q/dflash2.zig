@@ -146,14 +146,43 @@ pub const Drafter = struct {
         return b.ptr;
     }
 
-    fn uploadW(dr_: *Drafter, bytes: []const u8) !u64 {
-        const b = try DeviceBuffer.fromHost(dr_.d, bytes);
+    fn uploadWStaged(dr_: *Drafter, hst: *wts.HostStage, bytes: []const u8) !u64 {
+        const b = try DeviceBuffer.alloc(dr_.d, @max(bytes.len, 256));
         errdefer {
             var x_ = b;
             x_.free();
         }
+        var at: usize = 0;
+        while (at < bytes.len) {
+            try hst.wait();
+            const n = @min(hst.host.bytes.len, bytes.len - at);
+            @memcpy(hst.host.bytes[0..n], bytes[at..][0..n]);
+            try dr_.d.check(dr_.d.api.cuMemcpyHtoDAsync_v2(b.ptr + at, hst.host.bytes.ptr, n, dr_.s.handle), "cuMemcpyHtoDAsync");
+            try hst.mark();
+            at += n;
+        }
         try dr_.w_bufs.append(dr_.gpa, b);
         dr_.w_bytes += bytes.len;
+        return b.ptr;
+    }
+
+    fn uploadSpan(dr_: *Drafter, ck: *const core.checkpoint.Checkpoint, hst: *wts.HostStage, sp: core.checkpoint.Checkpoint.Span) !u64 {
+        const b = try DeviceBuffer.alloc(dr_.d, @max(sp.len, 256));
+        errdefer {
+            var x_ = b;
+            x_.free();
+        }
+        var at: usize = 0;
+        while (at < sp.len) {
+            try hst.wait();
+            const n = @min(hst.host.bytes.len, sp.len - at);
+            try ck.readParallel(&.{.{ .file_idx = sp.file_idx, .offset = sp.offset + at, .dest = hst.host.bytes[0..n] }}, 8);
+            try dr_.d.check(dr_.d.api.cuMemcpyHtoDAsync_v2(b.ptr + at, hst.host.bytes.ptr, n, dr_.s.handle), "cuMemcpyHtoDAsync");
+            try hst.mark();
+            at += n;
+        }
+        try dr_.w_bufs.append(dr_.gpa, b);
+        dr_.w_bytes += sp.len;
         return b.ptr;
     }
 
@@ -169,37 +198,136 @@ pub const Drafter = struct {
     }
 
     /// Load a drafter conv kernel_projection: quantize BF16 [n, k] to NVFP4 on sm_12x so W4A4 runs it at 43 us.
-    fn loadConvProj(dr_: *Drafter, ck: *core.checkpoint.Checkpoint, stage: *DeviceBuffer, name: []const u8, n: usize, k_in: usize) !wts.Proj {
+    fn loadConvProj(
+        dr_: *Drafter,
+        ck: *core.checkpoint.Checkpoint,
+        stage: *DeviceBuffer,
+        hst: *wts.HostStage,
+        conv_raw: *std.ArrayList(u8),
+        name: []const u8,
+        n: usize,
+        k_in: usize,
+    ) !wts.Proj {
         var sb: [160]u8 = undefined;
         if (ck.has(try std.fmt.bufPrint(&sb, "{s}.weight_scale", .{name})) or dr_.tk.w4a4 == null or n % 64 != 0 or k_in % 128 != 0) {
-            return wts.loadProj(dr_.gpa, dr_.d, dr_.s, dr_.tk, ck, stage, name, n, k_in, &dr_.w_bufs, &dr_.w_bytes);
+            return wts.loadProjStaged(dr_.gpa, dr_.d, dr_.s, dr_.tk, ck, stage, hst, name, n, k_in, &dr_.w_bufs, &dr_.w_bytes);
         }
-        const t = try ck.expect(try std.fmt.bufPrint(&sb, "{s}.weight", .{name}), .bf16, &.{ n, k_in });
-        var amax: f32 = 0;
-        for (0..n * k_in) |idx| {
-            const v = @abs(bfr.value(std.mem.readInt(u16, t.bytes[2 * idx ..][0..2], .little)));
-            if (v > amax) amax = v;
-        }
-        const g: f32 = @max(amax / (6.0 * 448.0), 1e-12);
+        const sp = try ck.expectSpan(try std.fmt.bufPrint(&sb, "{s}.weight", .{name}), .bf16, &.{ n, k_in });
         const codes_bytes = n * (k_in / 2);
         const scales_bytes = n * (k_in / 16);
-        if (codes_bytes + scales_bytes > stage.len) return error.StageTooSmall;
-        const row_f = try dr_.gpa.alloc(f32, k_in);
-        defer dr_.gpa.free(row_f);
-        const c_tmp = try dr_.gpa.alloc(u8, codes_bytes);
-        defer dr_.gpa.free(c_tmp);
-        const s_tmp = try dr_.gpa.alloc(u8, scales_bytes);
-        defer dr_.gpa.free(s_tmp);
-        for (0..n) |r| {
-            for (0..k_in) |j| row_f[j] = bfr.value(std.mem.readInt(u16, t.bytes[2 * (r * k_in + j) ..][0..2], .little));
-            try core.nvfp4_store.quantize(.{ .global = g, .nan = .zero }, row_f, c_tmp[r * (k_in / 2) ..][0 .. k_in / 2], s_tmp[r * (k_in / 16) ..][0 .. k_in / 16]);
+        if (codes_bytes + scales_bytes > stage.len or codes_bytes + scales_bytes > hst.host.bytes.len) return error.StageTooSmall;
+
+        try conv_raw.resize(dr_.gpa, sp.len);
+        const raw = conv_raw.items[0..sp.len];
+        try ck.readParallel(&.{.{ .file_idx = sp.file_idx, .offset = sp.offset, .dest = raw }}, 8);
+
+        const max_t = 8;
+        const nt = @min(max_t, @max(1, n));
+
+        // Pass 1: exact global abs-max across parallel row slices.
+        var local_amax: [max_t]f32 = @splat(0);
+        const AmaxCtx = struct {
+            raw: []const u8,
+            n: usize,
+            k_in: usize,
+            nt: usize,
+            out: []f32,
+
+            fn run(ctx: *@This(), ti: usize) void {
+                const r0 = (ctx.n * ti) / ctx.nt;
+                const r1 = (ctx.n * (ti + 1)) / ctx.nt;
+                var m: f32 = 0;
+                const elem0 = r0 * ctx.k_in;
+                const elem1 = r1 * ctx.k_in;
+                for (elem0..elem1) |idx| {
+                    const v = @abs(bfr.value(std.mem.readInt(u16, ctx.raw[2 * idx ..][0..2], .little)));
+                    if (v > m) m = v;
+                }
+                ctx.out[ti] = m;
+            }
+        };
+        var amax_ctx: AmaxCtx = .{ .raw = raw, .n = n, .k_in = k_in, .nt = nt, .out = local_amax[0..nt] };
+        {
+            var threads: [max_t]?std.Thread = @splat(null);
+            for (1..nt) |ti| {
+                if (std.Thread.spawn(.{}, AmaxCtx.run, .{ &amax_ctx, ti })) |th| {
+                    threads[ti] = th;
+                } else |_| {
+                    amax_ctx.run(ti);
+                }
+            }
+            amax_ctx.run(0);
+            for (threads[1..nt]) |t| if (t) |th| th.join();
         }
-        try stage.upload(0, c_tmp);
-        try stage.upload(codes_bytes, s_tmp);
+        var amax: f32 = 0;
+        for (local_amax[0..nt]) |a| {
+            if (a > amax) amax = a;
+        }
+        const g: f32 = @max(amax / (6.0 * 448.0), 1e-12);
+
+        // Pass 2: parallel row-slice NVFP4 quantization directly into pinned host staging buffer.
+        try hst.wait();
+        const row_f_all = try dr_.gpa.alloc(f32, nt * k_in);
+        defer dr_.gpa.free(row_f_all);
+
+        const QuantCtx = struct {
+            raw: []const u8,
+            n: usize,
+            k_in: usize,
+            nt: usize,
+            g: f32,
+            row_f_all: []f32,
+            codes_out: []u8,
+            scales_out: []u8,
+            failed: std.atomic.Value(bool) = .init(false),
+
+            fn run(ctx: *@This(), ti: usize) void {
+                const r0 = (ctx.n * ti) / ctx.nt;
+                const r1 = (ctx.n * (ti + 1)) / ctx.nt;
+                const row_f = ctx.row_f_all[ti * ctx.k_in ..][0..ctx.k_in];
+                for (r0..r1) |r| {
+                    for (0..ctx.k_in) |j| row_f[j] = bfr.value(std.mem.readInt(u16, ctx.raw[2 * (r * ctx.k_in + j) ..][0..2], .little));
+                    core.nvfp4_store.quantize(
+                        .{ .global = ctx.g, .nan = .zero },
+                        row_f,
+                        ctx.codes_out[r * (ctx.k_in / 2) ..][0 .. ctx.k_in / 2],
+                        ctx.scales_out[r * (ctx.k_in / 16) ..][0 .. ctx.k_in / 16],
+                    ) catch {
+                        ctx.failed.store(true, .release);
+                        return;
+                    };
+                }
+            }
+        };
+        var qctx: QuantCtx = .{
+            .raw = raw,
+            .n = n,
+            .k_in = k_in,
+            .nt = nt,
+            .g = g,
+            .row_f_all = row_f_all,
+            .codes_out = hst.host.bytes[0..codes_bytes],
+            .scales_out = hst.host.bytes[codes_bytes..][0..scales_bytes],
+        };
+        {
+            var threads: [max_t]?std.Thread = @splat(null);
+            for (1..nt) |ti| {
+                if (std.Thread.spawn(.{}, QuantCtx.run, .{ &qctx, ti })) |th| {
+                    threads[ti] = th;
+                } else |_| {
+                    qctx.run(ti);
+                }
+            }
+            qctx.run(0);
+            for (threads[1..nt]) |t| if (t) |th| th.join();
+        }
+        if (qctx.failed.load(.acquire)) return error.InvalidLength;
+
+        try dr_.d.check(dr_.d.api.cuMemcpyHtoDAsync_v2(stage.ptr, hst.host.bytes.ptr, codes_bytes + scales_bytes, dr_.s.handle), "cuMemcpyHtoDAsync");
+        try hst.mark();
         const words = try dr_.allocW(cuda.modelopt.padded(n) * (k_in / 2));
         const tiles = try dr_.allocW(cuda.modelopt.padded(n) * (k_in / 16));
         try dr_.tk.pack.fp4LaneIn(dr_.s, stage.ptr, stage.ptr + codes_bytes, words, tiles, n, k_in, dr_.tk.frag);
-        try dr_.s.synchronize();
         return .{ .nvfp4 = cuda.nvfp4.weight(words, tiles, g, n, k_in) };
     }
 
@@ -243,39 +371,53 @@ pub const Drafter = struct {
         };
         errdefer self.deinit();
 
-        var ck = try core.checkpoint.Checkpoint.openModel(gpa, io, dir);
+        var ck = try core.checkpoint.Checkpoint.openModelLazy(gpa, io, dir);
         defer ck.close();
 
-        var stage = try DeviceBuffer.alloc(d, @max(cfg.hidden * num_taps * cfg.hidden / 2, cfg.inter * cfg.hidden * 2) + 4096);
+        const fc_nvfp4_bytes = cfg.hidden * num_taps * cfg.hidden / 2 + cfg.hidden * num_taps * cfg.hidden / 16;
+        var stage = try DeviceBuffer.alloc(d, @max(fc_nvfp4_bytes, cfg.inter * cfg.hidden * 2) + 4096);
         defer stage.free();
 
-        self.fc = try wts.loadProj(gpa, d, s, tk, &ck, &stage, "fc", cfg.hidden, num_taps * cfg.hidden, &self.w_bufs, &self.w_bytes);
-        self.hidden_norm = try self.uploadW((try ck.expect("hidden_norm.weight", .bf16, &.{cfg.hidden})).bytes);
-        const nt = try ck.expect("norm.weight", .bf16, &.{cfg.hidden});
-        self.norm_bf16 = try self.uploadW(nt.bytes);
+        const hst_cap = @max(fc_nvfp4_bytes, cfg.vocab * cfg.sel_rank * 2) + 4096;
+        var hst = try wts.HostStage.init(d, s, hst_cap);
+        defer {
+            s.synchronize() catch {};
+            hst.deinit();
+        }
+        var conv_raw: std.ArrayList(u8) = .empty;
+        defer conv_raw.deinit(gpa);
+
+        self.fc = try wts.loadProjStaged(gpa, d, s, tk, &ck, &stage, &hst, "fc", cfg.hidden, num_taps * cfg.hidden, &self.w_bufs, &self.w_bytes);
+        self.hidden_norm = try self.uploadSpan(&ck, &hst, try ck.expectSpan("hidden_norm.weight", .bf16, &.{cfg.hidden}));
         {
+            const nt_sp = try ck.expectSpan("norm.weight", .bf16, &.{cfg.hidden});
+            const nt_raw = try gpa.alloc(u8, nt_sp.len);
+            defer gpa.free(nt_raw);
+            try ck.readParallel(&.{.{ .file_idx = nt_sp.file_idx, .offset = nt_sp.offset, .dest = nt_raw }}, 1);
+            self.norm_bf16 = try self.uploadWStaged(&hst, nt_raw);
             const f = try gpa.alloc(f32, cfg.hidden);
             defer gpa.free(f);
             const mult = cfg.out_mult;
-            for (f, 0..) |*o, i| o.* = bfr.value(std.mem.readInt(u16, nt.bytes[2 * i ..][0..2], .little)) * mult;
-            self.norm_head_f32 = try self.uploadW(std.mem.sliceAsBytes(f));
+            for (f, 0..) |*o, i| o.* = bfr.value(std.mem.readInt(u16, nt_raw[2 * i ..][0..2], .little)) * mult;
+            self.norm_head_f32 = try self.uploadWStaged(&hst, std.mem.sliceAsBytes(f));
         }
-        self.sel_proj = try wts.loadProj(gpa, d, s, tk, &ck, &stage, "candidate_selector.hidden_projection", cfg.sel_rank, cfg.hidden, &self.w_bufs, &self.w_bytes);
+        self.sel_proj = try wts.loadProjStaged(gpa, d, s, tk, &ck, &stage, &hst, "candidate_selector.hidden_projection", cfg.sel_rank, cfg.hidden, &self.w_bufs, &self.w_bytes);
         if (self.sel_proj == .bf16 and cfg.sel_rank % 64 == 0 and cfg.hidden % 64 == 0) {
-            const sp_t = try ck.expect("candidate_selector.hidden_projection.weight", .bf16, &.{ cfg.sel_rank, cfg.hidden });
-            self.sel_proj_raw = try self.uploadW(sp_t.bytes);
+            self.sel_proj_raw = try self.uploadSpan(&ck, &hst, try ck.expectSpan("candidate_selector.hidden_projection.weight", .bf16, &.{ cfg.sel_rank, cfg.hidden }));
         }
 
-        const pc = try ck.expect("candidate_selector.predecessor_codebook", .bf16, &.{ cfg.vocab, cfg.sel_rank });
-        const sc = try ck.expect("candidate_selector.successor_codebook", .bf16, &.{ cfg.vocab, cfg.sel_rank });
+        const pc_sp = try ck.expectSpan("candidate_selector.predecessor_codebook", .bf16, &.{ cfg.vocab, cfg.sel_rank });
+        const sc_sp = try ck.expectSpan("candidate_selector.successor_codebook", .bf16, &.{ cfg.vocab, cfg.sel_rank });
         if (self.tree_nodes > 0) {
-            self.pred_cb_d = try self.uploadW(pc.bytes);
-            self.succ_cb_d = try self.uploadW(sc.bytes);
+            self.pred_cb_d = try self.uploadSpan(&ck, &hst, pc_sp);
+            self.succ_cb_d = try self.uploadSpan(&ck, &hst, sc_sp);
         } else {
             self.pred_cb = try gpa.alloc(u16, cfg.vocab * cfg.sel_rank);
             self.succ_cb = try gpa.alloc(u16, cfg.vocab * cfg.sel_rank);
-            @memcpy(std.mem.sliceAsBytes(self.pred_cb), pc.bytes);
-            @memcpy(std.mem.sliceAsBytes(self.succ_cb), sc.bytes);
+            try ck.readParallel(&.{
+                .{ .file_idx = pc_sp.file_idx, .offset = pc_sp.offset, .dest = std.mem.sliceAsBytes(self.pred_cb) },
+                .{ .file_idx = sc_sp.file_idx, .offset = sc_sp.offset, .dest = std.mem.sliceAsBytes(self.succ_cb) },
+            }, 8);
         }
 
         const q_w_full = cfg.heads * cfg.head_dim;
@@ -286,10 +428,10 @@ pub const Drafter = struct {
         var nb: [160]u8 = undefined;
         for (0..cfg.layers) |i| {
             var L: DLayer = undefined;
-            L.in_norm = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.input_layernorm.weight", .{i}), .bf16, &.{cfg.hidden})).bytes);
-            L.post_norm = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_layernorm.weight", .{i}), .bf16, &.{cfg.hidden})).bytes);
-            L.q_norm = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_norm.weight", .{i}), .bf16, &.{cfg.head_dim})).bytes);
-            L.k_norm = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_norm.weight", .{i}), .bf16, &.{cfg.head_dim})).bytes);
+            L.in_norm = try self.uploadSpan(&ck, &hst, try ck.expectSpan(try std.fmt.bufPrint(&nb, "layers.{d}.input_layernorm.weight", .{i}), .bf16, &.{cfg.hidden}));
+            L.post_norm = try self.uploadSpan(&ck, &hst, try ck.expectSpan(try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_layernorm.weight", .{i}), .bf16, &.{cfg.hidden}));
+            L.q_norm = try self.uploadSpan(&ck, &hst, try ck.expectSpan(try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_norm.weight", .{i}), .bf16, &.{cfg.head_dim}));
+            L.k_norm = try self.uploadSpan(&ck, &hst, try ck.expectSpan(try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_norm.weight", .{i}), .bf16, &.{cfg.head_dim}));
             var sb_q: [160]u8 = undefined;
             var sb_k: [160]u8 = undefined;
             var sb_v: [160]u8 = undefined;
@@ -301,30 +443,31 @@ pub const Drafter = struct {
                 const qkv_n = q_w_full + 2 * kv_w_full;
                 const words = try self.allocW(qkv_n * (cfg.hidden / 2));
                 const tiles = try self.allocW(qkv_n * (cfg.hidden / 16));
-                L.q = try wts.loadProjInto(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj", .{i}), q_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes, .{ words, tiles });
-                L.k = try wts.loadProjInto(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes, .{ words + q_w_full * (cfg.hidden / 2), tiles + q_w_full * (cfg.hidden / 16) });
-                L.v = try wts.loadProjInto(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes, .{ words + (q_w_full + kv_w_full) * (cfg.hidden / 2), tiles + (q_w_full + kv_w_full) * (cfg.hidden / 16) });
+                L.q = try wts.loadProjIntoStaged(gpa, d, s, tk, &ck, &stage, &hst, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj", .{i}), q_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes, .{ words, tiles });
+                L.k = try wts.loadProjIntoStaged(gpa, d, s, tk, &ck, &stage, &hst, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes, .{ words + q_w_full * (cfg.hidden / 2), tiles + q_w_full * (cfg.hidden / 16) });
+                L.v = try wts.loadProjIntoStaged(gpa, d, s, tk, &ck, &stage, &hst, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes, .{ words + (q_w_full + kv_w_full) * (cfg.hidden / 2), tiles + (q_w_full + kv_w_full) * (cfg.hidden / 16) });
                 const g_q = L.q.nvfp4.scale;
                 const kv_ok = L.k.nvfp4.scale == L.v.nvfp4.scale;
                 L.qkv = if (kv_ok and g_q == L.k.nvfp4.scale) .{ .nvfp4 = cuda.nvfp4.weight(words, tiles, g_q, qkv_n, cfg.hidden) } else null;
                 L.kv = if (kv_ok) .{ .nvfp4 = cuda.nvfp4.weight(words + q_w_full * (cfg.hidden / 2), tiles + q_w_full * (cfg.hidden / 16), L.k.nvfp4.scale, 2 * kv_w_full, cfg.hidden) } else null;
             } else {
-                L.q = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj", .{i}), q_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
-                L.k = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
-                L.v = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
+                L.q = try wts.loadProjStaged(gpa, d, s, tk, &ck, &stage, &hst, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj", .{i}), q_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
+                L.k = try wts.loadProjStaged(gpa, d, s, tk, &ck, &stage, &hst, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
+                L.v = try wts.loadProjStaged(gpa, d, s, tk, &ck, &stage, &hst, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
                 L.qkv = null;
                 L.kv = null;
             }
-            L.o = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.o_proj", .{i}), cfg.hidden, q_w_full, &self.w_bufs, &self.w_bytes);
-            L.gate = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.gate_proj", .{i}), cfg.inter, cfg.hidden, &self.w_bufs, &self.w_bytes);
-            L.up = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.up_proj", .{i}), cfg.inter, cfg.hidden, &self.w_bufs, &self.w_bytes);
-            L.down = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.down_proj", .{i}), cfg.hidden, cfg.inter, &self.w_bufs, &self.w_bytes);
-            L.aconv.proj = try self.loadConvProj(&ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.kernel_projection", .{i}), dyn_w, cfg.hidden);
-            L.aconv.base = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.base_kernel", .{i}), .bf16, &.{ 2, cfg.conv_k, cfg.hidden })).bytes);
-            L.mconv.proj = try self.loadConvProj(&ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.kernel_projection", .{i}), dyn_w, cfg.hidden);
-            L.mconv.base = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.base_kernel", .{i}), .bf16, &.{ 2, cfg.conv_k, cfg.hidden })).bytes);
+            L.o = try wts.loadProjStaged(gpa, d, s, tk, &ck, &stage, &hst, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.o_proj", .{i}), cfg.hidden, q_w_full, &self.w_bufs, &self.w_bytes);
+            L.gate = try wts.loadProjStaged(gpa, d, s, tk, &ck, &stage, &hst, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.gate_proj", .{i}), cfg.inter, cfg.hidden, &self.w_bufs, &self.w_bytes);
+            L.up = try wts.loadProjStaged(gpa, d, s, tk, &ck, &stage, &hst, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.up_proj", .{i}), cfg.inter, cfg.hidden, &self.w_bufs, &self.w_bytes);
+            L.down = try wts.loadProjStaged(gpa, d, s, tk, &ck, &stage, &hst, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.down_proj", .{i}), cfg.hidden, cfg.inter, &self.w_bufs, &self.w_bytes);
+            L.aconv.proj = try self.loadConvProj(&ck, &stage, &hst, &conv_raw, try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.kernel_projection", .{i}), dyn_w, cfg.hidden);
+            L.aconv.base = try self.uploadSpan(&ck, &hst, try ck.expectSpan(try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.base_kernel", .{i}), .bf16, &.{ 2, cfg.conv_k, cfg.hidden }));
+            L.mconv.proj = try self.loadConvProj(&ck, &stage, &hst, &conv_raw, try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.kernel_projection", .{i}), dyn_w, cfg.hidden);
+            L.mconv.base = try self.uploadSpan(&ck, &hst, try ck.expectSpan(try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.base_kernel", .{i}), .bf16, &.{ 2, cfg.conv_k, cfg.hidden }));
             self.layers[i] = L;
         }
+        try s.synchronize();
 
         // Allocate scratch buffers
         const max_r = max_batch * block;
@@ -332,7 +475,10 @@ pub const Drafter = struct {
         const parts = max_batch * heads_loc * block * cfg.attnChunks();
         self.inv = try self.allocS(head_dim / 2 * 4);
         const inv = mdl.inverseFrequencies(cfg.theta);
-        try (DeviceBuffer{ .d = d, .ptr = self.inv, .len = inv.len * 4, .borrowed = true }).upload(0, std.mem.sliceAsBytes(&inv));
+        try hst.wait();
+        @memcpy(hst.host.bytes[0 .. inv.len * 4], std.mem.sliceAsBytes(&inv));
+        try d.check(d.api.cuMemcpyHtoDAsync_v2(self.inv, hst.host.bytes.ptr, inv.len * 4, s.handle), "cuMemcpyHtoDAsync");
+        try hst.mark();
 
         self.ids = try self.allocS(max_r * 4);
         self.resid = try self.allocS(max_r * cfg.hidden * 2);

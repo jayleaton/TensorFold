@@ -183,16 +183,26 @@ pub const Draft = struct {
             d.drop(owned);
         }
         var quickest = [2]f64{ std.math.inf(f64), std.math.inf(f64) };
-        for (0..8) |_| for (&quickest, [2]usize{ 1, c.block - 1 }) |*q, depth| {
-            const t0 = std.Io.Clock.awake.now(io);
-            try d.warm(&owned.ctx, depth);
-            q.* = @min(q.*, ms(io, t0));
-        };
+        if (d.tree_nodes > 0 or t.full_block) {
+            // Only the whole-block hold is priced; create() already warmed and captured its graph.
+            for (0..3) |_| {
+                const t0 = std.Io.Clock.awake.now(io);
+                try d.warm(&owned.ctx, c.block - 1);
+                quickest[1] = @min(quickest[1], ms(io, t0));
+            }
+            quickest[0] = quickest[1];
+        } else {
+            for (0..8) |_| for (&quickest, [2]usize{ 1, c.block - 1 }) |*q, depth| {
+                const t0 = std.Io.Clock.awake.now(io);
+                try d.warm(&owned.ctx, depth);
+                q.* = @min(q.*, ms(io, t0));
+            };
+        }
         d.step_ms = if (d.tree_nodes > 0) fixedStepMs(quickest[1], d.tree_nodes) else if (t.full_block) fixedStepMs(quickest[1], c.block - 1) else stepMs(quickest[0], quickest[1], c.block);
         std.log.info("dflash2 hip: hold of 1 draft {d:.2} ms, {d} drafts {d:.2} ms; step {d:.3} ms", .{ quickest[0], c.block - 1, quickest[1], d.step_ms });
         // Time a small absorb pass so lazy_rows pricing accounts for deferred absorb cost.
         var abs_best = std.math.inf(f64);
-        for (0..4) |_| {
+        for (0..2) |_| {
             owned.ctx.clear();
             const t0 = std.Io.Clock.awake.now(io);
             try absorbs.run(d, &.{d.blankRow(&owned.ctx)});
@@ -264,8 +274,8 @@ pub const Draft = struct {
         return d.c.ringBytes();
     }
 
-    /// A new context, its ring zeroed and run once (an absorb, then a hold), so no request pays the first launches.
-    fn create(d: *Draft) !*Owned {
+    /// Allocates a new context ring and queues an async zero-fill on the drafter's stream.
+    fn allocRingAsync(d: *Draft) !*Owned {
         const o = try d.gpa.create(Owned);
         errdefer d.gpa.destroy(o);
         o.buf = try hip.DeviceBuffer.alloc(d.t.driver, d.c.ringBytes());
@@ -273,8 +283,19 @@ pub const Draft = struct {
             d.t.stream.synchronize() catch {};
             o.buf.free();
         }
-        try o.buf.fill8(0);
+        try o.buf.fill8Async(0, d.t.stream);
         o.ctx = .{ .ring = o.buf.base() };
+        return o;
+    }
+
+    /// A new context, its ring zeroed and run once (an absorb, then a hold), so no request pays the first launches.
+    fn create(d: *Draft) !*Owned {
+        const o = try d.allocRingAsync();
+        errdefer {
+            d.t.stream.synchronize() catch {};
+            d.drop(o);
+        }
+        try d.t.stream.synchronize();
         try d.warm(&o.ctx, d.c.block - 1);
         o.ctx.clear();
         return o;
@@ -297,25 +318,32 @@ pub const Draft = struct {
     pub fn timeHolds(d: *Draft) !void {
         if (!d.t.full_block) return;
         const cap = @min(d.pool.items.len, d.frame_streams);
+        if (cap == 0) return;
         var items: [max_streams]dr.Hold = undefined;
         var contexts: [max_streams]*Ctx = undefined;
+        var abs_items: [max_streams]absorbs.Item = undefined;
+        for (0..cap) |i| {
+            const o = d.pool.items[i];
+            o.ctx.clear();
+            contexts[i] = &o.ctx;
+            abs_items[i] = d.blankRow(&o.ctx);
+            items[i] = .{ .stream = undefined, .pending = 0, .position = 2, .depth = @intCast(d.c.block - 1) };
+        }
+        // Absorb one blank row into all cap contexts in a single batched pass; frames() only reads the rings.
+        try absorbs.run(d, abs_items[0..cap]);
+        defer for (d.pool.items[0..cap]) |o| o.ctx.clear();
         d.n_holds = 0;
         for (1..cap + 1) |n| {
             const timed_n = std.mem.indexOfScalar(usize, &hold_counts, n) != null;
             if (!timed_n and !d.t.graphs) continue;
-            for (items[0..n], contexts[0..n], d.pool.items[0..n]) |*it, *ctx, o| {
-                ctx.* = &o.ctx;
-                o.ctx.clear();
-                try absorbs.run(d, &.{d.blankRow(&o.ctx)});
-                it.* = .{ .stream = undefined, .pending = 0, .position = 2, .depth = @intCast(d.c.block - 1) };
-            }
+            // frame.dispatch captures the HIP graph on call 0; non-timed counts need only 1 capture+run call.
+            const reps: usize = if (timed_n) 3 else 1;
             var quickest = std.math.inf(f64);
-            for (0..if (timed_n) @as(usize, 4) else 2) |_| {
+            for (0..reps) |_| {
                 const t0 = std.Io.Clock.awake.now(d.io);
                 try d.frames(items[0..n], contexts[0..n]);
                 quickest = @min(quickest, ms(d.io, t0));
             }
-            for (d.pool.items[0..n]) |o| o.ctx.clear();
             if (!timed_n) continue;
             d.holds[d.n_holds] = .{ .streams = @intCast(n), .depth = @intCast(d.c.block - 1), .ms = quickest };
             d.n_holds += 1;
@@ -326,7 +354,14 @@ pub const Draft = struct {
     /// `n` contexts ready in the pool, for the streams the server admits.
     pub fn reserve(d: *Draft, n: usize) !void {
         try d.pool.ensureTotalCapacity(d.gpa, n);
-        while (d.pool.items.len < n) d.pool.appendAssumeCapacity(try d.create());
+        var added = false;
+        while (d.pool.items.len < n) {
+            // The first context already warmed kernels and graphs in init(); additional rings only need zeroing.
+            const o = if (d.pool.items.len == 0) try d.create() else try d.allocRingAsync();
+            d.pool.appendAssumeCapacity(o);
+            added = true;
+        }
+        if (added) try d.t.stream.synchronize();
     }
 
     /// The target's measured window cost by rows, for the round loop's prices.

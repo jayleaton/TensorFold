@@ -211,6 +211,54 @@ pub const Packer = struct {
         try up.buffers.append(up.gpa, rb);
         return .{ .records = rb.base(), .col_fold = col_fold };
     }
+    /// Packs codes & scales already staged on device at `dev_codes`/`dev_scales` into records + FP8 column folds on `p.stream`.
+    fn recordsFromDev(p: Packer, up: *const hip.Upload, dev_codes: u64, dev_scales: u64, n: usize, k: usize) !Packed {
+        var rb = try hip.DeviceBuffer.alloc(up.r, hip.nvfp4_wmma.packBytes(n, k));
+        errdefer rb.free();
+        try p.kernels.pack(up.r, dev_codes, dev_scales, rb.base(), n, k, p.stream.handle);
+        var col_fold: u64 = 0;
+        if (p.fp8.wmma12) {
+            var cf = try hip.DeviceBuffer.alloc(up.r, n * @sizeOf(f32));
+            errdefer cf.free();
+            try p.fp8.colFold(up.r, rb.base(), n, k, cf.base(), p.stream.handle);
+            try up.buffers.append(up.gpa, cf);
+            col_fold = cf.base();
+        }
+        try up.buffers.append(up.gpa, rb);
+        return .{ .records = rb.base(), .col_fold = col_fold };
+    }
+};
+
+const Stage = struct {
+    host: hip.HostBuffer,
+    dev: hip.DeviceBuffer,
+    done: hip.Event,
+    busy: bool = false,
+    stream: hip.Stream,
+
+    fn init(r: *const hip.Runtime, stream: hip.Stream, cap: usize) !Stage {
+        var h = try hip.HostBuffer.alloc(r, cap);
+        errdefer h.free();
+        var d = try hip.DeviceBuffer.alloc(r, cap);
+        errdefer d.free();
+        var ev = try hip.Event.init(r, false);
+        errdefer ev.deinit();
+        return .{ .host = h, .dev = d, .done = ev, .stream = stream };
+    }
+
+    fn deinit(st: *Stage) void {
+        st.stream.synchronize() catch {};
+        st.done.deinit();
+        st.dev.free();
+        st.host.free();
+    }
+
+    fn wait(st: *Stage) !void {
+        if (st.busy) {
+            try st.done.synchronize();
+            st.busy = false;
+        }
+    }
 };
 
 const Loader = struct {
@@ -219,14 +267,18 @@ const Loader = struct {
     ck: *core.Checkpoint,
     stored: Stored,
     packer: ?Packer = null,
+    stage: ?*Stage = null,
     /// BF16 matrices go to rocBLAS (the target's handle) rather than the dot2 dense tile.
     blas: bool = false,
 
     /// An (n, k) projection: quantized to MLX affine-4 from BF16, or a ModelOpt checkpoint's own NVFP4 or BF16.
     fn linear(l: Loader, name: []const u8, n: usize, k: usize) !Projection {
         if (l.stored == .modelopt) return l.kept(name, n, k);
-        const t = try l.ck.expect(name, .bf16, &.{ n, k });
-        var q = try quantize(l.gpa, std.mem.bytesAsSlice(u16, t.bytes), n, k);
+        const sp = try l.ck.expectSpan(name, .bf16, &.{ n, k });
+        const raw = try l.gpa.alloc(u8, sp.len);
+        defer l.gpa.free(raw);
+        try l.ck.readParallel(&.{.{ .file_idx = sp.file_idx, .offset = sp.offset, .dest = raw }}, 8);
+        var q = try quantize(l.gpa, std.mem.bytesAsSlice(u16, raw), n, k);
         defer q.deinit(l.gpa);
         return hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .mlx = q.host() }), false);
     }
@@ -238,17 +290,64 @@ const Loader = struct {
         const key = name[0 .. name.len - suffix.len];
         var buf: [96]u8 = undefined;
         if (!l.ck.has(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{key}))) {
-            const t = try l.ck.expect(name, .bf16, &.{ n, k });
+            const sp = try l.ck.expectSpan(name, .bf16, &.{ n, k });
+            if (l.stage) |st| if (sp.len <= st.host.bytes.len) {
+                try st.wait();
+                try l.ck.readParallel(&.{.{ .file_idx = sp.file_idx, .offset = sp.offset, .dest = st.host.bytes[0..sp.len] }}, 8);
+                var db = try hip.DeviceBuffer.alloc(l.up.r, sp.len);
+                errdefer db.free();
+                try hip.runtime.check(l.up.r.api.hipMemcpyHtoDAsync(db.ptr, st.host.bytes.ptr, sp.len, st.stream.handle));
+                try st.done.record(st.stream);
+                st.busy = true;
+                try l.up.buffers.append(l.up.gpa, db);
+                return .{
+                    .n = @intCast(n),
+                    .k = @intCast(k),
+                    .handle = if (l.blas) .{ .bf16 = .{ .weight = db.base() } } else .{ .dense = .{ .weight = db.base(), .dtype = .bf16 } },
+                };
+            };
+            const raw = try l.gpa.alloc(u8, sp.len);
+            defer l.gpa.free(raw);
+            try l.ck.readParallel(&.{.{ .file_idx = sp.file_idx, .offset = sp.offset, .dest = raw }}, 8);
+            const t: core.checkpoint.Tensor = .{ .dtype = sp.dtype, .rank = sp.rank, .shape = sp.shape, .bytes = raw };
             if (l.blas) return hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .bf16 = .{ .weight = t } }), false);
             return hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .dense = .{ .weight = t } }), false);
         }
         if (l.packer) |p| if (hip.nvfp4_wmma.fits(n, k)) {
-            const codes = try l.ck.expect(name, .u8, &.{ n, k / 2 });
-            const scales = try l.ck.expect(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{key}), .f8_e4m3, &.{ n, k / quant.nvfp4.group });
-            const g = try l.ck.get(try std.fmt.bufPrint(&buf, "{s}.weight_scale_2", .{key}));
-            if (g.dtype != .f32 or g.bytes.len != 4) return error.UnexpectedTensor;
-            const global: f32 = @bitCast(std.mem.readInt(u32, g.bytes[0..4], .little));
-            const packed_w = try p.records(&l.up, codes.bytes, scales.bytes, n, k);
+            const codes_sp = try l.ck.expectSpan(name, .u8, &.{ n, k / 2 });
+            const scales_sp = try l.ck.expectSpan(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{key}), .f8_e4m3, &.{ n, k / quant.nvfp4.group });
+            const gname = try std.fmt.bufPrint(&buf, "{s}.weight_scale_2", .{key});
+            const gmeta = l.ck.meta(gname) orelse return error.MissingTensor;
+            if (gmeta.dtype != .f32 or gmeta.len != 4) return error.UnexpectedTensor;
+            const gsp = try l.ck.expectSpan(gname, .f32, gmeta.shape[0..gmeta.rank]);
+            var graw: [4]u8 = undefined;
+            const scales_off = std.mem.alignForward(usize, codes_sp.len, 256);
+            const need = scales_off + scales_sp.len;
+            if (l.stage) |st| if (need <= st.host.bytes.len) {
+                try st.wait();
+                try l.ck.readParallel(&.{
+                    .{ .file_idx = codes_sp.file_idx, .offset = codes_sp.offset, .dest = st.host.bytes[0..codes_sp.len] },
+                    .{ .file_idx = scales_sp.file_idx, .offset = scales_sp.offset, .dest = st.host.bytes[scales_off..][0..scales_sp.len] },
+                    .{ .file_idx = gsp.file_idx, .offset = gsp.offset, .dest = &graw },
+                }, 8);
+                const global: f32 = @bitCast(std.mem.readInt(u32, &graw, .little));
+                try hip.runtime.check(l.up.r.api.hipMemcpyHtoDAsync(st.dev.ptr, st.host.bytes.ptr, need, st.stream.handle));
+                const packed_w = try p.recordsFromDev(&l.up, st.dev.base(), st.dev.base() + scales_off, n, k);
+                try st.done.record(st.stream);
+                st.busy = true;
+                return .{ .n = @intCast(n), .k = @intCast(k), .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = global, .records = packed_w.records, .col_fold = packed_w.col_fold } };
+            };
+            const codes_buf = try l.gpa.alloc(u8, codes_sp.len);
+            defer l.gpa.free(codes_buf);
+            const scales_buf = try l.gpa.alloc(u8, scales_sp.len);
+            defer l.gpa.free(scales_buf);
+            try l.ck.readParallel(&.{
+                .{ .file_idx = codes_sp.file_idx, .offset = codes_sp.offset, .dest = codes_buf },
+                .{ .file_idx = scales_sp.file_idx, .offset = scales_sp.offset, .dest = scales_buf },
+                .{ .file_idx = gsp.file_idx, .offset = gsp.offset, .dest = &graw },
+            }, 8);
+            const global: f32 = @bitCast(std.mem.readInt(u32, &graw, .little));
+            const packed_w = try p.records(&l.up, codes_buf, scales_buf, n, k);
             return .{ .n = @intCast(n), .k = @intCast(k), .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = global, .records = packed_w.records, .col_fold = packed_w.col_fold } };
         };
         var arena: std.heap.ArenaAllocator = .init(l.gpa);
@@ -263,47 +362,109 @@ const Loader = struct {
 
     /// A bf16 vector widened to fp32 on the device, as the target keeps its norms.
     fn vector(l: Loader, name: []const u8, shape: []const usize) !u64 {
-        const t = try l.ck.expect(name, .bf16, shape);
+        const sp = try l.ck.expectSpan(name, .bf16, shape);
+        const raw = try l.gpa.alloc(u8, sp.len);
+        defer l.gpa.free(raw);
+        try l.ck.readParallel(&.{.{ .file_idx = sp.file_idx, .offset = sp.offset, .dest = raw }}, 1);
+        const t: core.checkpoint.Tensor = .{ .dtype = sp.dtype, .rank = sp.rank, .shape = sp.shape, .bytes = raw };
         const wide = try quant.convert.float32(l.gpa, t);
         defer l.gpa.free(wide.bytes);
+        if (l.stage) |st| if (wide.bytes.len <= st.host.bytes.len) {
+            try st.wait();
+            @memcpy(st.host.bytes[0..wide.bytes.len], wide.bytes);
+            var db = try hip.DeviceBuffer.alloc(l.up.r, wide.bytes.len);
+            errdefer db.free();
+            try hip.runtime.check(l.up.r.api.hipMemcpyHtoDAsync(db.ptr, st.host.bytes.ptr, wide.bytes.len, st.stream.handle));
+            try st.done.record(st.stream);
+            st.busy = true;
+            try l.up.buffers.append(l.up.gpa, db);
+            return db.base();
+        };
         return (try l.up.uploader().tensor(wide)).ptr;
     }
 
     fn hostBf16(l: Loader, name: []const u8, shape: []const usize) ![]u16 {
-        const t = try l.ck.expect(name, .bf16, shape);
-        const out = try l.gpa.alloc(u16, t.bytes.len / 2);
-        @memcpy(out, std.mem.bytesAsSlice(u16, t.bytes));
+        const sp = try l.ck.expectSpan(name, .bf16, shape);
+        const out = try l.gpa.alloc(u16, sp.len / 2);
+        errdefer l.gpa.free(out);
+        try l.ck.readParallel(&.{.{ .file_idx = sp.file_idx, .offset = sp.offset, .dest = std.mem.sliceAsBytes(out) }}, 8);
         return out;
     }
 };
 
 /// The drafter checkpoint in `dir` (model.safetensors) on the device `d`, shaped as `s`.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []const u8, s: Shape, packer: ?Packer, blas: bool) !Weights {
-    var ck = try Checkpoint.openModel(gpa, io, dir);
+    var ck = try Checkpoint.openModelLazy(gpa, io, dir);
     defer ck.close();
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
-    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck, .stored = stored(&ck), .packer = packer, .blas = blas };
+    const is_modelopt = stored(&ck) == .modelopt;
+    var stage: ?Stage = null;
+    if (is_modelopt) if (packer) |p| {
+        const fc_need = std.mem.alignForward(usize, s.hidden * (s.taps * s.hidden / 2), 256) + s.hidden * (s.taps * s.hidden / quant.nvfp4.group);
+        const mlp_need = std.mem.alignForward(usize, s.intermediate * (s.hidden / 2), 256) + s.intermediate * (s.hidden / quant.nvfp4.group);
+        const cb_need = s.vocab * s.rank * 2;
+        const cap = @max(@max(fc_need, mlp_need), @max(cb_need, s.dynamic * s.hidden * 2));
+        stage = try Stage.init(d, p.stream, cap);
+    };
+    defer if (stage) |*st| st.deinit();
+    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck, .stored = stored(&ck), .packer = packer, .stage = if (stage) |*st| st else null, .blas = blas };
     w.fc = try l.linear("fc.weight", s.hidden, s.taps * s.hidden);
     w.hidden_norm = try l.vector("hidden_norm.weight", &.{s.hidden});
     w.final_norm = try l.vector("norm.weight", &.{s.hidden});
     w.selector = try l.linear("candidate_selector.hidden_projection.weight", s.rank, s.hidden);
-    w.predecessor = try l.hostBf16("candidate_selector.predecessor_codebook", &.{ s.vocab, s.rank });
-    w.successor = try l.hostBf16("candidate_selector.successor_codebook", &.{ s.vocab, s.rank });
+    // Read both codebooks in parallel in one multi-threaded batch.
+    {
+        const pred_sp = try ck.expectSpan("candidate_selector.predecessor_codebook", .bf16, &.{ s.vocab, s.rank });
+        const succ_sp = try ck.expectSpan("candidate_selector.successor_codebook", .bf16, &.{ s.vocab, s.rank });
+        w.predecessor = try gpa.alloc(u16, pred_sp.len / 2);
+        w.successor = try gpa.alloc(u16, succ_sp.len / 2);
+        try ck.readParallel(&.{
+            .{ .file_idx = pred_sp.file_idx, .offset = pred_sp.offset, .dest = std.mem.sliceAsBytes(w.predecessor) },
+            .{ .file_idx = succ_sp.file_idx, .offset = succ_sp.offset, .dest = std.mem.sliceAsBytes(w.successor) },
+        }, 8);
+    }
     const cb_bytes = s.vocab * s.rank * 2;
     if (cb_bytes > 0 and cb_bytes * 2 <= 512 * 1024 * 1024) {
-        var pb = try hip.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(w.predecessor));
-        w.buffers.append(gpa, pb) catch |err| {
-            pb.free();
-            return err;
-        };
-        w.predecessor_dev = pb.base();
-        var sb = try hip.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(w.successor));
-        w.buffers.append(gpa, sb) catch |err| {
-            sb.free();
-            return err;
-        };
-        w.successor_dev = sb.base();
+        if (stage) |*st| if (cb_bytes <= st.host.bytes.len) {
+            for ([_][]const u16{ w.predecessor, w.successor }, [_]*u64{ &w.predecessor_dev, &w.successor_dev }) |src, dst_ptr| {
+                try st.wait();
+                @memcpy(st.host.bytes[0..cb_bytes], std.mem.sliceAsBytes(src));
+                var db = try hip.DeviceBuffer.alloc(d, cb_bytes);
+                errdefer db.free();
+                try hip.runtime.check(d.api.hipMemcpyHtoDAsync(db.ptr, st.host.bytes.ptr, cb_bytes, st.stream.handle));
+                try st.done.record(st.stream);
+                st.busy = true;
+                try w.buffers.append(gpa, db);
+                dst_ptr.* = db.base();
+            }
+        } else {
+            var pb = try hip.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(w.predecessor));
+            w.buffers.append(gpa, pb) catch |err| {
+                pb.free();
+                return err;
+            };
+            w.predecessor_dev = pb.base();
+            var sb = try hip.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(w.successor));
+            w.buffers.append(gpa, sb) catch |err| {
+                sb.free();
+                return err;
+            };
+            w.successor_dev = sb.base();
+        } else {
+            var pb = try hip.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(w.predecessor));
+            w.buffers.append(gpa, pb) catch |err| {
+                pb.free();
+                return err;
+            };
+            w.predecessor_dev = pb.base();
+            var sb = try hip.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(w.successor));
+            w.buffers.append(gpa, sb) catch |err| {
+                sb.free();
+                return err;
+            };
+            w.successor_dev = sb.base();
+        }
     }
     w.layers = try gpa.alloc(Layer, s.layers);
     for (w.layers, 0..) |*layer, i| {
@@ -334,5 +495,6 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []co
             .mlp_base = try l.vector(try nm.of("mlp_conv.base_kernel"), &.{ 2, 2, s.hidden }),
         };
     }
+    if (stage) |st| try st.stream.synchronize();
     return w;
 }

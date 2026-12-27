@@ -112,6 +112,8 @@ pub const Ops = struct {
     qk_kv_i8_wht_row_fn: Function,
     softcap_fn: Function,
     snap_copy_fn: Function,
+    col_scale_fn: Function,
+    e4m3_to_bf16_fn: Function,
     /// tf_mg_nv4_tail_r16 and _r32: the NVFP4 projection with tf_mg_post_add_rms inside.
     tail_fns: [2]Function,
     gfx12: bool,
@@ -138,6 +140,8 @@ pub const Ops = struct {
             .qk_kv_i8_wht_row_fn = try module.function("tf_mg_qk_kv_i8_wht_row"),
             .softcap_fn = try module.function("tf_mg_softcap"),
             .snap_copy_fn = try module.function("tf_mg_snap_copy"),
+            .col_scale_fn = try module.function("tf_mg_col_scale"),
+            .e4m3_to_bf16_fn = try module.function("tf_mg_e4m3_to_bf16"),
             .tail_fns = .{ try module.function("tf_mg_nv4_tail_r16"), try module.function("tf_mg_nv4_tail_r32") },
             .gfx12 = std.mem.startsWith(u8, arch, "gfx12"),
         };
@@ -244,6 +248,18 @@ pub const Ops = struct {
     pub fn snapCopy(o: *const Ops, s: Stream, stage: u64, b: SnapCopyBatch) !void {
         if (b.count <= 0 or b.count > snap_copy_max) return error.Invalid;
         try go(o.snap_copy_fn, s, .{ .x = @intCast(b.count) }, threads, .{ stage, b });
+    }
+
+    /// Per-column (mode 0: INT8, mode 1: FP8 power-of-two fold) or per-G=128 (mode 2) NVFP4 weight scales on device.
+    pub fn colScale(o: *const Ops, s: Stream, codes: u64, scales: u64, out: u64, n: usize, k: usize, mode: c_int) !void {
+        if (n == 0 or k == 0 or k % 128 != 0 or codes % 8 != 0) return error.Invalid;
+        const grid: u32 = if (mode == 2) try count(n * (k / 128)) else @intCast((n + 7) / 8);
+        try go(o.col_scale_fn, s, .{ .x = grid }, threads, .{ codes, scales, out, @as(c_int, @intCast(n)), @as(c_int, @intCast(k)), mode });
+    }
+
+    /// Exact E4M3 -> BF16 widening on device (`n` elements).
+    pub fn e4m3ToBf16(o: *const Ops, s: Stream, src: u64, dst: u64, n: usize) !void {
+        try go(o.e4m3_to_bf16_fn, s, .{ .x = try count(n) }, threads, .{ src, dst, @as(i64, @intCast(n)) });
     }
 };
 

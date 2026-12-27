@@ -75,6 +75,7 @@ pub const Engine = struct {
     round: Round = .{},
     graphs: Graphs,
     graphs_on: bool = true,
+    calibrating: bool = false,
     post_q8_max_m: usize = 1,
     chunk: usize,
     window: usize,
@@ -118,6 +119,7 @@ pub const Engine = struct {
         e.graphs = Graphs.init(a);
         errdefer e.graphs.deinit();
         e.graphs_on = dev.policy.graphsOn();
+        e.calibrating = false;
         e.driver = try hip.Runtime.open();
         errdefer e.driver.close();
         _ = try hip.Device.kernelCaps(&e.driver, dev.index);
@@ -137,7 +139,7 @@ pub const Engine = struct {
         e.pre = try pre.Kernels.load(e.pre_mod, hip.kernels.arch);
         if (!e.pre.gfx12) return error.MuseGlimmerHipNeedsGfx12;
         e.post_q8_max_m = postQ8Limit(&e.driver, &e.ctx, &e.launcher.nvfp4_fp8);
-        e.w = try wts.load(a, io, &e.driver, dir, &e.launcher.nvfp4_wmma, &e.launcher.nvfp4_fp8, e.stream);
+        e.w = try wts.load(a, io, &e.driver, dir, &e.launcher.nvfp4_wmma, &e.launcher.nvfp4_fp8, &e.ops, e.stream);
         errdefer e.w.deinit();
         e.arena = try hip.Arena.init(&e.driver, 8 << 20);
         errdefer e.arena.deinit();
@@ -692,7 +694,7 @@ pub const Engine = struct {
     fn runGraph(e: *Engine, segments: []const Segment, rows: usize, prompt: bool, slot: usize) !void {
         const entry = try e.graphs.find(e.graphKey(rows, prompt, slot));
         e.graphs.rounds += 1;
-        const min_hits: u32 = if (prompt) 1 else 3;
+        const min_hits: u32 = if (prompt or e.calibrating) 1 else 3;
         switch (entry.state) {
             .ready => {
                 try entry.exec.?.launchOn(e.stream);

@@ -131,6 +131,11 @@ pub const Checkpoint = struct {
 
     /// `openModel` with no shard mapped whole: `get` maps one tensor at a time (safetensors.File.openLazy).
     pub fn openModelLazy(gpa: std.mem.Allocator, io: Io, dir: []const u8) !Checkpoint {
+        return openModelLazyPrefixes(gpa, io, dir, &.{});
+    }
+
+    /// As `openModelLazy`, with only names under `prefixes` indexed (an empty list: every name).
+    pub fn openModelLazyPrefixes(gpa: std.mem.Allocator, io: Io, dir: []const u8, prefixes: []const []const u8) !Checkpoint {
         try @import("save_guard").check(io, dir);
         const paths = try shardFiles(gpa, io, dir);
         defer freeShardFiles(gpa, paths);
@@ -138,12 +143,173 @@ pub const Checkpoint = struct {
         errdefer ck.close();
         try ck.files.ensureTotalCapacityPrecise(gpa, paths.len);
         for (paths) |p| {
-            ck.files.appendAssumeCapacity(try st.File.openLazy(gpa, io, p));
+            ck.files.appendAssumeCapacity(try st.File.openLazyPrefixes(gpa, io, p, prefixes));
             // one count of mappings for the whole checkpoint, kept by its first file
             ck.files.items[ck.files.items.len - 1].lazy.?.clock = ck.files.items[0].lazy.?.clock;
         }
-        try @import("checkpoint_bindings.zig").validate(gpa, io, dir, paths, ck.files.items, &.{});
+        try @import("checkpoint_bindings.zig").validate(gpa, io, dir, paths, ck.files.items, prefixes);
         return ck;
+    }
+
+    /// Header location and shape of one tensor, without mapping its file.
+    pub const Span = struct {
+        file_idx: usize,
+        offset: u64,
+        len: usize,
+        dtype: DType,
+        rank: u8,
+        shape: [st.max_rank]usize,
+
+        pub fn is(self: Span, dtype: DType, shape: []const usize) bool {
+            return self.dtype == dtype and self.rank == shape.len and std.mem.eql(usize, self.shape[0..self.rank], shape);
+        }
+    };
+
+    /// One positional read target for `readParallel`.
+    pub const ReadJob = struct {
+        file_idx: usize,
+        offset: u64,
+        dest: []u8,
+    };
+
+    /// Header metadata for `short` without mapping its bytes or marking it used.
+    pub fn meta(self: *const Checkpoint, short: []const u8) ?Span {
+        var buf: [320]u8 = undefined;
+        const name = self.scoped(&buf, short) catch return null;
+        for (self.files.items, 0..) |*f, fi| {
+            if (f.names.get(name)) |e| {
+                return .{
+                    .file_idx = fi,
+                    .offset = @intCast(f.data + e.begin),
+                    .len = e.end - e.begin,
+                    .dtype = e.dtype,
+                    .rank = e.rank,
+                    .shape = e.shape,
+                };
+            }
+        }
+        return null;
+    }
+
+    /// Like `expect`, returning the tensor's file span and marking it used without mapping any pages.
+    pub fn expectSpan(self: *Checkpoint, short: []const u8, dtype: DType, shape: []const usize) !Span {
+        var buf: [320]u8 = undefined;
+        const name = try self.scoped(&buf, short);
+        for (self.files.items, 0..) |*f, fi| {
+            if (f.names.getIndex(name)) |at| {
+                const key = f.names.keys()[at];
+                const e = f.names.values()[at];
+                try self.used.put(self.gpa, key, {});
+                const sp: Span = .{
+                    .file_idx = fi,
+                    .offset = @intCast(f.data + e.begin),
+                    .len = e.end - e.begin,
+                    .dtype = e.dtype,
+                    .rank = e.rank,
+                    .shape = e.shape,
+                };
+                if (!sp.is(dtype, shape)) {
+                    std.log.err("{s}: {t} {any}, expected {t} {any}", .{ short, sp.dtype, sp.shape[0..sp.rank], dtype, shape });
+                    return error.UnexpectedTensor;
+                }
+                return sp;
+            }
+        }
+        std.log.err("checkpoint has no tensor {s}", .{name});
+        return error.MissingTensor;
+    }
+
+    /// Reads `jobs` positionally into their destination slices across up to `max_threads` threads (never maps).
+    pub fn readParallel(self: *const Checkpoint, jobs: []const ReadJob, max_threads: usize) !void {
+        const chunk_bytes: usize = 4 << 20;
+        var total: usize = 0;
+        for (jobs) |j| total += j.dest.len;
+        if (total == 0) return;
+
+        var pieces: std.ArrayList(ReadJob) = .empty;
+        defer pieces.deinit(self.gpa);
+        for (jobs) |j| {
+            var at: usize = 0;
+            while (at < j.dest.len) {
+                const n = @min(chunk_bytes, j.dest.len - at);
+                try pieces.append(self.gpa, .{ .file_idx = j.file_idx, .offset = j.offset + at, .dest = j.dest[at..][0..n] });
+                at += n;
+            }
+        }
+
+        const builtin = @import("builtin");
+        if (comptime builtin.os.tag != .linux) {
+            for (pieces.items) |p| try self.readPieceSync(p);
+            return;
+        }
+        if (max_threads <= 1 or pieces.items.len <= 1 or total < chunk_bytes) {
+            for (pieces.items) |p| try self.readPiecePread(p);
+            return;
+        }
+
+        const Worker = struct {
+            ck: *const Checkpoint,
+            items: []const ReadJob,
+            next: std.atomic.Value(usize) = .init(0),
+            failed: std.atomic.Value(bool) = .init(false),
+
+            fn run(w: *@This()) void {
+                while (true) {
+                    const i = w.next.fetchAdd(1, .monotonic);
+                    if (i >= w.items.len) return;
+                    w.ck.readPiecePread(w.items[i]) catch {
+                        w.failed.store(true, .release);
+                        return;
+                    };
+                }
+            }
+        };
+        var state: Worker = .{ .ck = self, .items = pieces.items };
+        const n_total = @min(max_threads, @min(pieces.items.len, max_readers));
+        var threads: [max_readers]?std.Thread = @splat(null);
+        var spawned: usize = 0;
+        for (0..n_total - 1) |ti| {
+            if (std.Thread.spawn(.{}, Worker.run, .{&state})) |th| {
+                threads[ti] = th;
+                spawned += 1;
+            } else |_| break;
+        }
+        state.run();
+        for (threads[0..spawned]) |t| if (t) |th| th.join();
+        if (state.failed.load(.acquire)) return error.ShortRead;
+    }
+
+    fn readPieceSync(self: *const Checkpoint, p: ReadJob) !void {
+        const f = &self.files.items[p.file_idx];
+        if (f.snapshot) |snap| {
+            const off: usize = @intCast(p.offset);
+            if (off > snap.len or p.dest.len > snap.len - off) return error.ShortRead;
+            @memcpy(p.dest, snap[off..][0..p.dest.len]);
+            return;
+        }
+        if (try f.file.readPositionalAll(self.io, p.dest, p.offset) != p.dest.len) return error.ShortRead;
+    }
+
+    fn readPiecePread(self: *const Checkpoint, p: ReadJob) !void {
+        const f = &self.files.items[p.file_idx];
+        if (f.snapshot) |snap| {
+            const off: usize = @intCast(p.offset);
+            if (off > snap.len or p.dest.len > snap.len - off) return error.ShortRead;
+            @memcpy(p.dest, snap[off..][0..p.dest.len]);
+            return;
+        }
+        const platform = @import("sys");
+        const fd = f.file.handle;
+        var at: usize = 0;
+        while (at < p.dest.len) {
+            const n = platform.c.pread(fd, p.dest.ptr + at, p.dest.len - at, @intCast(p.offset + at));
+            if (n < 0) {
+                if (platform.c.errno(n) == .INTR) continue;
+                return error.ShortRead;
+            }
+            if (n == 0) return error.ShortRead;
+            at += @intCast(n);
+        }
     }
 
     /// Whether `openModelLazy` opened this checkpoint.

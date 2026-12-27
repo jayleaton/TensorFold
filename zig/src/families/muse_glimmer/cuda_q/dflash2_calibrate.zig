@@ -20,15 +20,14 @@ pub fn calibrate(self: *Drafter) !dr.Facts {
     const one = [_]*Lane{l};
     const p = [_]u32{0};
     const a = [_]u64{0};
-    var block_ms_samples: [3]f64 = undefined;
-    for (0..4) |run_i| {
+    var block_ms_samples: [2]f64 = undefined;
+    for (0..3) |run_i| {
         const t0 = nowNs(self.io);
         try run.runBlock(self, &one, &p, &a);
         try self.s.synchronize();
         if (run_i > 0) block_ms_samples[run_i - 1] = msSince(self.io, t0);
     }
-    std.mem.sort(f64, &block_ms_samples, {}, std.sort.asc(f64));
-    const block_ms = block_ms_samples[1];
+    const block_ms = @min(block_ms_samples[0], block_ms_samples[1]);
     // The block's graph at every stream count, so no round waits for a capture
     const same: [max_batch]*Lane = @splat(l);
     const none: [max_batch]u32 = @splat(0);
@@ -38,36 +37,36 @@ pub fn calibrate(self: *Drafter) !dr.Facts {
     try l.ring.fill8(0, self.s.handle);
     self.step_ms = block_ms / @as(f64, @floatFromInt(draft_depth));
 
-    // Time target verify windows 1..16 on slot 0 (temporarily mapping page 0 if paged)
+    // Time target verify window at widest (16 rows) on slot 0 (temporarily mapping page 0 if paged);
+    // verify windows 1..16 stream the same weights and are priced uniformly at the widest.
     const mapped = self.m.paged and self.m.caps[0] == 0;
     if (mapped) try self.m.mapPages(self.s, 0, &.{0}, 0);
     defer if (mapped) self.m.unmapPages(self.s, 0);
 
     const ids: [windows]u32 = @splat(0);
-    for (1..windows + 1) |w| {
-        var ms: [3]f64 = undefined;
-        for (0..4) |run_i| {
-            const t0 = nowNs(self.io);
-            try mdl.forward(self.m, self.tk, self.s, &.{.{ .slot = 0, .p0 = 0, .tokens = ids[0..w] }}, false, 0, w);
-            try self.s.synchronize();
-            if (run_i > 0) ms[run_i - 1] = msSince(self.io, t0);
-        }
-        std.mem.sort(f64, &ms, {}, std.sort.asc(f64));
-        self.costs[w - 1] = .{ .width = @intCast(w), .ms = ms[1] };
+    var widest_ms: [2]f64 = undefined;
+    for (0..3) |run_i| {
+        const t0 = nowNs(self.io);
+        try mdl.forward(self.m, self.tk, self.s, &.{.{ .slot = 0, .p0 = 0, .tokens = ids[0..windows] }}, false, 0, windows);
+        try self.s.synchronize();
+        if (run_i > 0) widest_ms[run_i - 1] = msSince(self.io, t0);
     }
+    const widest = @min(widest_ms[0], widest_ms[1]);
+    for (1..windows + 1) |w| self.costs[w - 1] = .{ .width = @intCast(w), .ms = widest };
     self.n_costs = windows;
-    // Verify windows 1..16 stream the same weights; price each at the widest so noise cannot shorten drafts.
-    const widest = std.mem.max(f64, blk: {
-        var ms: [windows]f64 = undefined;
-        for (self.costs[0..windows], &ms) |cc, *o| o.* = cc.ms;
-        break :blk &ms;
-    });
-    for (self.costs[0..windows]) |*cc| cc.ms = widest;
 
-    // Rows past the windows: <=16-row chains matching a shared round, bounded by attn_po_rows per segment group
+    // Rows past the windows: <=16-row chains matching a shared round, bounded by attn_po_rows per segment group.
+    // Measure tile-boundary anchors (warm on each new tile regime), linearly interpolate flat interior points.
     const wide: [dc.shared_widths[dc.shared_widths.len - 1]]u32 = @splat(0);
     var chs: [max_batch]mdl.Chain = undefined;
-    for (dc.shared_widths, &self.shared) |w, *cost| {
+    var measured: [dc.shared_widths.len]bool = @splat(false);
+    for (dc.shared_widths, &self.shared, &measured) |w, *cost, *done| {
+        const warm_anchor = (w == 17 or w == 65 or w == 129 or w == 193);
+        const direct = warm_anchor or (w == 64 or w == 128 or w == 192 or w == 256);
+        if (!direct) {
+            cost.* = .{ .width = w, .ms = 0 };
+            continue;
+        }
         var nc: usize = 0;
         var at: usize = 0;
         while (at < w) : (nc += 1) {
@@ -75,15 +74,27 @@ pub fn calibrate(self: *Drafter) !dr.Facts {
             chs[nc] = .{ .slot = 0, .p0 = at, .tokens = wide[at .. at + n] };
             at += n;
         }
-        var ms: [3]f64 = undefined;
-        for (0..4) |run_i| {
+        const reps: usize = if (warm_anchor) 2 else 1;
+        var ms: f64 = 0;
+        for (0..reps) |_| {
             const t0 = nowNs(self.io);
             try mdl.forward(self.m, self.tk, self.s, chs[0..nc], false, 0, w);
             try self.s.synchronize();
-            if (run_i > 0) ms[run_i - 1] = msSince(self.io, t0);
+            ms = msSince(self.io, t0);
         }
-        std.mem.sort(f64, &ms, {}, std.sort.asc(f64));
-        cost.* = .{ .width = w, .ms = ms[1] };
+        cost.* = .{ .width = w, .ms = ms };
+        done.* = true;
+    }
+    for (dc.shared_widths, 0..) |w, i| {
+        if (measured[i]) continue;
+        var lo = i;
+        while (lo > 0 and !measured[lo]) lo -= 1;
+        var hi = i;
+        while (hi + 1 < dc.shared_widths.len and !measured[hi]) hi += 1;
+        const w_lo: f64 = @floatFromInt(dc.shared_widths[lo]);
+        const w_hi: f64 = @floatFromInt(dc.shared_widths[hi]);
+        const t = (@as(f64, @floatFromInt(w)) - w_lo) / (w_hi - w_lo);
+        self.shared[i] = .{ .width = w, .ms = self.shared[lo].ms + t * (self.shared[hi].ms - self.shared[lo].ms) };
     }
     self.n_shared = dc.shared_widths.len;
     std.log.info("Muse Glimmer 1.5 DFlash-2 shared verify: 17/24/32/48/64/65/96/128/129/192/193/256 rows in {d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2} ms", .{

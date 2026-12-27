@@ -79,14 +79,6 @@ pub const Weights = struct {
         w.* = undefined;
     }
 
-    fn upload(w: *Weights, r: *const hip.Runtime, bytes: []const u8) !u64 {
-        var b = try hip.DeviceBuffer.fromHost(r, bytes);
-        errdefer b.free();
-        try w.buffers.append(w.gpa, b);
-        w.bytes += bytes.len;
-        return b.base();
-    }
-
     fn alloc(w: *Weights, r: *const hip.Runtime, n: usize) !u64 {
         var b = try hip.DeviceBuffer.alloc(r, n);
         errdefer b.free();
@@ -95,9 +87,101 @@ pub const Weights = struct {
         return b.base();
     }
 
+    const Stage = struct {
+        r: *const hip.Runtime,
+        s: hip.Stream,
+        ck: *core.Checkpoint,
+        hosts: [2]hip.HostBuffer,
+        done: [2]hip.Event,
+        busy: [2]bool = .{ false, false },
+        slot: usize = 0,
+
+        fn init(r: *const hip.Runtime, s: hip.Stream, ck: *core.Checkpoint, cap: usize) !Stage {
+            var h0 = try hip.HostBuffer.alloc(r, cap);
+            errdefer h0.free();
+            var h1 = try hip.HostBuffer.alloc(r, cap);
+            errdefer h1.free();
+            var e0 = try hip.Event.init(r, false);
+            errdefer e0.deinit();
+            var e1 = try hip.Event.init(r, false);
+            errdefer e1.deinit();
+            return .{ .r = r, .s = s, .ck = ck, .hosts = .{ h0, h1 }, .done = .{ e0, e1 } };
+        }
+
+        fn deinit(st: *Stage) void {
+            st.s.synchronize() catch {};
+            st.done[1].deinit();
+            st.done[0].deinit();
+            st.hosts[1].free();
+            st.hosts[0].free();
+        }
+
+        fn takeSlot(st: *Stage) !usize {
+            const idx = st.slot;
+            st.slot ^= 1;
+            if (st.busy[idx]) {
+                try st.done[idx].synchronize();
+                st.busy[idx] = false;
+            }
+            return idx;
+        }
+
+        fn uploadSpan(st: *Stage, w: *Weights, sp: core.Checkpoint.Span) !u64 {
+            const dst = try w.alloc(st.r, sp.len);
+            try st.uploadSpanAt(sp, dst);
+            return dst;
+        }
+
+        fn uploadSpanAt(st: *Stage, sp: core.Checkpoint.Span, dst: u64) !void {
+            const cap = st.hosts[0].bytes.len;
+            var off: usize = 0;
+            while (off < sp.len) {
+                const n = @min(cap, sp.len - off);
+                const idx = try st.takeSlot();
+                try st.ck.readParallel(&.{.{ .file_idx = sp.file_idx, .offset = sp.offset + off, .dest = st.hosts[idx].bytes[0..n] }}, 8);
+                try hip.runtime.check(st.r.api.hipMemcpyHtoDAsync(@ptrFromInt(dst + off), st.hosts[idx].bytes.ptr, n, st.s.handle));
+                try st.done[idx].record(st.s);
+                st.busy[idx] = true;
+                off += n;
+            }
+        }
+
+        fn uploadConcat(st: *Stage, w: *Weights, spans: []const core.Checkpoint.Span) !u64 {
+            var total: usize = 0;
+            for (spans) |sp| total += sp.len;
+            const dst = try w.alloc(st.r, total);
+            if (total <= st.hosts[0].bytes.len) {
+                const idx = try st.takeSlot();
+                var jobs: [8]core.Checkpoint.ReadJob = undefined;
+                var off: usize = 0;
+                for (spans, 0..) |sp, j| {
+                    jobs[j] = .{ .file_idx = sp.file_idx, .offset = sp.offset, .dest = st.hosts[idx].bytes[off..][0..sp.len] };
+                    off += sp.len;
+                }
+                try st.ck.readParallel(jobs[0..spans.len], 8);
+                try hip.runtime.check(st.r.api.hipMemcpyHtoDAsync(@ptrFromInt(dst), st.hosts[idx].bytes.ptr, total, st.s.handle));
+                try st.done[idx].record(st.s);
+                st.busy[idx] = true;
+                return dst;
+            }
+            var off: usize = 0;
+            for (spans) |sp| {
+                try st.uploadSpanAt(sp, dst + off);
+                off += sp.len;
+            }
+            return dst;
+        }
+
+        fn readScalar(st: *Stage, sp: core.Checkpoint.Span) !f32 {
+            var raw: [4]u8 = undefined;
+            try st.ck.readParallel(&.{.{ .file_idx = sp.file_idx, .offset = sp.offset, .dest = &raw }}, 1);
+            return @bitCast(std.mem.readInt(u32, &raw, .little));
+        }
+    };
+
     /// Packed projections stay as the checkpoint stores them; `bf16` storage decodes each on the device at load.
     pub fn load(gpa: Allocator, io: std.Io, r: *const hip.Runtime, s: hip.Stream, k: *const Kernels, dir: []const u8, c: *const VisionConfig, storage: Storage) !Weights {
-        var ck = try core.Checkpoint.openModelPrefixes(gpa, io, dir, &prefixes);
+        var ck = try core.Checkpoint.openModelLazyPrefixes(gpa, io, dir, &prefixes);
         defer ck.close();
         var w: Weights = .{ .gpa = gpa, .storage = storage };
         errdefer w.deinit();
@@ -105,70 +189,72 @@ pub const Weights = struct {
         const F: usize = c.intermediate_size;
         const P: usize = c.projector_hidden_size;
         if (c.out_hidden_size != 4 * D or D > Kernels.norm_most or c.headDim() != Kernels.head_dim) return error.UnsupportedVisionConfig;
+        const stage_cap = @max(@max(3 * D * D * 2, F * D * 2), @max(P * c.out_hidden_size * 2, @as(usize, c.text_hidden_size) * P * 2));
+        var st = try Stage.init(r, s, &ck, stage_cap);
+        defer st.deinit();
         var nb: [256]u8 = undefined;
-        w.patch_w = try w.upload(r, (try ck.expect("model.vision_tower.patch_embedder.patch_embedding.weight", .bf16, &.{ D, c.patchInputDim() })).bytes);
-        w.pos = try w.upload(r, (try ck.expect("model.vision_tower.patch_embedder.position_embedding_table.weight", .bf16, &.{ @as(usize, c.pos_emb_height) * c.pos_emb_width, D })).bytes);
-        w.ln_pre_w = try w.vec(r, &ck, "model.vision_tower.ln_pre.weight", D);
-        w.ln_pre_b = try w.vec(r, &ck, "model.vision_tower.ln_pre.bias", D);
-        w.ln_post_w = try w.vec(r, &ck, "model.vision_tower.ln_post.weight", D);
-        w.ln_post_b = try w.vec(r, &ck, "model.vision_tower.ln_post.bias", D);
+        w.patch_w = try st.uploadSpan(&w, try ck.expectSpan("model.vision_tower.patch_embedder.patch_embedding.weight", .bf16, &.{ D, c.patchInputDim() }));
+        w.pos = try st.uploadSpan(&w, try ck.expectSpan("model.vision_tower.patch_embedder.position_embedding_table.weight", .bf16, &.{ @as(usize, c.pos_emb_height) * c.pos_emb_width, D }));
+        w.ln_pre_w = try w.vec(&st, "model.vision_tower.ln_pre.weight", D);
+        w.ln_pre_b = try w.vec(&st, "model.vision_tower.ln_pre.bias", D);
+        w.ln_post_w = try w.vec(&st, "model.vision_tower.ln_post.weight", D);
+        w.ln_post_b = try w.vec(&st, "model.vision_tower.ln_post.bias", D);
         w.layers = try gpa.alloc(Layer, c.num_hidden_layers);
         for (w.layers, 0..) |*l, i| {
-            l.qkv = try w.fused(r, s, k, &ck, &nb, i, D);
-            var qkv_b: [3 * Kernels.norm_most]u16 = undefined;
+            l.qkv = try w.fused(&st, k, &nb, i, D);
+            var qkv_b_spans: [3]core.Checkpoint.Span = undefined;
             for ([_][]const u8{ "attn.q_proj", "attn.k_proj", "attn.v_proj" }, 0..) |part, j| {
-                const b = try ck.expect(try layerName(&nb, i, part, ".bias"), .bf16, &.{D});
-                @memcpy(std.mem.sliceAsBytes(qkv_b[j * D ..][0..D]), b.bytes);
+                qkv_b_spans[j] = try ck.expectSpan(try layerName(&nb, i, part, ".bias"), .bf16, &.{D});
             }
-            l.qkv_b = try w.upload(r, std.mem.sliceAsBytes(qkv_b[0 .. 3 * D]));
-            l.proj = try w.linear(r, s, k, &ck, try layerName(&nb, i, "attn.proj", ""), D, D);
-            l.fc1 = try w.linear(r, s, k, &ck, try layerName(&nb, i, "mlp.fc1", ""), F, D);
-            l.fc2 = try w.linear(r, s, k, &ck, try layerName(&nb, i, "mlp.fc2", ""), D, F);
-            l.proj_b = try w.vec(r, &ck, try layerName(&nb, i, "attn.proj", ".bias"), D);
-            l.fc1_b = try w.vec(r, &ck, try layerName(&nb, i, "mlp.fc1", ".bias"), F);
-            l.fc2_b = try w.vec(r, &ck, try layerName(&nb, i, "mlp.fc2", ".bias"), D);
-            l.norm1_w = try w.vec(r, &ck, try layerName(&nb, i, "norm1", ".weight"), D);
-            l.norm1_b = try w.vec(r, &ck, try layerName(&nb, i, "norm1", ".bias"), D);
-            l.norm2_w = try w.vec(r, &ck, try layerName(&nb, i, "norm2", ".weight"), D);
-            l.norm2_b = try w.vec(r, &ck, try layerName(&nb, i, "norm2", ".bias"), D);
+            l.qkv_b = try st.uploadConcat(&w, &qkv_b_spans);
+            l.proj = try w.linear(&st, k, try layerName(&nb, i, "attn.proj", ""), D, D);
+            l.fc1 = try w.linear(&st, k, try layerName(&nb, i, "mlp.fc1", ""), F, D);
+            l.fc2 = try w.linear(&st, k, try layerName(&nb, i, "mlp.fc2", ""), D, F);
+            l.proj_b = try w.vec(&st, try layerName(&nb, i, "attn.proj", ".bias"), D);
+            l.fc1_b = try w.vec(&st, try layerName(&nb, i, "mlp.fc1", ".bias"), F);
+            l.fc2_b = try w.vec(&st, try layerName(&nb, i, "mlp.fc2", ".bias"), D);
+            l.norm1_w = try w.vec(&st, try layerName(&nb, i, "norm1", ".weight"), D);
+            l.norm1_b = try w.vec(&st, try layerName(&nb, i, "norm1", ".bias"), D);
+            l.norm2_w = try w.vec(&st, try layerName(&nb, i, "norm2", ".weight"), D);
+            l.norm2_b = try w.vec(&st, try layerName(&nb, i, "norm2", ".bias"), D);
         }
-        w.ad1 = try w.linear(r, s, k, &ck, "model.vision_adapter.fc1", P, c.out_hidden_size);
-        w.ad2 = try w.linear(r, s, k, &ck, "model.vision_adapter.fc2", P, P);
-        w.proj = try w.linear(r, s, k, &ck, "model.vision_projection", c.text_hidden_size, P);
+        w.ad1 = try w.linear(&st, k, "model.vision_adapter.fc1", P, c.out_hidden_size);
+        w.ad2 = try w.linear(&st, k, "model.vision_adapter.fc2", P, P);
+        w.proj = try w.linear(&st, k, "model.vision_projection", c.text_hidden_size, P);
         if (ck.unused() != 0) return error.UnexpectedTensor;
-        ck.release();
+        try s.synchronize();
         return w;
     }
 
-    fn vec(w: *Weights, r: *const hip.Runtime, ck: *core.Checkpoint, name: []const u8, n: usize) !u64 {
-        return w.upload(r, (try ck.expect(name, .bf16, &.{n})).bytes);
+    fn vec(w: *Weights, st: *Stage, name: []const u8, n: usize) !u64 {
+        return st.uploadSpan(w, try st.ck.expectSpan(name, .bf16, &.{n}));
     }
 
     /// The checkpoint's `base`.weight [rows, cols] as it is stored, or decoded to bf16 under `bf16` storage.
-    fn linear(w: *Weights, r: *const hip.Runtime, s: hip.Stream, k: *const Kernels, ck: *core.Checkpoint, base: []const u8, rows: usize, cols: usize) !Linear {
-        const l = try w.stored(r, ck, base, rows, cols);
-        return w.widen(r, s, k, l);
+    fn linear(w: *Weights, st: *Stage, k: *const Kernels, base: []const u8, rows: usize, cols: usize) !Linear {
+        const l = try w.stored(st, base, rows, cols);
+        return w.widen(st.r, st.s, k, l);
     }
 
-    fn stored(w: *Weights, r: *const hip.Runtime, ck: *core.Checkpoint, base: []const u8, rows: usize, cols: usize) !Linear {
+    fn stored(w: *Weights, st: *Stage, base: []const u8, rows: usize, cols: usize) !Linear {
         var b: [256]u8 = undefined;
         var sb: [256]u8 = undefined;
         const wname = try std.fmt.bufPrint(&b, "{s}.weight", .{base});
-        const t = try ck.get(wname);
-        switch (t.dtype) {
-            .bf16 => return .{ .kind = .bf16, .data = try w.upload(r, (try ck.expect(wname, .bf16, &.{ rows, cols })).bytes), .rows = rows, .cols = cols },
+        const meta = st.ck.meta(wname) orelse return error.MissingTensor;
+        switch (meta.dtype) {
+            .bf16 => return .{ .kind = .bf16, .data = try st.uploadSpan(w, try st.ck.expectSpan(wname, .bf16, &.{ rows, cols })), .rows = rows, .cols = cols },
             .f8_e4m3 => {
                 if (cols % 32 != 0) return error.UnsupportedVisionWeight;
-                const e = try ck.expect(wname, .f8_e4m3, &.{ rows, cols });
-                const sc = try ck.expect(try std.fmt.bufPrint(&sb, "{s}.weight_scale_inv", .{base}), .u8, &.{ rows, cols / 32 });
-                return .{ .kind = .mxfp8, .data = try w.upload(r, e.bytes), .scales = try w.upload(r, sc.bytes), .rows = rows, .cols = cols };
+                const e = try st.ck.expectSpan(wname, .f8_e4m3, &.{ rows, cols });
+                const sc = try st.ck.expectSpan(try std.fmt.bufPrint(&sb, "{s}.weight_scale_inv", .{base}), .u8, &.{ rows, cols / 32 });
+                return .{ .kind = .mxfp8, .data = try st.uploadSpan(w, e), .scales = try st.uploadSpan(w, sc), .rows = rows, .cols = cols };
             },
             .u8 => {
                 if (cols % 16 != 0) return error.UnsupportedVisionWeight;
-                const e = try ck.expect(wname, .u8, &.{ rows, cols / 2 });
-                const sc = try ck.expect(try std.fmt.bufPrint(&sb, "{s}.weight_scale", .{base}), .f8_e4m3, &.{ rows, cols / 16 });
-                const s2 = try ck.expect(try std.fmt.bufPrint(&sb, "{s}.weight_scale_2", .{base}), .f32, &.{1});
-                return .{ .kind = .nvfp4, .data = try w.upload(r, e.bytes), .scales = try w.upload(r, sc.bytes), .scale2 = @bitCast(std.mem.readInt(u32, s2.bytes[0..4], .little)), .rows = rows, .cols = cols };
+                const e = try st.ck.expectSpan(wname, .u8, &.{ rows, cols / 2 });
+                const sc = try st.ck.expectSpan(try std.fmt.bufPrint(&sb, "{s}.weight_scale", .{base}), .f8_e4m3, &.{ rows, cols / 16 });
+                const s2 = try st.ck.expectSpan(try std.fmt.bufPrint(&sb, "{s}.weight_scale_2", .{base}), .f32, &.{1});
+                return .{ .kind = .nvfp4, .data = try st.uploadSpan(w, e), .scales = try st.uploadSpan(w, sc), .scale2 = try st.readScalar(s2), .rows = rows, .cols = cols };
             },
             else => return error.UnsupportedVisionWeight,
         }
@@ -195,34 +281,45 @@ pub const Weights = struct {
         return error.UnknownVisionBuffer;
     }
 
-    /// q, k and v rows of layer i as one [3 D, D] projection: their codes, or their bf16 rows, end to end.
-    fn fused(w: *Weights, r: *const hip.Runtime, s: hip.Stream, k: *const Kernels, ck: *core.Checkpoint, nb: *[256]u8, i: usize, D: usize) !Linear {
-        var parts: [3]Linear = undefined;
-        for ([_][]const u8{ "attn.q_proj", "attn.k_proj", "attn.v_proj" }, &parts) |name, *p| p.* = try w.stored(r, ck, try layerName(nb, i, name, ""), D, D);
-        defer for (parts) |p| {
-            w.release(p.data) catch {};
-            if (p.scales != 0) w.release(p.scales) catch {};
-        };
-        const kind = parts[0].kind;
-        for (parts[1..]) |p| if (p.kind != kind or p.scale2 != parts[0].scale2) return error.UnsupportedVisionWeight;
-        const code_bytes = switch (kind) {
-            .bf16 => D * D * 2,
-            .mxfp8 => D * D,
-            .nvfp4 => D * D / 2,
-        };
-        const scale_bytes = switch (kind) {
-            .bf16 => 0,
-            .mxfp8 => D * D / 32,
-            .nvfp4 => D * D / 16,
-        };
-        var out: Linear = .{ .kind = kind, .data = try w.alloc(r, 3 * code_bytes), .scale2 = parts[0].scale2, .rows = 3 * D, .cols = D };
-        if (scale_bytes != 0) out.scales = try w.alloc(r, 3 * scale_bytes);
-        for (parts, 0..) |p, j| {
-            try copyDevice(r, s, out.data + j * code_bytes, p.data, code_bytes);
-            if (scale_bytes != 0) try copyDevice(r, s, out.scales + j * scale_bytes, p.scales, scale_bytes);
+    /// q, k and v rows of layer i as one [3 D, D] projection: read and uploaded end to end into one buffer.
+    fn fused(w: *Weights, st: *Stage, k: *const Kernels, nb: *[256]u8, i: usize, D: usize) !Linear {
+        const parts = [_][]const u8{ "attn.q_proj", "attn.k_proj", "attn.v_proj" };
+        var wb: [256]u8 = undefined;
+        var sb: [256]u8 = undefined;
+        var kind: Linear.Kind = undefined;
+        var data_spans: [3]core.Checkpoint.Span = undefined;
+        var scale_spans: [3]core.Checkpoint.Span = undefined;
+        var scale2: f32 = 1;
+        for (parts, 0..) |name, j| {
+            const base = try layerName(nb, i, name, "");
+            const wname = try std.fmt.bufPrint(&wb, "{s}.weight", .{base});
+            const meta = st.ck.meta(wname) orelse return error.MissingTensor;
+            const pk: Linear.Kind = switch (meta.dtype) {
+                .bf16 => .bf16,
+                .f8_e4m3 => .mxfp8,
+                .u8 => .nvfp4,
+                else => return error.UnsupportedVisionWeight,
+            };
+            if (j == 0) kind = pk else if (pk != kind) return error.UnsupportedVisionWeight;
+            switch (pk) {
+                .bf16 => data_spans[j] = try st.ck.expectSpan(wname, .bf16, &.{ D, D }),
+                .mxfp8 => {
+                    if (D % 32 != 0) return error.UnsupportedVisionWeight;
+                    data_spans[j] = try st.ck.expectSpan(wname, .f8_e4m3, &.{ D, D });
+                    scale_spans[j] = try st.ck.expectSpan(try std.fmt.bufPrint(&sb, "{s}.weight_scale_inv", .{base}), .u8, &.{ D, D / 32 });
+                },
+                .nvfp4 => {
+                    if (D % 16 != 0) return error.UnsupportedVisionWeight;
+                    data_spans[j] = try st.ck.expectSpan(wname, .u8, &.{ D, D / 2 });
+                    scale_spans[j] = try st.ck.expectSpan(try std.fmt.bufPrint(&sb, "{s}.weight_scale", .{base}), .f8_e4m3, &.{ D, D / 16 });
+                    const s2 = try st.readScalar(try st.ck.expectSpan(try std.fmt.bufPrint(&sb, "{s}.weight_scale_2", .{base}), .f32, &.{1}));
+                    if (j == 0) scale2 = s2 else if (s2 != scale2) return error.UnsupportedVisionWeight;
+                },
+            }
         }
-        try s.synchronize();
-        return w.widen(r, s, k, out);
+        var out: Linear = .{ .kind = kind, .data = try st.uploadConcat(w, &data_spans), .scale2 = scale2, .rows = 3 * D, .cols = D };
+        if (kind != .bf16) out.scales = try st.uploadConcat(w, &scale_spans);
+        return w.widen(st.r, st.s, k, out);
     }
 };
 

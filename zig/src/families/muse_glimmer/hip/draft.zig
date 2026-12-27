@@ -54,8 +54,10 @@ pub const Taps = struct {
     embed: hip.quant.Projection,
     head: hip.quant.Projection,
 
-    /// Rings for `e`'s slots at `layers`; the engine's embedding codes (table widened from `dir`) and head records.
+    /// Rings for `e`'s slots at `layers`; the engine's embedding codes (scales widened on GPU) and head records.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, e: *eng.Engine, dir: []const u8, layers: []const u32) !*Taps {
+        _ = io;
+        _ = dir;
         if (layers.len == 0 or layers.len > dcfg.max_layers) return error.BadTaps;
         const t = try gpa.create(Taps);
         errdefer gpa.destroy(t);
@@ -65,13 +67,13 @@ pub const Taps = struct {
             if (l >= c.layers) return error.BadTaps;
             t.spec.layers[i] = l;
         }
-        const up: hip.Upload = .{ .r = &e.driver, .buffers = &t.buffers, .gpa = gpa };
-        const pre = if (e.w.config.text_prefix) "model.language_model." else "model.";
-        var buf: [96]u8 = undefined;
-        const embed_key = try std.fmt.bufPrint(&buf, "{s}embed_tokens", .{pre});
-        var ck = try core.Checkpoint.openModelPrefixes(gpa, io, dir, &.{embed_key});
-        defer ck.close();
-        t.embed = try widened(&up, &ck, embed_key, e.w.embed.codes);
+        // Widen the engine's E4M3 embedding group scales to BF16 directly on GPU (exact, zero checkpoint reopen).
+        const n_scales = c.vocab * (c.hidden / quant.nvfp4.group);
+        var scale_buf = try hip.DeviceBuffer.alloc(&e.driver, n_scales * 2);
+        errdefer scale_buf.free();
+        try e.ops.e4m3ToBf16(e.stream, e.w.embed.scales, scale_buf.base(), n_scales);
+        try t.buffers.append(gpa, scale_buf);
+        t.embed = .{ .n = c.vocab, .k = c.hidden, .nvfp4 = .{ .codes = e.w.embed.codes, .scale = scale_buf.base(), .tables = .bf16, .global = e.w.embed.global } };
         // the head is the engine's own WMMA records and FP8 column folds, read in place
         const h = e.w.head;
         t.head = .{ .n = @intCast(h.n), .k = @intCast(h.k), .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = h.global, .records = h.pack, .col_fold = h.cfold } };
@@ -97,6 +99,7 @@ pub const Taps = struct {
         try pb.upload(0, std.mem.sliceAsBytes(host));
         try t.buffers.append(gpa, pb);
         t.plan_desc = pb.base();
+        try e.stream.synchronize();
         return t;
     }
 
@@ -211,9 +214,9 @@ const Rig = struct {
             segments[i] = .{ .slot = i, .tokens = r.tokens[0..w], .p0 = 0 };
             rows += w;
         }
-        const n = serve.costs.runs(rows);
-        const warm = @max(n.warm, 2);
-        const reps = @max(n.reps, 3);
+        // Under calibrating mode, runGraph captures on hit 1: 1 capture+warm run + 1..2 replayed timed runs.
+        const warm: usize = if (r.e.calibrating) 1 else @max(serve.costs.runs(rows).warm, 2);
+        const reps: usize = if (r.e.calibrating) (if (rows <= 16) 2 else 1) else @max(serve.costs.runs(rows).reps, 3);
         var quickest: u64 = std.math.maxInt(u64);
         for (0..warm + reps) |i| {
             const t0 = std.Io.Clock.awake.now(r.e.io).toNanoseconds();
@@ -227,10 +230,13 @@ const Rig = struct {
     }
 };
 
-/// Milliseconds of verify rounds run before the first timing.
-const warm_ms = 1500;
+/// Milliseconds of verify rounds run before the first timing (clocks already active from drafter warmup).
+const warm_ms = 250;
 /// Shared-round totals timed across up to `streams` lanes, including 64-row WMMA tile-step edges through 256 rows.
 const shared_anchors = [_]u32{ 2, 4, 8, 12, 16, 24, 32, 48, 64, 65, 96, 97, 128, 129, 192, 193, 256 };
+/// Anchors timed directly during startup calibration; intermediate flat-tile widths interpolate linearly.
+const measure_window_anchors = [_]usize{ 1, 4, 8, 16 };
+const measure_shared_anchors = [_]u32{ 2, 16, 32, 64, 65, 96, 97, 128, 129, 192, 193, 256 };
 
 /// Time lone verify windows to `widest` and shared anchor totals up to `eng.round_rows` over `streams` lanes.
 pub fn measureShared(r: anytype, widest: usize, streams: usize, out: *serve.costs.Costs) !void {
@@ -254,11 +260,60 @@ pub fn measure(e: *eng.Engine, widest: usize, out: *serve.costs.Costs) !void {
     var opened: usize = 0;
     defer for (0..opened) |i| e.kv.close(i);
     while (opened < slots) : (opened += 1) try e.kv.open(opened, eng.round_rows);
+    e.calibrating = true;
+    defer e.calibrating = false;
     var r: Rig = .{ .e = e };
-    // the card idles at low clocks after the load: widest-row rounds first, so the first window timed reads steady
-    const t0 = std.Io.Clock.awake.now(e.io).toNanoseconds();
-    while (std.Io.Clock.awake.now(e.io).toNanoseconds() - t0 < warm_ms * std.time.ns_per_ms) _ = try r.time(&.{widest});
-    try measureShared(&r, widest, slots, out);
+    // Ramp card clocks to steady state on widest-row rounds before the first timed anchor.
+    const warm_start = std.Io.Clock.awake.now(e.io).toNanoseconds();
+    while (std.Io.Clock.awake.now(e.io).toNanoseconds() - warm_start < warm_ms * std.time.ns_per_ms) {
+        _ = try r.time(&.{widest});
+    }
+    // Measure lone window anchors and linearly interpolate within each 4-row tile regime.
+    const lim = @min(widest, out.window.len);
+    out.windows = lim;
+    var anchor_w: [measure_window_anchors.len + 1]usize = undefined;
+    var anchor_ms: [measure_window_anchors.len + 1]f64 = undefined;
+    var na: usize = 0;
+    for (measure_window_anchors) |aw| {
+        if (aw > lim) break;
+        anchor_w[na] = aw;
+        anchor_ms[na] = try r.time(&.{aw});
+        na += 1;
+    }
+    if (na == 0 or anchor_w[na - 1] < lim) {
+        anchor_w[na] = lim;
+        anchor_ms[na] = try r.time(&.{lim});
+        na += 1;
+    }
+    for (0..lim) |idx| {
+        const w = idx + 1;
+        var ms_val: f64 = anchor_ms[na - 1];
+        for (0..na) |ai| {
+            if (w == anchor_w[ai]) {
+                ms_val = anchor_ms[ai];
+                break;
+            }
+            if (ai + 1 < na and w > anchor_w[ai] and w < anchor_w[ai + 1]) {
+                const frac = @as(f64, @floatFromInt(w - anchor_w[ai])) / @as(f64, @floatFromInt(anchor_w[ai + 1] - anchor_w[ai]));
+                ms_val = anchor_ms[ai] + frac * (anchor_ms[ai + 1] - anchor_ms[ai]);
+                break;
+            }
+        }
+        out.window[idx] = .{ .width = @intCast(w), .ms = ms_val };
+    }
+    serve.costs.poolWindowRows(out.window[0..out.windows]);
+    out.shareds = 0;
+    const lanes_n = @min(slots, serve.draft.max_streams);
+    if (lanes_n > 0) {
+        for (measure_shared_anchors) |total| {
+            if (total > eng.round_rows or total > lanes_n * widest) break;
+            const n = @min(lanes_n, total);
+            var widths: [serve.draft.max_streams]usize = undefined;
+            for (widths[0..n], 0..) |*w, i| w.* = total / n + @intFromBool(i < total % n);
+            out.shared[out.shareds] = .{ .width = total, .ms = try r.time(widths[0..n]) };
+            out.shareds += 1;
+        }
+    }
 }
 
 /// The timed costs as the lane core reads them: lone windows guard plain decode, shared rounds price shared drafts.
@@ -271,16 +326,6 @@ pub fn applyCosts(m: *lanes.Model, costs: *const serve.costs.Costs) void {
         m.shared_costs = costs.shared[0..costs.shareds];
         m.window_costs_lone = true;
     }
-}
-
-/// The engine's NVFP4 projection `key` (codes already on the device at `codes`) with its group table widened to bf16.
-fn widened(up: *const hip.Upload, ck: *core.Checkpoint, key: []const u8, codes: u64) !hip.quant.Projection {
-    var arena: std.heap.ArenaAllocator = .init(up.gpa);
-    defer arena.deinit();
-    const h = try quant.nvfp4.read(arena.allocator(), ck, key);
-    if (h.weight.rank != 2 or h.weight.shape[0] != c.vocab or h.weight.shape[1] * 2 != c.hidden) return error.UnexpectedMuseGlimmerTensor;
-    const scale = try up.uploader().tensor(h.scale);
-    return .{ .n = c.vocab, .k = c.hidden, .nvfp4 = .{ .codes = codes, .scale = scale.ptr, .tables = .bf16, .global = h.global[0] } };
 }
 
 test "muse_glimmer hip draft: a ring holds the drafter's window and a chunk; features hold only written rows" {

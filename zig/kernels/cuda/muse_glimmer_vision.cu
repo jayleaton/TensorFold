@@ -12,7 +12,57 @@ namespace {
 
 constexpr int NT = 256;
 
+// OCP e4m3fn: no infinities, S.1111.111 NaN.
+__device__ __forceinline__ float e4m3(unsigned b) {
+    const unsigned e = (b >> 3) & 0xf, m = b & 7;
+    float mag;
+    if (e == 0xf && m == 7) mag = nanf("");
+    else if (e == 0) mag = static_cast<float>(m) * 0x1p-9f;
+    else mag = ldexpf(1.0f + static_cast<float>(m) * 0.125f, static_cast<int>(e) - 7);
+    return (b & 0x80) ? -mag : mag;
+}
+
+__device__ __forceinline__ float e8m0(unsigned s) {
+    return s == 0xff ? nanf("") : ldexpf(1.0f, static_cast<int>(s) - 127);
+}
+
+__device__ __forceinline__ float e2m1(unsigned n) {
+    constexpr float lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const float v = lut[n & 7];
+    return (n & 8) ? -v : v;
+}
+
 }  // namespace
+
+// Grid-stride over [rows, cols]: MXFP8 e4m3 codes times one e8m0 scale per 32 inputs, to bf16 (exact).
+extern "C" __global__ void __launch_bounds__(NT) tf_mgv_mxfp8(const uint8_t* __restrict__ codes,
+                                                              const uint8_t* __restrict__ scales,
+                                                              __nv_bfloat16* __restrict__ out, int64_t rows, int cols) {
+    const int64_t n = rows * cols;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * NT + threadIdx.x; i < n;
+         i += static_cast<int64_t>(gridDim.x) * NT) {
+        const int64_t r = i / cols;
+        const int c = static_cast<int>(i % cols);
+        out[i] = __float2bfloat16_rn(__fmul_rn(e4m3(codes[i]), e8m0(scales[r * (cols / 32) + c / 32])));
+    }
+}
+
+// Grid-stride over packed bytes: NVFP4 e2m1 pairs (low nibble first) times an e4m3 scale per 16 times scale_2.
+extern "C" __global__ void __launch_bounds__(NT) tf_mgv_nvfp4(const uint8_t* __restrict__ packed,
+                                                              const uint8_t* __restrict__ scales, float scale2,
+                                                              __nv_bfloat16* __restrict__ out, int64_t rows, int cols) {
+    const int64_t n = rows * cols / 2;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * NT + threadIdx.x; i < n;
+         i += static_cast<int64_t>(gridDim.x) * NT) {
+        const int64_t e = 2 * i;
+        const int64_t r = e / cols;
+        const int c = static_cast<int>(e % cols);
+        const float sc = __fmul_rn(e4m3(scales[r * (cols / 16) + c / 16]), scale2);
+        const unsigned b = packed[i];
+        out[e] = __float2bfloat16_rn(__fmul_rn(e2m1(b & 0xf), sc));
+        out[e + 1] = __float2bfloat16_rn(__fmul_rn(e2m1(b >> 4), sc));
+    }
+}
 
 // Block (row r, column block): o = bf16(x + bf16(sum of the four grid_sample taps in fp32, tap order)); x may be o.
 extern "C" __global__ void __launch_bounds__(NT) tf_mgv_pos_add(const __nv_bfloat16* __restrict__ x,

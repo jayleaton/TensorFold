@@ -223,8 +223,10 @@ pub const Model = struct {
 
     pub fn attach(m: *Model, s: Stream, extra: usize, pool: usize) !void {
         if (!m.paged or m.pages != 0 or extra >= round_rows) return error.BadAttach;
-        m.forget(m.table);
-        m.forget(m.rings);
+        if (m.table != 0) m.forget(m.table);
+        if (m.rings != 0) m.forget(m.rings);
+        m.table = 0;
+        m.rings = 0;
         m.gpa.free(m.ids);
         m.gpa.free(m.caps);
         m.ids = &.{};
@@ -323,7 +325,8 @@ pub const Model = struct {
     fn build(m: *Model, s: Stream, k: *const kern.Kernels) !void {
         if (!m.paged) m.pages = m.slots * m.perSlot();
         if (m.pages > 0) m.arena = try m.alloc(m.pages * m.pageBytes());
-        try m.makeSlots(s);
+        // For paged models, attach() allocates the real slot table and rings; skip the throwaway 1-slot ring during init.
+        if (!m.paged or m.planned != null) try m.makeSlots(s);
         m.inv = try m.alloc(c.head_dim / 2 * 4);
         const r = prompt_rows;
         const h = c.hidden;

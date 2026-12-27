@@ -297,6 +297,11 @@ pub const File = struct {
 
     /// The file with every name indexed and nothing mapped, for an address space smaller than the file.
     pub fn openLazy(gpa: std.mem.Allocator, io: Io, path: []const u8) !File {
+        return openLazyPrefixes(gpa, io, path, &.{});
+    }
+
+    /// As `openLazy`, with only names under `prefixes` indexed (an empty list: every name).
+    pub fn openLazyPrefixes(gpa: std.mem.Allocator, io: Io, path: []const u8, prefixes: []const []const u8) !File {
         if (comptime !Lazy.supported) return error.LazyMapsUnsupported;
         var file = try Io.Dir.cwd().openFile(io, path, .{});
         errdefer file.close(io);
@@ -309,7 +314,7 @@ pub const File = struct {
         errdefer arena.deinit();
         const text = try arena.allocator().alloc(u8, header_len);
         if (try file.readPositionalAll(io, text, 8) != text.len) return error.BadSafetensors;
-        const names = try parseHeader(arena.allocator(), text, len - 8 - header_len);
+        const names = try parseHeaderPrefixes(arena.allocator(), text, len - 8 - header_len, prefixes);
         const own = try arena.allocator().dupeSentinel(u8, path, 0);
         const lazy = try arena.allocator().create(Lazy);
         lazy.* = .{};
