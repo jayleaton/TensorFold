@@ -83,46 +83,64 @@ __device__ __forceinline__ u32x4 dq8_bf16(unsigned v, float s) {
 }
 
 // The FP8 arm's 8 e4m3, rounded to nearest even.
+template <bool REC>
 __device__ __forceinline__ u32x2 dq8_fp8(unsigned v, float s) {
     float e[4], o[4];
     codes8(v, s, e, o);
-    unsigned lo = __builtin_amdgcn_cvt_pk_fp8_f32(e[0], o[0], 0, false);
-    lo = __builtin_amdgcn_cvt_pk_fp8_f32(e[1], o[1], lo, true);
-    unsigned hi = __builtin_amdgcn_cvt_pk_fp8_f32(e[2], o[2], 0, false);
-    hi = __builtin_amdgcn_cvt_pk_fp8_f32(e[3], o[3], hi, true);
+    unsigned lo, hi;
+    if constexpr (REC) {
+        lo = __builtin_amdgcn_cvt_pk_fp8_f32(e[0], e[1], 0, false);
+        lo = __builtin_amdgcn_cvt_pk_fp8_f32(e[2], e[3], lo, true);
+        hi = __builtin_amdgcn_cvt_pk_fp8_f32(o[0], o[1], 0, false);
+        hi = __builtin_amdgcn_cvt_pk_fp8_f32(o[2], o[3], hi, true);
+    } else {
+        lo = __builtin_amdgcn_cvt_pk_fp8_f32(e[0], o[0], 0, false);
+        lo = __builtin_amdgcn_cvt_pk_fp8_f32(e[1], o[1], lo, true);
+        hi = __builtin_amdgcn_cvt_pk_fp8_f32(e[2], o[2], 0, false);
+        hi = __builtin_amdgcn_cvt_pk_fp8_f32(e[3], o[3], hi, true);
+    }
     return u32x2{lo, hi};
 }
 
 // Exact dq8_fp8 with zero dead v_mov_b16 instructions via inline v_cvt_pk_fp8_f32 pair (gfx12).
+template <bool REC>
 __device__ __forceinline__ u32x2 dq8_fp8_asm(unsigned v, float s) {
     constexpr unsigned L0 = 0x3C383000u, L1 = 0x4C484440u;
     const unsigned eb = __builtin_amdgcn_perm(L1, L0, v & 0x07070707u) | ((v << 4) & 0x80808080u);
     const unsigned ob = __builtin_amdgcn_perm(L1, L0, (v >> 4) & 0x07070707u) | (v & 0x80808080u);
-    const f32x2 e0 = __builtin_amdgcn_cvt_pk_f32_fp8(eb, false);
-    const f32x2 o0 = __builtin_amdgcn_cvt_pk_f32_fp8(ob, false);
-    const float a0 = e0[0] * s, b0 = o0[0] * s, a1 = e0[1] * s, b1 = o0[1] * s;
-    unsigned lo;
-    asm("v_cvt_pk_fp8_f32 %0.l, %1, %2\n\t"
-        "v_cvt_pk_fp8_f32 %0.h, %3, %4"
-        : "=&v"(lo)
-        : "v"(a0), "v"(b0), "v"(a1), "v"(b1));
-    const f32x2 e1 = __builtin_amdgcn_cvt_pk_f32_fp8(eb, true);
-    const f32x2 o1 = __builtin_amdgcn_cvt_pk_f32_fp8(ob, true);
-    const float a2 = e1[0] * s, b2 = o1[0] * s, a3 = e1[1] * s, b3 = o1[1] * s;
-    unsigned hi;
-    asm("v_cvt_pk_fp8_f32 %0.l, %1, %2\n\t"
-        "v_cvt_pk_fp8_f32 %0.h, %3, %4"
-        : "=&v"(hi)
-        : "v"(a2), "v"(b2), "v"(a3), "v"(b3));
+    unsigned lo, hi;
+    if constexpr (REC) {
+        const f32x2 e0 = __builtin_amdgcn_cvt_pk_f32_fp8(eb, false);
+        const f32x2 e1 = __builtin_amdgcn_cvt_pk_f32_fp8(eb, true);
+        const float a0 = e0[0] * s, b0 = e0[1] * s, a1 = e1[0] * s, b1 = e1[1] * s;
+        asm("v_cvt_pk_fp8_f32 %0.l, %1, %2\n\t"
+            "v_cvt_pk_fp8_f32 %0.h, %3, %4"
+            : "=&v"(lo)
+            : "v"(a0), "v"(b0), "v"(a1), "v"(b1));
+        const f32x2 o0 = __builtin_amdgcn_cvt_pk_f32_fp8(ob, false);
+        const f32x2 o1 = __builtin_amdgcn_cvt_pk_f32_fp8(ob, true);
+        const float a2 = o0[0] * s, b2 = o0[1] * s, a3 = o1[0] * s, b3 = o1[1] * s;
+        asm("v_cvt_pk_fp8_f32 %0.l, %1, %2\n\t"
+            "v_cvt_pk_fp8_f32 %0.h, %3, %4"
+            : "=&v"(hi)
+            : "v"(a2), "v"(b2), "v"(a3), "v"(b3));
+    } else {
+        const f32x2 e0 = __builtin_amdgcn_cvt_pk_f32_fp8(eb, false);
+        const f32x2 o0 = __builtin_amdgcn_cvt_pk_f32_fp8(ob, false);
+        const float a0 = e0[0] * s, b0 = o0[0] * s, a1 = e0[1] * s, b1 = o0[1] * s;
+        asm("v_cvt_pk_fp8_f32 %0.l, %1, %2\n\t"
+            "v_cvt_pk_fp8_f32 %0.h, %3, %4"
+            : "=&v"(lo)
+            : "v"(a0), "v"(b0), "v"(a1), "v"(b1));
+        const f32x2 e1 = __builtin_amdgcn_cvt_pk_f32_fp8(eb, true);
+        const f32x2 o1 = __builtin_amdgcn_cvt_pk_f32_fp8(ob, true);
+        const float a2 = e1[0] * s, b2 = o1[0] * s, a3 = e1[1] * s, b3 = o1[1] * s;
+        asm("v_cvt_pk_fp8_f32 %0.l, %1, %2\n\t"
+            "v_cvt_pk_fp8_f32 %0.h, %3, %4"
+            : "=&v"(hi)
+            : "v"(a2), "v"(b2), "v"(a3), "v"(b3));
+    }
     return u32x2{lo, hi};
-}
-
-// Re-interleaves a decode-record word [k4:k0, k5:k1, k6:k2, k7:k3] back to checkpoint order [k1:k0..k7:k6].
-__device__ __forceinline__ unsigned rec_reinterleave(unsigned w) {
-    const unsigned t2 = ((w >> 4) ^ w) & 0x00f000f0u;
-    w ^= t2 | (t2 << 4);
-    const unsigned t1 = ((w >> 8) ^ w) & 0x0000ff00u;
-    return w ^ t1 ^ (t1 << 8);
 }
 
 // c10::BFloat16's round to nearest even, NaN to 0x7fc0 (ops/common.hpp's float_to_bf16).
@@ -263,8 +281,8 @@ __device__ __forceinline__ void gemm_bf16_tall_rec_body(const Args& a, u32x4 (*w
         wfetch_rel(0);
         {
             const float s0 = scale0();
-            ws[0][w_lds0] = dq8_bf16(rw[0], s0);
-            ws[0][w_lds0 + 16] = dq8_bf16(rw[1], s0);
+            ws[0][w_lds0] = dq8_bf16<true>(rw[0], s0);
+            ws[0][w_lds0 + 16] = dq8_bf16<true>(rw[1], s0);
         }
         lds_sync<Fault>();
         if (1 < steps) wfetch_rel(1);
@@ -303,10 +321,10 @@ __device__ __forceinline__ void gemm_bf16_tall_rec_body(const Args& a, u32x4 (*w
                     bf16x8* cur_b = use01 ? b01 : b23;
                     bf16x8* nxt_b = use01 ? b23 : b01;
                     if (jb == 0 && has_next && kk == 0) {
-                        ws[buf ^ 1][w_lds0] = dq8_bf16(rw[0], s0);
+                        ws[buf ^ 1][w_lds0] = dq8_bf16<true>(rw[0], s0);
                         __builtin_amdgcn_sched_barrier(0);
                     } else if (jb == 0 && has_next && kk == 1) {
-                        ws[buf ^ 1][w_lds0 + 16] = dq8_bf16(rw[1], s0);
+                        ws[buf ^ 1][w_lds0 + 16] = dq8_bf16<true>(rw[1], s0);
                         __builtin_amdgcn_sched_barrier(0);
                     }
                     if (jb + 2 < TN) {
@@ -505,8 +523,7 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
     };
     auto stash_w = [&](int buf, int idx, unsigned word, float sc) {
         if constexpr (F8) {
-            if constexpr (REC) word = rec_reinterleave(word);
-            ws[buf][idx] = dq8_fp8(word, sc);
+            ws[buf][idx] = dq8_fp8<REC>(word, sc);
         } else {
             ws[buf][idx] = dq8_bf16<REC>(word, sc);
         }
@@ -909,8 +926,8 @@ __device__ __forceinline__ void swiglu_fp8_tall_body(const Args& a, u32x2 (*ws)[
                 const u32x2 t = *reinterpret_cast<const u32x2*>(wb + static_cast<long long>(step) * 32);
                 const uint32_t rs = *reinterpret_cast<const uint16_t*>(sb + static_cast<long long>(step) * 4);
                 const float s0 = e4m3f((rs >> (8 * part)) & 0xffu) * cfold;
-                ws[0][w_lds0] = dq8_fp8_asm(t[0], s0);
-                ws[0][w_lds0 + 16] = dq8_fp8_asm(t[1], s0);
+                ws[0][w_lds0] = dq8_fp8_asm<false>(t[0], s0);
+                ws[0][w_lds0 + 16] = dq8_fp8_asm<false>(t[1], s0);
                 lds_sync<Fault>();
                 for (int kk = 0; kk < NK; ++kk) {
                     const i32x2 rx0 = *reinterpret_cast<const i32x2*>(xbase + xoff[0] + static_cast<uint32_t>(step * RB + kk * KK));
@@ -942,8 +959,8 @@ __device__ __forceinline__ void swiglu_fp8_tall_body(const Args& a, u32x2 (*ws)[
             wfetch_w(0);
             {
                 const float s0 = prep_scale();
-                ws[0][w_lds0] = dq8_fp8_asm(rw0, s0);
-                ws[0][w_lds0 + 16] = dq8_fp8_asm(rw1, s0);
+                ws[0][w_lds0] = dq8_fp8_asm<true>(rw0, s0);
+                ws[0][w_lds0 + 16] = dq8_fp8_asm<true>(rw1, s0);
             }
             lds_sync<Fault>();
             if (1 < steps) wfetch_w(1);
@@ -971,8 +988,8 @@ __device__ __forceinline__ void swiglu_fp8_tall_body(const Args& a, u32x2 (*ws)[
                         const bool use01 = ((jb >> 1) & 1) == 0;
                         i32x2* cur_b = use01 ? b01 : b23;
                         i32x2* nxt_b = use01 ? b23 : b01;
-                        if (jb == 0 && has_next && kk == 0) ws[buf ^ 1][w_lds0] = dq8_fp8_asm(rw0, s0);
-                        else if (jb == 0 && has_next && kk == 1) ws[buf ^ 1][w_lds0 + 16] = dq8_fp8_asm(rw1, s0);
+                        if (jb == 0 && has_next && kk == 0) ws[buf ^ 1][w_lds0] = dq8_fp8_asm<true>(rw0, s0);
+                        else if (jb == 0 && has_next && kk == 1) ws[buf ^ 1][w_lds0 + 16] = dq8_fp8_asm<true>(rw1, s0);
                         if (jb + 2 < TN_) {
                             nxt_b[0] = __builtin_bit_cast(i32x2, ws[buf][kk * 256 + (jb + 2) * 32 + ln]);
                             nxt_b[1] = __builtin_bit_cast(i32x2, ws[buf][kk * 256 + (jb + 3) * 32 + ln]);
@@ -1095,6 +1112,7 @@ __device__ __forceinline__ i32x8 make_rnd_i32x8() {
 typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
 
 // 8 NVFP4 codes scaled by s_mul = e4m3_scale / col_scale, rounded to signed int8 via packed FP16 1536.0 magic add.
+template <bool REC>
 __device__ __forceinline__ u32x2 dq8_i8_fast(unsigned v, float s_mul) {
     constexpr unsigned H0 = 0x3E3C3800u, H1 = 0x46444240u;
     const f16x2 kRnd16 = __builtin_bit_cast(f16x2, 0x66006600u);
@@ -1102,10 +1120,14 @@ __device__ __forceinline__ u32x2 dq8_i8_fast(unsigned v, float s_mul) {
     const f16x2 s_f16{sh, sh};
     const unsigned eb = __builtin_amdgcn_perm(H1, H0, v & 0x07070707u) | ((v << 4) & 0x80808080u);
     const unsigned ob = __builtin_amdgcn_perm(H1, H0, (v >> 4) & 0x07070707u) | (v & 0x80808080u);
-    const f16x2 f01 = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(ob, eb, 0x040c000cu));
-    const f16x2 f23 = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(ob, eb, 0x050c010cu));
-    const f16x2 f45 = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(ob, eb, 0x060c020cu));
-    const f16x2 f67 = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(ob, eb, 0x070c030cu));
+    const f16x2 f01 = __builtin_bit_cast(f16x2, REC ? __builtin_amdgcn_perm(eb, eb, 0x010c000cu)
+                                                    : __builtin_amdgcn_perm(ob, eb, 0x040c000cu));
+    const f16x2 f23 = __builtin_bit_cast(f16x2, REC ? __builtin_amdgcn_perm(eb, eb, 0x030c020cu)
+                                                    : __builtin_amdgcn_perm(ob, eb, 0x050c010cu));
+    const f16x2 f45 = __builtin_bit_cast(f16x2, REC ? __builtin_amdgcn_perm(ob, ob, 0x010c000cu)
+                                                    : __builtin_amdgcn_perm(ob, eb, 0x060c020cu));
+    const f16x2 f67 = __builtin_bit_cast(f16x2, REC ? __builtin_amdgcn_perm(ob, ob, 0x030c020cu)
+                                                    : __builtin_amdgcn_perm(ob, eb, 0x070c030cu));
     const unsigned r01 = __builtin_bit_cast(unsigned, __builtin_elementwise_fma(f01, s_f16, kRnd16));
     const unsigned r23 = __builtin_bit_cast(unsigned, __builtin_elementwise_fma(f23, s_f16, kRnd16));
     const unsigned r45 = __builtin_bit_cast(unsigned, __builtin_elementwise_fma(f45, s_f16, kRnd16));
@@ -1338,8 +1360,8 @@ __device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 *
             for (int step = 0; step < steps; ++step) {
                 wfetch_sub(step, step, (step & 1) == 0, 0, 0, tid);
                 const float s0 = prep_scale();
-                ws[0][w_lds0] = dq8_i8_fast(rw0, s0);
-                ws[0][w_lds0 + 16] = dq8_i8_fast(rw1, s0);
+                ws[0][w_lds0] = dq8_i8_fast<false>(rw0, s0);
+                ws[0][w_lds0 + 16] = dq8_i8_fast<false>(rw1, s0);
                 lds_sync<Fault>();
                 for (int kk = 0; kk < NK; ++kk) {
 #pragma unroll
@@ -1359,8 +1381,8 @@ __device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 *
             wfetch_sub(0, 0, true, 0, 0, tid);
             {
                 const float s0 = prep_scale();
-                ws[0][w_lds0] = dq8_i8_fast(rw0, s0);
-                ws[0][w_lds0 + 16] = dq8_i8_fast(rw1, s0);
+                ws[0][w_lds0] = dq8_i8_fast<true>(rw0, s0);
+                ws[0][w_lds0 + 16] = dq8_i8_fast<true>(rw1, s0);
             }
             lds_sync<Fault>();
             if (1 < steps) wfetch_sub(1, 1, false, 0, 0, tid);
@@ -1396,8 +1418,8 @@ __device__ __forceinline__ void gemm_i8_body(const Args& a, u32x2 (*ws)[NK * 8 *
                     }
                     b23[0] = __builtin_bit_cast(i32x2, ws[buf][kk * 256 + nb_of(2) * 32 + ln]);
                     b23[1] = __builtin_bit_cast(i32x2, ws[buf][kk * 256 + nb_of(3) * 32 + ln]);
-                    if (kk == 0 && has_next) ws[buf ^ 1][w_lds0] = dq8_i8_fast(rw0, s0);
-                    if (kk == DQ1_KK && has_next) ws[buf ^ 1][w_lds0 + 16] = dq8_i8_fast(rw1, s0);
+                    if (kk == 0 && has_next) ws[buf ^ 1][w_lds0] = dq8_i8_fast<true>(rw0, s0);
+                    if (kk == DQ1_KK && has_next) ws[buf ^ 1][w_lds0 + 16] = dq8_i8_fast<true>(rw1, s0);
 #pragma unroll
                     for (int i = 0; i < TM_; ++i)
                         cur_acc[i][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, b01[0], true, rx[cur][i], cur_acc[i][0], false);
@@ -1630,7 +1652,7 @@ __device__ __forceinline__ void gemm_i8_m512_body(const Args& a, u32x2 (*ws)[NK 
             for (int step = 0; step < steps; ++step) {
                 const uint32_t rw = *reinterpret_cast<const uint32_t*>(wb + static_cast<long long>(step) * 32);
                 const uint32_t rs_b = *(sb + static_cast<long long>(step) * 4);
-                ws[0][w_lds] = dq8_i8_fast(rw, e4m3f(rs_b) * cfold);
+                ws[0][w_lds] = dq8_i8_fast<false>(rw, e4m3f(rs_b) * cfold);
                 lds_sync<Fault>();
                 for (int kk = 0; kk < NK; ++kk) {
 #pragma unroll
@@ -1682,7 +1704,7 @@ __device__ __forceinline__ void gemm_i8_m512_body(const Args& a, u32x2 (*ws)[NK 
             auto prep_scale = [&]() -> float { return e4m3f(rs_b) * cfold; };
 
             wfetch_w(0);
-            ws[0][w_lds] = dq8_i8_fast(rw, prep_scale());
+            ws[0][w_lds] = dq8_i8_fast<true>(rw, prep_scale());
             lds_sync<Fault>();
             if (1 < steps) wfetch_w(1);
 
@@ -1709,7 +1731,7 @@ __device__ __forceinline__ void gemm_i8_m512_body(const Args& a, u32x2 (*ws)[NK 
                     }
                     b23[0] = __builtin_bit_cast(i32x2, ws[buf][kk * 256 + nb_of(2) * 32 + ln]);
                     b23[1] = __builtin_bit_cast(i32x2, ws[buf][kk * 256 + nb_of(3) * 32 + ln]);
-                    if (kk == 0 && has_next) ws[buf ^ 1][w_lds] = dq8_i8_fast(rw, prep_scale());
+                    if (kk == 0 && has_next) ws[buf ^ 1][w_lds] = dq8_i8_fast<true>(rw, prep_scale());
 #pragma unroll
                     for (int i = 0; i < TM_; ++i)
                         cur_acc[i][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, b01[0], true, rx[cur][i], cur_acc[i][0], false);
@@ -1977,8 +1999,8 @@ __device__ __forceinline__ void swiglu_fp8_q128(const Args& a) {
                 const u32x2 t = *reinterpret_cast<const u32x2*>(wb + static_cast<long long>(step) * 32);
                 const uint32_t rs = *reinterpret_cast<const uint16_t*>(sb + static_cast<long long>(step) * 4);
                 const float s0 = e4m3f((rs >> (8 * part)) & 0xffu) * cfold;
-                ws[0][w_lds0] = dq8_fp8_asm(t[0], s0);
-                ws[0][w_lds0 + 16] = dq8_fp8_asm(t[1], s0);
+                ws[0][w_lds0] = dq8_fp8_asm<false>(t[0], s0);
+                ws[0][w_lds0 + 16] = dq8_fp8_asm<false>(t[1], s0);
                 lds_sync<Fault>();
 #pragma nounroll
                 for (int kk = 0; kk < NK; ++kk) {
@@ -2018,8 +2040,8 @@ __device__ __forceinline__ void swiglu_fp8_q128(const Args& a) {
             wfetch_w(0);
             {
                 const float s0 = prep_scale();
-                ws[0][w_lds0] = dq8_fp8_asm(rw0, s0);
-                ws[0][w_lds0 + 16] = dq8_fp8_asm(rw1, s0);
+                ws[0][w_lds0] = dq8_fp8_asm<true>(rw0, s0);
+                ws[0][w_lds0 + 16] = dq8_fp8_asm<true>(rw1, s0);
             }
             lds_sync<Fault>();
             if (1 < steps) wfetch_w(1);
@@ -2049,10 +2071,10 @@ __device__ __forceinline__ void swiglu_fp8_q128(const Args& a) {
                         i32x2* nxt_b = use01 ? b23 : b01;
                         if (has_next) {
                             if (kk == 0 && jb == 0) {
-                                ws[buf ^ 1][w_lds0] = dq8_fp8_asm(rw0, s0);
+                                ws[buf ^ 1][w_lds0] = dq8_fp8_asm<true>(rw0, s0);
                                 __builtin_amdgcn_sched_barrier(0);
                             } else if (kk == 1 && jb == 0) {
-                                ws[buf ^ 1][w_lds0 + 16] = dq8_fp8_asm(rw1, s0);
+                                ws[buf ^ 1][w_lds0 + 16] = dq8_fp8_asm<true>(rw1, s0);
                                 __builtin_amdgcn_sched_barrier(0);
                             }
                         }
