@@ -24,6 +24,7 @@ test {
     _ = @import("request_hardening_test.zig");
     _ = @import("responses_tool_thinking_test.zig");
     _ = @import("imprint_forget_test.zig");
+    _ = @import("template_kwargs_test.zig");
     _ = @import("session_park_live_test.zig");
     _ = @import("draft_hint_test.zig");
     _ = @import("cache_flush.zig");

@@ -356,6 +356,7 @@ pub const GgufText = struct {
         }
         try globals.put(a, "thinking_mode", .{ .string = if (options.enable_thinking) "thinking" else "chat" });
         var context: std.json.ObjectMap = .empty;
+        try @import("template_kwargs.zig").put(a, &context, options.template_kwargs);
         try context.put(a, "enable_thinking", .{ .bool = options.enable_thinking });
         if (options.reasoning_effort) |e| try context.put(a, "reasoning_effort", .{ .string = e });
         if (options.hidden_tools) |names| try context.put(a, "hidden_tools", try toStd(a, names));
