@@ -3,6 +3,8 @@ const std = @import("std");
 const lanes = @import("lanes");
 const api = @import("engine_api.zig");
 const LaneHost = @import("lane_host.zig").LaneHost;
+const pc = @import("prompt_cache.zig");
+const scope_test = @import("lane_host_scope_test.zig");
 const Reason = api.Reason;
 const Id = api.Id;
 const Event = api.Event;
@@ -291,4 +293,30 @@ test "unbounded streams: 40 queued requests on 40 lanes share passes the backend
     const cut = try serveWide(40, 16); // 16, 16 and 8: no prompt past the backend's width, none dropped
     try std.testing.expectEqual(@as(usize, 3), cut.passes);
     try std.testing.expectEqual(@as(usize, 40), cut.streams);
+}
+
+test "a scoped handover request never joins a batched prompt pass" {
+    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, target.batched(), clock.clock());
+    defer core.deinit();
+    var snaps: scope_test.Snaps = .{ .f = &target };
+    var store = pc.Store.init(gpa, snaps.family(), .{ .min_prompt = 0 }, 1000);
+    defer store.deinit();
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2 });
+    host.cache = &store;
+    _ = try host.scoped.open(gpa, &store, 7); // scopes are engine-thread state: open before start
+    var prompts: [2][5]u32 = .{ .{ 2, 7, 1, 8, 10 }, .{ 2, 7, 1, 8, 11 } };
+    var requests: [2]Request = .{ .{ .prompt = &prompts[0], .max_tokens = 12, .scope = 7 }, .{ .prompt = &prompts[1], .max_tokens = 12 } };
+    var boxes: [2]Box = @splat(.{});
+    defer for (&boxes) |*b| b.tokens.deinit(gpa);
+    const e = host.engine();
+    for (&requests, &boxes, 1..) |*r, *b, id| try e.submit(id, r, .{ .ctx = b, .event = Box.event });
+    try host.start();
+    defer host.stop();
+    for (&boxes) |*b| try std.testing.expectEqual(Reason.length, try b.wait());
+    try std.testing.expectEqual(@as(usize, 0), target.many_passes); // scoped launch stays solo, the other follows
 }

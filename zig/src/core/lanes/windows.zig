@@ -260,6 +260,12 @@ pub fn anySampled(plans: []const Plan) bool {
     return false;
 }
 
+/// Clear a stream's stale head chances and cut mark before a plain round.
+pub fn clearChances(s: *Stream) void {
+    s.draft_chances.clearRetainingCapacity();
+    s.draft_chances_cut = null;
+}
+
 /// Trim draft prefixes by landing probability to the shared width with the most expected tokens a ms.
 pub fn allocate(e: *Engine, plans: []Plan) !void {
     if (e.cfg.k.lane_depth > 0) return @import("lane_depth.zig").allocate(e, plans);
