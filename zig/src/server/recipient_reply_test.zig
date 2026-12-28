@@ -140,63 +140,7 @@ pub const Script = struct {
     }
 };
 
-/// What a reply showed its client, whole or streamed: reasoning, content, the calls begun and their arguments.
-pub const Shown = struct {
-    reasoning: std.ArrayList(u8) = .empty,
-    content: std.ArrayList(u8) = .empty,
-    arguments: std.ArrayList(u8) = .empty,
-    calls: usize = 0,
-    last_at: usize = 0, // where the last call's arguments start in ``arguments``
-    status: u16 = 0,
-    length: bool = false, // finish_reason "length"
-    effort: [8]u8 = undefined,
-    effort_len: usize = 0,
-
-    pub fn out(s: *Shown) openai.Out {
-        return .{ .ctx = s, .vt = &.{ .open = open, .event = event, .reply = reply } };
-    }
-
-    pub fn deinit(s: *Shown) void {
-        for ([_]*std.ArrayList(u8){ &s.reasoning, &s.content, &s.arguments }) |l| l.deinit(std.testing.allocator);
-    }
-
-    /// One message or delta object: its text fields appended, each call with an id counted, arguments appended.
-    fn take(s: *Shown, choice: json.Value, key: []const u8) !void {
-        if (choice.strField("finish_reason")) |f| s.length = s.length or std.mem.eql(u8, f, "length");
-        const m = choice.get(key) orelse return;
-        const g = std.testing.allocator;
-        if (m.get("reasoning_content")) |v| if (v == .string) try s.reasoning.appendSlice(g, v.string);
-        if (m.get("content")) |v| if (v == .string) try s.content.appendSlice(g, v.string);
-        const list = m.get("tool_calls") orelse return;
-        if (list != .array) return;
-        for (list.array) |call| {
-            if (call.get("id") != null) {
-                s.calls += 1;
-                s.last_at = s.arguments.items.len;
-            }
-            const f = call.get("function") orelse continue;
-            if (f.strField("arguments")) |args| try s.arguments.appendSlice(g, args);
-        }
-    }
-
-    fn open(_: *anyopaque, _: usize) error{Closed}!void {}
-
-    fn event(ctx: *anyopaque, payload: ?json.Value) error{Closed}!void {
-        const s: *Shown = @ptrCast(@alignCast(ctx));
-        const p = payload orelse return;
-        const choices = p.get("choices") orelse return;
-        if (choices != .array or choices.array.len == 0) return;
-        s.take(choices.array[0], "delta") catch return error.Closed;
-    }
-
-    fn reply(ctx: *anyopaque, status: u16, payload: json.Value) void {
-        const s: *Shown = @ptrCast(@alignCast(ctx));
-        s.status = status;
-        const choices = payload.get("choices") orelse return;
-        if (choices != .array or choices.array.len == 0) return;
-        s.take(choices.array[0], "message") catch return;
-    }
-};
+pub const Shown = @import("recipient_reply_shown_test.zig").Shown;
 
 /// `body` answered with `reply`'s tokens, `stride` at a time; the engine stops at the end token or after the reply.
 pub fn send(settings: Text, reply: []const u8, stride: usize, body: []const u8) !Shown {
@@ -221,9 +165,9 @@ pub fn send(settings: Text, reply: []const u8, stride: usize, body: []const u8) 
     return shown;
 }
 
-const ask = "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":1024";
-const no_thinking = ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
-const weather = ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"," ++
+pub const ask = "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":1024";
+pub const no_thinking = ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
+pub const weather = ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"," ++
     "\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"}}}}}]";
 
 fn atem(comptime city: []const u8, comptime days: []const u8) []const u8 {
@@ -231,8 +175,8 @@ fn atem(comptime city: []const u8, comptime days: []const u8) []const u8 {
         "</atem:parameter>\n<atem:parameter name=\"days\">" ++ days ++ "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
 }
 
-const chat_reply = " to=self<|message|>The sky question is simple.<|eom|><|start|>assistant to=user<|message|>Blue sky.<|eot|>";
-const call_reply = " to=self<|message|>Two forecasts are needed.<|eom|><|start|>assistant to=commentary<|message|>Checking both." ++
+pub const chat_reply = " to=self<|message|>The sky question is simple.<|eom|><|start|>assistant to=user<|message|>Blue sky.<|eot|>";
+pub const call_reply = " to=self<|message|>Two forecasts are needed.<|eom|><|start|>assistant to=commentary<|message|>Checking both." ++
     "<|eom|><|start|>assistant to=get_weather<|message|>" ++ atem("Paris", "3") ++ "<|eom|><|start|>assistant to=get_weather" ++
     "<|message|>" ++ atem("Oslo", "1") ++ "<|eot|>";
 const harmony_reply = "<|channel|>analysis<|message|>Think.<|end|><|start|>assistant<|channel|>final<|message|>Blue sky.<|return|>";
@@ -362,7 +306,7 @@ test "recipient replies: a call to no offered tool stays as the model wrote it, 
     }
 }
 
-test "recipient replies: thinking off keeps self messages out of the reply and the template at its lowest effort" {
+test "recipient replies: thinking off returns self messages as reasoning and keeps the template at its lowest effort" {
     for ([_][]const u8{ no_thinking, ",\"reasoning_effort\":\"none\"" }) |off| {
         const body = try std.mem.concat(std.testing.allocator, u8, &.{ ask, off, "}" });
         defer std.testing.allocator.free(body);
@@ -375,7 +319,7 @@ test "recipient replies: thinking off keeps self messages out of the reply and t
             defer streamed.deinit();
             for ([_]*const Shown{ &whole, &streamed }) |s| {
                 try std.testing.expectEqualStrings("Blue sky.", s.content.items);
-                try std.testing.expectEqualStrings("", s.reasoning.items);
+                try std.testing.expectEqualStrings("The sky question is simple.", s.reasoning.items);
                 try std.testing.expectEqualStrings("low", s.effort[0..s.effort_len]);
             }
         }

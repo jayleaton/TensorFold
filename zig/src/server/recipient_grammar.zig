@@ -45,7 +45,7 @@ pub fn structure(srv: *Server, cx: *Cx, f: Value, s: grammar.Spec, prompt: []con
     if (!srv.recipients or prompt.len == 0) return srv.compiledStructure(cx, s.kind, s.text, s.field, thinking);
     // its text is free, so the model writes its messages, calls included, as it would with no format
     if (s.kind == .structural_tag) return srv.compiledStructure(cx, s.kind, s.text, s.field, false);
-    const place = recipient_reply.placeAfter((try recipient_reply.Reading.of(cx.a, srv.text, prompt, &.{}, thinking)).lead);
+    const place = recipient_reply.placeAfter((try recipient_reply.Reading.of(cx.a, srv.text, prompt, &.{})).lead);
     const last = thoughtIsLast(srv);
     // grammar_budget's limits were set on bare grammars, never on a thought's free text: it keeps `s` alone
     const budget = if (f.get("grammar_budget")) |b| b.truthy() else false;

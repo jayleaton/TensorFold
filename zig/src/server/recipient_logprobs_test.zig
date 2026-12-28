@@ -113,7 +113,7 @@ test "recipient replies: logprobs name the tokens of the text shown, whole and s
         // no grammar: each message's tokens, less the whitespace the text drops; the text's own joint has none
         .{ .reply = to_user ++ " so.\n" ++ next ++ to_user ++ "\nHi.\n<|eot|>", .text = "so.\n\nHi.", .content = "so@9 .@10 H@32 i@33 .@34 " },
         .{ .reply = to_self ++ "x" ++ next ++ to_self ++ "y.\n" ++ next ++ to_user ++ "good<|eot|>", .content = "g@52 o@53 o@54 d@55 ", .reasoning = "x@9 y@30 .@31 " },
-        .{ .reply = to_self ++ "x" ++ next ++ to_user ++ "good<|eot|>", .sent = off, .content = "g@30 o@31 o@32 d@33 " },
+        .{ .reply = to_self ++ "x" ++ next ++ to_user ++ "good<|eot|>", .sent = off, .content = "g@30 o@31 o@32 d@33 ", .reasoning = "x@9 " },
         .{ .reply = "good<|eot|>", .content = "g@0 o@1 o@2 d@3 " },
         // bytes that could begin a marker are held back while they stream, and are text once the reply ends
         .{ .reply = to_user ++ "a <|e<|eot|>", .text = "a <|e", .content = "a@9  @10 <@11 |@12 e@13 " },

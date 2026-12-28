@@ -60,7 +60,7 @@ pub fn placeAfter(lead: []const u8) Place {
 
 /// `placeAfter` for a chat's rendered `prompt`.
 pub fn placeOf(a: Allocator, text: anytype, prompt: []const u32) Allocator.Error!Place {
-    return placeAfter((try Reading.of(a, text, prompt, &.{}, true)).lead);
+    return placeAfter((try Reading.of(a, text, prompt, &.{})).lead);
 }
 
 /// What ends a thought early: the tokens the engine writes, the one that ends it, and the header it opened with.
@@ -114,6 +114,14 @@ fn offered(a: Allocator, name: []const u8, tools: []const Value) Allocator.Error
         if (spelled.len > 0 and std.ascii.eqlIgnoreCase(spelled, name[mid + 1 ..])) return spelled;
     }
     return null;
+}
+
+/// `name` as offered, else after the template's `functions.` tool namespace (`functions.read` for `read`).
+fn resolved(a: Allocator, name: []const u8, tools: []const Value) Allocator.Error!?[]const u8 {
+    if (try offered(a, name, tools)) |n| return n;
+    const ns = "functions.";
+    if (!std.mem.startsWith(u8, name, ns)) return null;
+    return offered(a, name[ns.len..], tools);
 }
 
 /// The first `<atem:function_calls>` outside Markdown code spans and fences; null: none (or only quoted).
@@ -200,7 +208,7 @@ fn invokeTagName(a: Allocator, tag_inner: []const u8, tools: []const Value) Allo
     const at = std.mem.lastIndexOf(u8, tag_inner, attr) orelse return null;
     const val_start = at + attr.len;
     const val_end = std.mem.indexOfScalarPos(u8, tag_inner, val_start, '"') orelse return null;
-    return offered(a, try unescape(a, tag_inner[val_start..val_end]), tools);
+    return resolved(a, try unescape(a, tag_inner[val_start..val_end]), tools);
 }
 
 /// A call message as the `<tool_call>` markup tool_parse reads, a cut one left open; null: keep the model's text.
@@ -235,7 +243,7 @@ pub fn calls(a: Allocator, body: []const u8, recipient: []const u8, tools: []con
         const stop = close orelse body.len;
         const name = (try invokeTagName(a, tag_inner, tools)) orelse blk: {
             if (std.mem.indexOf(u8, tag_inner, "name=\"") != null) return null;
-            const fallback = (try offered(a, recipient, tools)) orelse return null;
+            const fallback = (try resolved(a, recipient, tools)) orelse return null;
             if (findTag(body[0..stop], gt + 1, parameter) == null) return null;
             break :blk fallback;
         };
@@ -265,7 +273,7 @@ pub fn calls(a: Allocator, body: []const u8, recipient: []const u8, tools: []con
         try out.appendSlice(a, "</tool_call>");
     }
     if (out.items.len == 0 and cut and findTag(body, 0, block_close) == null) { // cut before its invoke names it
-        const name = (try offered(a, recipient, tools)) orelse return null;
+        const name = (try resolved(a, recipient, tools)) orelse return null;
         return try std.fmt.allocPrint(a, "<tool_call>\n<function={s}>\n", .{name});
     }
     return if (out.items.len > 0) out.items else null;
@@ -331,13 +339,11 @@ fn grow(a: Allocator, st: *Reading.State, o: *Open, text: []const u8, made: bool
     try keep(a, out, piece);
 }
 
-/// How one chat's reply reads: the message its prompt left open, the request's tools and thinking switch.
+/// How one chat's reply reads: its prompt's open message and tools; `self` messages are reasoning, thinking on or off.
 pub const Reading = struct {
     /// The prompt after its last `<|start|>` when no end follows it (`assistant`, or `assistant to=self<|message|>`).
     lead: []const u8 = "",
     tools: []const Value = &.{},
-    /// Thinking on: `self` messages are the reasoning; off, they stay out of the reply.
-    reasoning: bool = true,
     /// What the request's grammar holds: under one, an answer's text may spell any marker and never holds a call.
     holds: @FieldType(api.Structure, "holds") = .reply,
     /// How the text of the last split ended.
@@ -359,14 +365,35 @@ pub const Reading = struct {
         tail_n: usize = 0,
     };
 
-    pub fn of(a: Allocator, text: anytype, prompt: []const u32, tools: []const Value, thinking: bool) Allocator.Error!Reading {
-        var r: Reading = .{ .tools = tools, .reasoning = thinking };
+    pub fn of(a: Allocator, text: anytype, prompt: []const u32, tools: []const Value) Allocator.Error!Reading {
+        var r: Reading = .{ .tools = tools };
         const id = text.tokenId(start) orelse return r;
         const at = std.mem.lastIndexOfScalar(u32, prompt, id) orelse return r;
         const lead = try text.decode(a, prompt[at + 1 ..]);
         for (ends) |e| if (std.mem.indexOf(u8, lead, e) != null) return r;
         r.lead = lead;
         return r;
+    }
+
+    /// The reply tokens of its `self` messages, header to closer.
+    pub fn reasoningTokens(r: *const Reading, a: Allocator, text: anytype, ids: []const u32) !usize {
+        const start_id = text.tokenId(start) orelse return 0;
+        const message_id = text.tokenId(message) orelse return 0;
+        var n: usize = 0;
+        var s0: usize = 0;
+        while (s0 < ids.len) {
+            const s1 = std.mem.indexOfScalarPos(u32, ids, s0 + 1, start_id) orelse ids.len;
+            const seg = ids[s0..s1];
+            const lead = if (s0 == 0) r.lead else "";
+            const header: ?[]const u8 = if (std.mem.indexOfScalar(u32, seg, message_id)) |m|
+                try std.mem.concat(a, u8, &.{ lead, try text.decode(a, seg[0..m]) })
+            else if (findTag(lead, 0, message)) |m| lead[0..m] else null;
+            if (header) |h| if (kindOf(h) == .reasoning) {
+                n += seg.len;
+            };
+            s0 = s1;
+        }
+        return n;
     }
 
     /// A fresh read: new lists (an earlier split's text stays as it was), the lead's open message if it has one.
@@ -422,7 +449,7 @@ pub const Reading = struct {
     /// An open message's text into the split: reasoning and answer as they grow, a call once closed or at the end.
     fn body(r: *Reading, a: Allocator, o: *Open, text: []const u8, done: bool, as: End) Allocator.Error!void {
         switch (o.kind) {
-            .reasoning => if (r.reasoning) try grow(a, &r.st, o, text, false),
+            .reasoning => try grow(a, &r.st, o, text, false),
             .answer => try r.answerBody(a, o, text, done, as),
             .call => if (done and !o.begun) {
                 const made = try calls(a, text, o.recipient, r.tools, as);
@@ -441,7 +468,7 @@ pub const Reading = struct {
 
     /// The messages `reply` shows, read from its start as the last split read its own text.
     pub fn messages(r: *const Reading, a: Allocator, reply: []const u8) Allocator.Error![]const Part {
-        var over: Reading = .{ .lead = r.lead, .tools = r.tools, .reasoning = r.reasoning, .holds = r.holds };
+        var over: Reading = .{ .lead = r.lead, .tools = r.tools, .holds = r.holds };
         _ = try over.split(a, reply, r.end);
         return over.st.parts.items;
     }
