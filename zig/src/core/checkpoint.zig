@@ -236,6 +236,14 @@ pub const Checkpoint = struct {
                 at += n;
             }
         }
+        // Read shards in ascending file-offset order to maximize sequential NVMe bandwidth and cut cold-start I/O jitter.
+        if (pieces.items.len > 1) {
+            std.mem.sort(ReadJob, pieces.items, {}, struct {
+                fn lt(_: void, a: ReadJob, b: ReadJob) bool {
+                    return a.file_idx < b.file_idx or (a.file_idx == b.file_idx and a.offset < b.offset);
+                }
+            }.lt);
+        }
 
         const builtin = @import("builtin");
         if (comptime builtin.os.tag != .linux) {

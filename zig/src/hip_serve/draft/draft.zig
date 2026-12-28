@@ -185,11 +185,17 @@ pub const Draft = struct {
         var quickest = [2]f64{ std.math.inf(f64), std.math.inf(f64) };
         if (d.tree_nodes > 0 or t.full_block) {
             // Only the whole-block hold is priced; create() already warmed and captured its graph.
-            for (0..3) |_| {
-                const t0 = std.Io.Clock.awake.now(io);
-                try d.warm(&owned.ctx, c.block - 1);
-                quickest[1] = @min(quickest[1], ms(io, t0));
-            }
+            const WarmCtx = struct {
+                d: *Draft,
+                ctx: *Ctx,
+                depth: usize,
+                fn run(x: @This()) anyerror!f64 {
+                    const t0 = std.Io.Clock.awake.now(x.d.io);
+                    try x.d.warm(x.ctx, x.depth);
+                    return ms(x.d.io, t0);
+                }
+            };
+            quickest[1] = try steadySample(WarmCtx{ .d = d, .ctx = &owned.ctx, .depth = c.block - 1 }, WarmCtx.run);
             quickest[0] = quickest[1];
         } else {
             for (0..8) |_| for (&quickest, [2]usize{ 1, c.block - 1 }) |*q, depth| {
@@ -201,15 +207,19 @@ pub const Draft = struct {
         d.step_ms = if (d.tree_nodes > 0) fixedStepMs(quickest[1], d.tree_nodes) else if (t.full_block) fixedStepMs(quickest[1], c.block - 1) else stepMs(quickest[0], quickest[1], c.block);
         std.log.info("dflash2 hip: hold of 1 draft {d:.2} ms, {d} drafts {d:.2} ms; step {d:.3} ms", .{ quickest[0], c.block - 1, quickest[1], d.step_ms });
         // Time a small absorb pass so lazy_rows pricing accounts for deferred absorb cost.
-        var abs_best = std.math.inf(f64);
-        for (0..2) |_| {
-            owned.ctx.clear();
-            const t0 = std.Io.Clock.awake.now(io);
-            try absorbs.run(d, &.{d.blankRow(&owned.ctx)});
-            try d.syncClear();
-            abs_best = @min(abs_best, ms(io, t0));
-        }
-        d.absorb_ms = abs_best;
+        const AbsCtx = struct {
+            d: *Draft,
+            ctx: *Ctx,
+            fn run(x: @This()) anyerror!f64 {
+                x.ctx.clear();
+                const t0 = std.Io.Clock.awake.now(x.d.io);
+                try absorbs.run(x.d, &.{x.d.blankRow(x.ctx)});
+                try x.d.syncClear();
+                return ms(x.d.io, t0);
+            }
+        };
+        _ = try AbsCtx.run(.{ .d = d, .ctx = &owned.ctx });
+        d.absorb_ms = try steadySample(AbsCtx{ .d = d, .ctx = &owned.ctx }, AbsCtx.run);
         owned.ctx.clear();
         try d.pool.append(gpa, owned);
         d.times = .{};
@@ -332,22 +342,43 @@ pub const Draft = struct {
         // Absorb one blank row into all cap contexts in a single batched pass; frames() only reads the rings.
         try absorbs.run(d, abs_items[0..cap]);
         defer for (d.pool.items[0..cap]) |o| o.ctx.clear();
+        const FrameCtx = struct {
+            d: *Draft,
+            items: []const dr.Hold,
+            contexts: []const *Ctx,
+            fn run(x: @This()) anyerror!f64 {
+                const t0 = std.Io.Clock.awake.now(x.d.io);
+                try x.d.frames(x.items, x.contexts);
+                return ms(x.d.io, t0);
+            }
+        };
         d.n_holds = 0;
         for (1..cap + 1) |n| {
             const timed_n = std.mem.indexOfScalar(usize, &hold_counts, n) != null;
             if (!timed_n and !d.t.graphs) continue;
-            // frame.dispatch captures the HIP graph on call 0; non-timed counts need only 1 capture+run call.
-            const reps: usize = if (timed_n) 3 else 1;
-            var quickest = std.math.inf(f64);
-            for (0..reps) |_| {
-                const t0 = std.Io.Clock.awake.now(d.io);
-                try d.frames(items[0..n], contexts[0..n]);
-                quickest = @min(quickest, ms(d.io, t0));
-            }
+            // Call 0 captures and warms the HIP graph for stream count n.
+            try d.frames(items[0..n], contexts[0..n]);
             if (!timed_n) continue;
-            d.holds[d.n_holds] = .{ .streams = @intCast(n), .depth = @intCast(d.c.block - 1), .ms = quickest };
+            const steady = try steadySample(FrameCtx{ .d = d, .items = items[0..n], .contexts = contexts[0..n] }, FrameCtx.run);
+            d.holds[d.n_holds] = .{ .streams = @intCast(n), .depth = @intCast(d.c.block - 1), .ms = steady };
             d.n_holds += 1;
-            std.log.info("dflash2 hip: whole-block hold of {d} streams {d:.2} ms", .{ n, quickest });
+        }
+        // Re-measure any inverted or implausibly spiked hold count (graphs already captured), then enforce monotonicity.
+        for (0..d.n_holds) |hi| {
+            const inv = hi + 1 < d.n_holds and d.holds[hi].ms > d.holds[hi + 1].ms * 1.005;
+            const jump = hi > 0 and d.holds[hi].ms > d.holds[hi - 1].ms * 3.0;
+            if (!inv and !jump) continue;
+            const n: usize = d.holds[hi].streams;
+            d.holds[hi].ms = try steadySample(FrameCtx{ .d = d, .items = items[0..n], .contexts = contexts[0..n] }, FrameCtx.run);
+        }
+        if (d.n_holds >= 2) {
+            var hi = d.n_holds - 1;
+            while (hi > 0) : (hi -= 1) {
+                if (d.holds[hi - 1].ms > d.holds[hi].ms) d.holds[hi - 1].ms = d.holds[hi].ms;
+            }
+        }
+        for (d.holds[0..d.n_holds]) |hc| {
+            std.log.info("dflash2 hip: whole-block hold of {d} streams {d:.2} ms", .{ hc.streams, hc.ms });
         }
     }
 
@@ -629,6 +660,22 @@ pub const stepMs = util.stepMs;
 const ms = util.ms;
 pub const fixedStepMs = util.fixedStepMs;
 pub const widen = util.widen;
+
+/// Steady-state sampler: 2..5 runs converging within 3%, falling back to the median of 5 to reject stalls/clock ramps.
+fn steadySample(ctx: anytype, comptime runOnce: fn (@TypeOf(ctx)) anyerror!f64) !f64 {
+    var samples: [5]f64 = undefined;
+    for (0..samples.len) |i| {
+        samples[i] = try runOnce(ctx);
+        if (i >= 1) {
+            const a = samples[i - 1];
+            const b = samples[i];
+            const lo = @min(a, b);
+            if (lo > 0 and @abs(b - a) <= 0.03 * lo) return 0.5 * (a + b);
+        }
+    }
+    std.mem.sort(f64, &samples, {}, std.sort.asc(f64));
+    return samples[samples.len / 2];
+}
 
 test {
     _ = absorbs;

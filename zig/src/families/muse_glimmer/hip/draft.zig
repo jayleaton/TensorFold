@@ -196,14 +196,35 @@ pub const Taps = struct {
 /// Verify forwards timed on the engine's first cache slots before any stream opens: what drafts are priced against.
 const Rig = struct {
     e: *eng.Engine,
+    t0_ev: hip.Event,
+    t1_ev: hip.Event,
     tokens: [eng.round_rows]u32 = @splat(1),
 
-    const Run = struct { e: *eng.Engine, segments: []const eng.Segment, rows: usize };
+    const Run = struct { r: *Rig, segments: []const eng.Segment, rows: usize };
 
-    fn once(x: Run) anyerror!void {
-        _ = try x.e.forwardWithArgmax(x.segments, false, x.rows, true);
-        try x.e.stream.synchronize();
-        x.e.meta_used = .{ false, false };
+    fn init(e: *eng.Engine) !Rig {
+        var t0_ev = try hip.Event.init(&e.driver, true);
+        errdefer t0_ev.deinit();
+        const t1_ev = try hip.Event.init(&e.driver, true);
+        return .{ .e = e, .t0_ev = t0_ev, .t1_ev = t1_ev };
+    }
+
+    fn deinit(r: *Rig) void {
+        r.t1_ev.deinit();
+        r.t0_ev.deinit();
+    }
+
+    /// One verify forward timed with GPU hardware events (immune to host scheduling / futex wakeup jitter).
+    fn onceTimed(x: Run) anyerror!f64 {
+        const host_t0 = std.Io.Clock.awake.now(x.r.e.io).toNanoseconds();
+        try x.r.t0_ev.record(x.r.e.stream);
+        _ = try x.r.e.forwardWithArgmax(x.segments, false, x.rows, true);
+        try x.r.t1_ev.record(x.r.e.stream);
+        try x.r.t1_ev.synchronize();
+        x.r.e.meta_used = .{ false, false };
+        const host_ms = @as(f64, @floatFromInt(std.Io.Clock.awake.now(x.r.e.io).toNanoseconds() - host_t0)) / 1e6;
+        const gpu_ms: f64 = @floatCast(try hip.Event.elapsedMs(x.r.t0_ev, x.r.t1_ev));
+        return if (std.math.isFinite(gpu_ms) and gpu_ms > 0) gpu_ms else host_ms;
     }
 
     pub fn time(r: *Rig, widths: []const usize) !f64 {
@@ -214,29 +235,92 @@ const Rig = struct {
             segments[i] = .{ .slot = i, .tokens = r.tokens[0..w], .p0 = 0 };
             rows += w;
         }
-        // Under calibrating mode, runGraph captures on hit 1: 1 capture+warm run + 1..2 replayed timed runs.
+        const run: Run = .{ .r = r, .segments = segments[0..widths.len], .rows = rows };
+        // Under calibrating mode, runGraph captures on hit 1: 1 capture+warm run, then steady-state adaptive sampling.
         const warm: usize = if (r.e.calibrating) 1 else @max(serve.costs.runs(rows).warm, 2);
-        const reps: usize = if (r.e.calibrating) (if (rows <= 16) 2 else 1) else @max(serve.costs.runs(rows).reps, 3);
-        var quickest: u64 = std.math.maxInt(u64);
-        for (0..warm + reps) |i| {
-            const t0 = std.Io.Clock.awake.now(r.e.io).toNanoseconds();
-            try once(.{ .e = r.e, .segments = segments[0..widths.len], .rows = rows });
-            if (i >= warm) {
-                const dt: u64 = @intCast(std.Io.Clock.awake.now(r.e.io).toNanoseconds() - t0);
-                quickest = @min(quickest, dt);
-            }
-        }
-        return @as(f64, @floatFromInt(quickest)) / 1e6;
+        for (0..warm) |_| _ = try onceTimed(run);
+        return sampleSteady(run, onceTimed);
     }
 };
 
-/// Milliseconds of verify rounds run before the first timing (clocks already active from drafter warmup).
-const warm_ms = 250;
+/// Adaptive steady-state sampler: takes 2..5 timed runs, stopping once two consecutive runs agree within 1.5%,
+/// or taking the median of 5 runs if noisy. Rejects both transient KFD stalls and cold/210W PPT boost spikes.
+pub const steady_tol: f64 = 0.015;
+pub const max_steady_reps: usize = 5;
+
+pub fn sampleSteady(ctx: anytype, comptime runOnce: fn (@TypeOf(ctx)) anyerror!f64) !f64 {
+    var samples: [max_steady_reps]f64 = undefined;
+    for (0..max_steady_reps) |i| {
+        samples[i] = try runOnce(ctx);
+        if (i >= 1) {
+            const a = samples[i - 1];
+            const b = samples[i];
+            const lo = @min(a, b);
+            if (lo > 0 and @abs(b - a) <= steady_tol * lo) {
+                return 0.5 * (a + b);
+            }
+        }
+    }
+    std.mem.sort(f64, &samples, {}, std.sort.asc(f64));
+    return samples[max_steady_reps / 2];
+}
+
+/// Backward-min monotonicity clamp: if a wider row count finished faster than a narrower one, clamp the inflated
+/// narrower entry down rather than propagating an upward stall across wider anchors.
+pub fn sanitizeMonotonic(costs: []serve.costs.Cost) void {
+    if (costs.len < 2) return;
+    var i = costs.len - 1;
+    while (i > 0) : (i -= 1) {
+        if (costs[i - 1].ms > costs[i].ms) costs[i - 1].ms = costs[i].ms;
+    }
+}
+
+fn sanitizeSliceMonotonic(vals: []f64) void {
+    if (vals.len < 2) return;
+    var i = vals.len - 1;
+    while (i > 0) : (i -= 1) {
+        if (vals[i - 1] > vals[i]) vals[i - 1] = vals[i];
+    }
+}
+
+/// True when a lone verify window anchor (<=16 rows, memory-bandwidth bound) inverted or spiked implausibly.
+pub fn windowAnchorSuspicious(anchor_ms: []const f64, i: usize) bool {
+    if (i == 0 or i >= anchor_ms.len) return false;
+    const prev = anchor_ms[i - 1];
+    const cur = anchor_ms[i];
+    if (prev <= 0 or cur <= 0) return true;
+    return cur < prev * 0.995 or cur > prev * 1.15;
+}
+
+/// True when a shared verify anchor inverted against a wider anchor or spiked super-linearly above its predecessor.
+pub fn sharedAnchorSuspicious(shared: []const serve.costs.Cost, i: usize, base_w1_ms: f64) bool {
+    if (i >= shared.len) return false;
+    const cur = shared[i];
+    if (cur.ms <= 0) return true;
+    if (i + 1 < shared.len and cur.ms > shared[i + 1].ms * 1.005) return true;
+    if (i == 0) return base_w1_ms > 0 and cur.ms > base_w1_ms * 1.15;
+    const prev = shared[i - 1];
+    if (prev.ms <= 0) return true;
+    const width_ratio = @as(f64, @floatFromInt(cur.width)) / @as(f64, @floatFromInt(@max(prev.width, 1)));
+    const max_step = @max(1.30, width_ratio * 1.25);
+    return cur.ms > prev.ms * max_step;
+}
+
+/// Minimum and maximum clock-ramp warmup duration (ms) before timing the first verify anchor.
+const min_warm_ms = 300;
+const max_warm_ms = 1000;
+const warm_tol: f64 = 0.02;
 /// Shared-round totals timed across up to `streams` lanes, including 64-row WMMA tile-step edges through 256 rows.
 const shared_anchors = [_]u32{ 2, 4, 8, 12, 16, 24, 32, 48, 64, 65, 96, 97, 128, 129, 192, 193, 256 };
 /// Anchors timed directly during startup calibration; intermediate flat-tile widths interpolate linearly.
 const measure_window_anchors = [_]usize{ 1, 4, 8, 16 };
 const measure_shared_anchors = [_]u32{ 2, 16, 32, 64, 65, 96, 97, 128, 129, 192, 193, 256 };
+
+fn splitSharedWidths(lanes_n: usize, total: u32, widths: *[serve.draft.max_streams]usize) usize {
+    const n = @min(lanes_n, total);
+    for (widths[0..n], 0..) |*w, i| w.* = total / n + @intFromBool(i < total % n);
+    return n;
+}
 
 /// Time lone verify windows to `widest` and shared anchor totals up to `eng.round_rows` over `streams` lanes.
 pub fn measureShared(r: anytype, widest: usize, streams: usize, out: *serve.costs.Costs) !void {
@@ -246,29 +330,15 @@ pub fn measureShared(r: anytype, widest: usize, streams: usize, out: *serve.cost
     if (lanes_n == 0) return;
     for (shared_anchors) |total| {
         if (total > eng.round_rows or total > lanes_n * widest) break;
-        const n = @min(lanes_n, total);
         var widths: [serve.draft.max_streams]usize = undefined;
-        for (widths[0..n], 0..) |*w, i| w.* = total / n + @intFromBool(i < total % n);
+        const n = splitSharedWidths(lanes_n, total, &widths);
         out.shared[out.shareds] = .{ .width = total, .ms = try r.time(widths[0..n]) };
         out.shareds += 1;
     }
 }
 
-/// Lone verify windows to `widest` rows and shared rounds over the engine's slots, timed into `out`.
-pub fn measure(e: *eng.Engine, widest: usize, out: *serve.costs.Costs) !void {
-    const slots = @min(e.streams(), serve.draft.max_streams);
-    var opened: usize = 0;
-    defer for (0..opened) |i| e.kv.close(i);
-    while (opened < slots) : (opened += 1) try e.kv.open(opened, eng.round_rows);
-    e.calibrating = true;
-    defer e.calibrating = false;
-    var r: Rig = .{ .e = e };
-    // Ramp card clocks to steady state on widest-row rounds before the first timed anchor.
-    const warm_start = std.Io.Clock.awake.now(e.io).toNanoseconds();
-    while (std.Io.Clock.awake.now(e.io).toNanoseconds() - warm_start < warm_ms * std.time.ns_per_ms) {
-        _ = try r.time(&.{widest});
-    }
-    // Measure lone window anchors and linearly interpolate within each 4-row tile regime.
+/// Anchor-based calibration with self-healing spike re-measurement and guaranteed monotonicity.
+pub fn measureAnchors(r: anytype, widest: usize, streams: usize, out: *serve.costs.Costs) !void {
     const lim = @min(widest, out.window.len);
     out.windows = lim;
     var anchor_w: [measure_window_anchors.len + 1]usize = undefined;
@@ -285,6 +355,17 @@ pub fn measure(e: *eng.Engine, widest: usize, out: *serve.costs.Costs) !void {
         anchor_ms[na] = try r.time(&.{lim});
         na += 1;
     }
+    var win_bad = false;
+    for (0..na) |ai| {
+        if (windowAnchorSuspicious(anchor_ms[0..na], ai)) {
+            win_bad = true;
+            break;
+        }
+    }
+    if (win_bad) {
+        for (0..na) |ai| anchor_ms[ai] = try r.time(&.{anchor_w[ai]});
+    }
+    sanitizeSliceMonotonic(anchor_ms[0..na]);
     for (0..lim) |idx| {
         const w = idx + 1;
         var ms_val: f64 = anchor_ms[na - 1];
@@ -303,17 +384,58 @@ pub fn measure(e: *eng.Engine, widest: usize, out: *serve.costs.Costs) !void {
     }
     serve.costs.poolWindowRows(out.window[0..out.windows]);
     out.shareds = 0;
-    const lanes_n = @min(slots, serve.draft.max_streams);
+    const lanes_n = @min(streams, serve.draft.max_streams);
     if (lanes_n > 0) {
         for (measure_shared_anchors) |total| {
             if (total > eng.round_rows or total > lanes_n * widest) break;
-            const n = @min(lanes_n, total);
             var widths: [serve.draft.max_streams]usize = undefined;
-            for (widths[0..n], 0..) |*w, i| w.* = total / n + @intFromBool(i < total % n);
+            const n = splitSharedWidths(lanes_n, total, &widths);
             out.shared[out.shareds] = .{ .width = total, .ms = try r.time(widths[0..n]) };
             out.shareds += 1;
         }
+        const base_w1 = if (na > 0) anchor_ms[0] else 0;
+        for (0..2) |_| {
+            var any_bad = false;
+            for (0..out.shareds) |si| {
+                if (!sharedAnchorSuspicious(out.shared[0..out.shareds], si, base_w1)) continue;
+                any_bad = true;
+                var widths: [serve.draft.max_streams]usize = undefined;
+                const n = splitSharedWidths(lanes_n, out.shared[si].width, &widths);
+                out.shared[si].ms = try r.time(widths[0..n]);
+            }
+            if (!any_bad) break;
+        }
+        sanitizeMonotonic(out.shared[0..out.shareds]);
     }
+}
+
+/// Lone verify windows to `widest` rows and shared rounds over the engine's slots, timed into `out`.
+pub fn measure(e: *eng.Engine, widest: usize, out: *serve.costs.Costs) !void {
+    const slots = @min(e.streams(), serve.draft.max_streams);
+    var opened: usize = 0;
+    defer for (0..opened) |i| e.kv.close(i);
+    while (opened < slots) : (opened += 1) try e.kv.open(opened, eng.round_rows);
+    e.calibrating = true;
+    defer e.calibrating = false;
+    var r = try Rig.init(e);
+    defer r.deinit();
+    // Ramp card clocks to steady state on widest-row rounds until min_warm_ms has elapsed AND consecutive runs converge.
+    const warm_seg = [_]eng.Segment{.{ .slot = 0, .tokens = r.tokens[0..widest], .p0 = 0 }};
+    const warm_run: Rig.Run = .{ .r = &r, .segments = &warm_seg, .rows = widest };
+    const warm_start = std.Io.Clock.awake.now(e.io).toNanoseconds();
+    var prev_warm_ms: f64 = 0;
+    var warm_iters: usize = 0;
+    while (true) : (warm_iters += 1) {
+        const dt = try Rig.onceTimed(warm_run);
+        const elapsed_ns = std.Io.Clock.awake.now(e.io).toNanoseconds() - warm_start;
+        if (elapsed_ns >= max_warm_ms * std.time.ns_per_ms) break;
+        if (warm_iters >= 2 and elapsed_ns >= min_warm_ms * std.time.ns_per_ms) {
+            const lo = @min(prev_warm_ms, dt);
+            if (lo > 0 and @abs(dt - prev_warm_ms) <= warm_tol * lo) break;
+        }
+        prev_warm_ms = dt;
+    }
+    try measureAnchors(&r, widest, slots, out);
 }
 
 /// The timed costs as the lane core reads them: lone windows guard plain decode, shared rounds price shared drafts.
@@ -382,5 +504,111 @@ test "muse_glimmer hip draft: a long prompt's absorb asks only the drafter's rea
         const f = try t.features(0, &.{ 1, 13 }, from, reach, len);
         try std.testing.expectEqual(from, f.offset);
         try std.testing.expectEqual(reach, f.rows);
+    }
+}
+
+test "muse_glimmer hip draft: sampleSteady converges on clean pairs, 210W PPT settle, preemption spikes, and noisy medians" {
+    const Seq = struct {
+        vals: []const f64,
+        idx: *usize,
+        fn run(s: @This()) anyerror!f64 {
+            const v = s.vals[s.idx.*];
+            s.idx.* += 1;
+            return v;
+        }
+    };
+    // Clean pair stops after 2 calls.
+    {
+        var idx: usize = 0;
+        const got = try sampleSteady(Seq{ .vals = &.{ 25.5, 25.6, 99.0 }, .idx = &idx }, Seq.run);
+        try std.testing.expectEqual(@as(usize, 2), idx);
+        try std.testing.expectApproxEqAbs(@as(f64, 25.55), got, 1e-9);
+    }
+    // 210W PPT boost on rep 0 then steady settle on reps 1..2.
+    {
+        var idx: usize = 0;
+        const got = try sampleSteady(Seq{ .vals = &.{ 84.0, 87.3, 87.5 }, .idx = &idx }, Seq.run);
+        try std.testing.expectEqual(@as(usize, 3), idx);
+        try std.testing.expectApproxEqAbs(@as(f64, 87.4), got, 1e-9);
+    }
+    // Preemption spike on rep 0 rejected cleanly.
+    {
+        var idx: usize = 0;
+        const got = try sampleSteady(Seq{ .vals = &.{ 314.0, 54.1, 54.2 }, .idx = &idx }, Seq.run);
+        try std.testing.expectEqual(@as(usize, 3), idx);
+        try std.testing.expectApproxEqAbs(@as(f64, 54.15), got, 1e-9);
+    }
+    // Noisy 5 reps falls back to median.
+    {
+        var idx: usize = 0;
+        const got = try sampleSteady(Seq{ .vals = &.{ 60.0, 34.0, 48.0, 35.0, 42.0 }, .idx = &idx }, Seq.run);
+        try std.testing.expectEqual(@as(usize, 5), idx);
+        try std.testing.expectApproxEqAbs(@as(f64, 42.0), got, 1e-9);
+    }
+}
+
+test "muse_glimmer hip draft: measureAnchors re-measures spiked anchors and guarantees monotonic costs" {
+    const FaultyRig = struct {
+        calls: [257]usize = @splat(0),
+        spike_w16: bool = false,
+        spike_s64: bool = false,
+        spike_s192: bool = false,
+        persistent_s64: bool = false,
+
+        fn trueCost(rows: usize) f64 {
+            return switch (rows) {
+                1 => 25.5,
+                2 => 25.6,
+                4 => 25.7,
+                8 => 25.9,
+                16 => 26.3,
+                32 => 27.4,
+                64 => 30.0,
+                65 => 30.8,
+                96 => 34.2,
+                97 => 34.8,
+                128 => 39.7,
+                129 => 40.5,
+                192 => 54.0,
+                193 => 55.2,
+                256 => 67.5,
+                else => 25.5 + @as(f64, @floatFromInt(rows)) * 0.16,
+            };
+        }
+
+        pub fn time(self: *@This(), widths: []const usize) !f64 {
+            var rows: usize = 0;
+            for (widths) |w| rows += w;
+            const call = self.calls[rows];
+            self.calls[rows] += 1;
+            const base = trueCost(rows);
+            if (self.spike_w16 and rows == 16 and widths.len == 1 and call == 0) return 41.49;
+            if (self.spike_s64 and rows == 64 and call == 0) return 60.40;
+            if (self.spike_s192 and rows == 192 and call == 0) return 314.08;
+            if (self.persistent_s64 and rows == 64) return 60.40;
+            return base;
+        }
+    };
+    // Reproduces 300W #2 (w16 spike), 210W #4 (s64 spike), and 300W #3 (s192 6x spike): all self-heal on re-measure.
+    {
+        var rig: FaultyRig = .{ .spike_w16 = true, .spike_s64 = true, .spike_s192 = true };
+        var out: serve.costs.Costs = .{};
+        try measureAnchors(&rig, 16, 16, &out);
+        try std.testing.expectApproxEqAbs(@as(f64, 26.3), out.window[15].ms, 1e-6);
+        for (out.shared[0..out.shareds]) |sc| {
+            if (sc.width == 64) try std.testing.expectApproxEqAbs(@as(f64, 30.0), sc.ms, 1e-6);
+            if (sc.width == 192) try std.testing.expectApproxEqAbs(@as(f64, 54.0), sc.ms, 1e-6);
+        }
+        for (1..out.shareds) |i| try std.testing.expect(out.shared[i - 1].ms <= out.shared[i].ms);
+    }
+    // Even if a stall persists across retries, backward-min monotonicity prevents inversions (s64 <= s65).
+    {
+        var rig: FaultyRig = .{ .persistent_s64 = true };
+        var out: serve.costs.Costs = .{};
+        try measureAnchors(&rig, 16, 16, &out);
+        for (1..out.shareds) |i| try std.testing.expect(out.shared[i - 1].ms <= out.shared[i].ms);
+        for (out.shared[0..out.shareds]) |sc| {
+            if (sc.width == 64) try std.testing.expectApproxEqAbs(@as(f64, 30.8), sc.ms, 1e-6);
+        }
     }
 }

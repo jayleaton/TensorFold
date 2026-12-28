@@ -174,14 +174,35 @@ fn checkNoE4m3Nan(bytes: []const u8) !void {
     }
 }
 
-/// Streams `sp` from disk into `dev_dst` using the two pinned host buffers in chunks with multi-threaded pread.
+const StageBuf = struct {
+    bytes: []u8,
+    pinned: ?hip.HostBuffer = null,
+    heap: ?[]align(64) u8 = null,
+
+    fn alloc(gpa: std.mem.Allocator, r: *const hip.Runtime, n: usize) !StageBuf {
+        if (hip.HostBuffer.alloc(r, n)) |hb| {
+            return .{ .bytes = hb.bytes, .pinned = hb };
+        } else |_| {
+            const mem = try gpa.alignedAlloc(u8, .@"64", n);
+            return .{ .bytes = mem, .heap = mem };
+        }
+    }
+
+    fn free(self: *StageBuf, gpa: std.mem.Allocator) void {
+        if (self.pinned) |*hb| hb.free();
+        if (self.heap) |mem| gpa.free(mem);
+        self.* = undefined;
+    }
+};
+
+/// Streams `sp` from disk into `dev_dst` using the two host staging buffers in chunks with multi-threaded pread.
 fn streamSpanToDevice(
     r: *const hip.Runtime,
     stream: hip.Stream,
     ck: *const Checkpoint,
     sp: Span,
     dev_dst: u64,
-    hosts: *[2]hip.HostBuffer,
+    hosts: *[2]StageBuf,
     done: *[2]hip.Event,
     busy: *[2]bool,
     check_e4m3_nan: bool,
@@ -346,15 +367,18 @@ pub fn load(
     }
 
     const layout = LayerSlotLayout.compute();
-    var hosts: [2]hip.HostBuffer = undefined;
-    hosts[0] = try hip.HostBuffer.alloc(r, layout.total_bytes);
-    errdefer hosts[0].free();
-    hosts[1] = try hip.HostBuffer.alloc(r, layout.total_bytes);
-    errdefer hosts[1].free();
+    var hosts: [2]StageBuf = undefined;
+    hosts[0] = try StageBuf.alloc(gpa, r, layout.total_bytes);
+    errdefer hosts[0].free(gpa);
+    hosts[1] = try StageBuf.alloc(gpa, r, layout.total_bytes);
+    errdefer hosts[1].free(gpa);
+    if (hosts[0].pinned == null or hosts[1].pinned == null) {
+        std.log.info("muse_glimmer hip: pinned staging unavailable, falling back to pageable host buffer ({d} MiB)", .{layout.total_bytes >> 20});
+    }
     defer {
         stream.synchronize() catch {};
-        hosts[1].free();
-        hosts[0].free();
+        hosts[1].free(gpa);
+        hosts[0].free(gpa);
     }
     var done: [2]hip.Event = undefined;
     done[0] = try hip.Event.init(r, false);

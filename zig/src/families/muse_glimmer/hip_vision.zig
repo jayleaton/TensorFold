@@ -87,43 +87,79 @@ pub const Weights = struct {
         return b.base();
     }
 
+    const StageBuf = struct {
+        bytes: []u8,
+        pinned: ?hip.HostBuffer = null,
+        heap: ?[]align(64) u8 = null,
+
+        fn alloc(gpa: Allocator, r: *const hip.Runtime, n: usize) !StageBuf {
+            if (hip.HostBuffer.alloc(r, n)) |hb| {
+                return .{ .bytes = hb.bytes, .pinned = hb };
+            } else |_| {
+                const mem = try gpa.alignedAlloc(u8, .@"64", n);
+                return .{ .bytes = mem, .heap = mem };
+            }
+        }
+
+        fn free(self: *StageBuf, gpa: Allocator) void {
+            if (self.pinned) |*hb| hb.free();
+            if (self.heap) |mem| gpa.free(mem);
+            self.* = undefined;
+        }
+    };
+
     const Stage = struct {
+        gpa: Allocator,
         r: *const hip.Runtime,
         s: hip.Stream,
         ck: *core.Checkpoint,
-        hosts: [2]hip.HostBuffer,
+        hosts: [2]StageBuf,
         done: [2]hip.Event,
         busy: [2]bool = .{ false, false },
+        off: [2]usize = .{ 0, 0 },
         slot: usize = 0,
 
-        fn init(r: *const hip.Runtime, s: hip.Stream, ck: *core.Checkpoint, cap: usize) !Stage {
-            var h0 = try hip.HostBuffer.alloc(r, cap);
-            errdefer h0.free();
-            var h1 = try hip.HostBuffer.alloc(r, cap);
-            errdefer h1.free();
+        fn init(gpa: Allocator, r: *const hip.Runtime, s: hip.Stream, ck: *core.Checkpoint, cap: usize) !Stage {
+            const aligned_cap = std.mem.alignForward(usize, cap, 256);
+            var h0 = try StageBuf.alloc(gpa, r, aligned_cap);
+            errdefer h0.free(gpa);
+            var h1 = try StageBuf.alloc(gpa, r, aligned_cap);
+            errdefer h1.free(gpa);
             var e0 = try hip.Event.init(r, false);
             errdefer e0.deinit();
             var e1 = try hip.Event.init(r, false);
             errdefer e1.deinit();
-            return .{ .r = r, .s = s, .ck = ck, .hosts = .{ h0, h1 }, .done = .{ e0, e1 } };
+            return .{ .gpa = gpa, .r = r, .s = s, .ck = ck, .hosts = .{ h0, h1 }, .done = .{ e0, e1 } };
         }
 
         fn deinit(st: *Stage) void {
             st.s.synchronize() catch {};
             st.done[1].deinit();
             st.done[0].deinit();
-            st.hosts[1].free();
-            st.hosts[0].free();
+            st.hosts[1].free(st.gpa);
+            st.hosts[0].free(st.gpa);
         }
 
-        fn takeSlot(st: *Stage) !usize {
-            const idx = st.slot;
-            st.slot ^= 1;
-            if (st.busy[idx]) {
-                try st.done[idx].synchronize();
-                st.busy[idx] = false;
+        /// Reserves a contiguous pinned staging slice of `n` bytes, packing small tensors into the active slot
+        /// so only full-slot flips record and wait on a stream event.
+        fn reserve(st: *Stage, n: usize) ![]u8 {
+            const need = std.mem.alignForward(usize, n, 256);
+            const cap = st.hosts[0].bytes.len;
+            if (st.off[st.slot] + need > cap) {
+                if (st.off[st.slot] > 0) {
+                    try st.done[st.slot].record(st.s);
+                    st.busy[st.slot] = true;
+                    st.off[st.slot] = 0;
+                }
+                st.slot ^= 1;
+                if (st.busy[st.slot]) {
+                    try st.done[st.slot].synchronize();
+                    st.busy[st.slot] = false;
+                }
             }
-            return idx;
+            const at = st.off[st.slot];
+            st.off[st.slot] = at + need;
+            return st.hosts[st.slot].bytes[at..][0..n];
         }
 
         fn uploadSpan(st: *Stage, w: *Weights, sp: core.Checkpoint.Span) !u64 {
@@ -137,11 +173,9 @@ pub const Weights = struct {
             var off: usize = 0;
             while (off < sp.len) {
                 const n = @min(cap, sp.len - off);
-                const idx = try st.takeSlot();
-                try st.ck.readParallel(&.{.{ .file_idx = sp.file_idx, .offset = sp.offset + off, .dest = st.hosts[idx].bytes[0..n] }}, 8);
-                try hip.runtime.check(st.r.api.hipMemcpyHtoDAsync(@ptrFromInt(dst + off), st.hosts[idx].bytes.ptr, n, st.s.handle));
-                try st.done[idx].record(st.s);
-                st.busy[idx] = true;
+                const buf = try st.reserve(n);
+                try st.ck.readParallel(&.{.{ .file_idx = sp.file_idx, .offset = sp.offset + off, .dest = buf }}, 8);
+                try hip.runtime.check(st.r.api.hipMemcpyHtoDAsync(@ptrFromInt(dst + off), buf.ptr, n, st.s.handle));
                 off += n;
             }
         }
@@ -151,17 +185,15 @@ pub const Weights = struct {
             for (spans) |sp| total += sp.len;
             const dst = try w.alloc(st.r, total);
             if (total <= st.hosts[0].bytes.len) {
-                const idx = try st.takeSlot();
+                const buf = try st.reserve(total);
                 var jobs: [8]core.Checkpoint.ReadJob = undefined;
                 var off: usize = 0;
                 for (spans, 0..) |sp, j| {
-                    jobs[j] = .{ .file_idx = sp.file_idx, .offset = sp.offset, .dest = st.hosts[idx].bytes[off..][0..sp.len] };
+                    jobs[j] = .{ .file_idx = sp.file_idx, .offset = sp.offset, .dest = buf[off..][0..sp.len] };
                     off += sp.len;
                 }
                 try st.ck.readParallel(jobs[0..spans.len], 8);
-                try hip.runtime.check(st.r.api.hipMemcpyHtoDAsync(@ptrFromInt(dst), st.hosts[idx].bytes.ptr, total, st.s.handle));
-                try st.done[idx].record(st.s);
-                st.busy[idx] = true;
+                try hip.runtime.check(st.r.api.hipMemcpyHtoDAsync(@ptrFromInt(dst), buf.ptr, total, st.s.handle));
                 return dst;
             }
             var off: usize = 0;
@@ -190,7 +222,7 @@ pub const Weights = struct {
         const P: usize = c.projector_hidden_size;
         if (c.out_hidden_size != 4 * D or D > Kernels.norm_most or c.headDim() != Kernels.head_dim) return error.UnsupportedVisionConfig;
         const stage_cap = @max(@max(3 * D * D * 2, F * D * 2), @max(P * c.out_hidden_size * 2, @as(usize, c.text_hidden_size) * P * 2));
-        var st = try Stage.init(r, s, &ck, stage_cap);
+        var st = try Stage.init(gpa, r, s, &ck, stage_cap);
         defer st.deinit();
         var nb: [256]u8 = undefined;
         w.patch_w = try st.uploadSpan(&w, try ck.expectSpan("model.vision_tower.patch_embedder.patch_embedding.weight", .bf16, &.{ D, c.patchInputDim() }));
