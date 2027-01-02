@@ -274,10 +274,11 @@ pub const Fx = struct {
         var streams = try hip.DeviceBuffer.alloc(&e.driver, cache.max_window * m.dims.wide() * m.act.size());
         errdefer streams.free();
         const lane = try f.gpa.create(Lane);
+        errdefer f.gpa.destroy(lane);
         lane.* = .{ .caches = caches, .head = head, .streams = streams, .fill = .{ .at = 0 }, .id = f.next_id };
         f.next_id += 1;
+        if (f.link) |l| try (if (f.e.stopped) error.GroupStopped else worker.beginPeer(l, lane.id, slot));
         gop.value_ptr.* = lane;
-        if (f.link != null) try f.send(&.{ @backingInt(worker.Op.begin), lane.id, slot });
         const fill = &lane.fill.?;
         fill.count = @min(s.reuse.marks.len, fill.stops.len);
         for (s.reuse.marks[0..fill.count], 0..) |mk, i| fill.stops[i] = mk;
