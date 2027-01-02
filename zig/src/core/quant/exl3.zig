@@ -15,6 +15,8 @@ pub const Matrix = struct {
     mul24: bool = false,
     /// True when trellis words are packed as [N/128, K/16, 8_tiles, 4*halves] u32 bursts.
     packed_nb: bool = false,
+    /// Unsharded K-wave count (4 or 8) for row-sharded TP parity, or 0 for default waves(k, n).
+    waves: u8 = 0,
 };
 
 /// The bits of a stored trellis from its tile's last dimension (16 a bit), null for a half-bit or odd width.

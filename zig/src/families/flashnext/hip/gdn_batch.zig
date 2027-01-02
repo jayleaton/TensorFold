@@ -90,7 +90,7 @@ pub fn linearConvPlan1(
             .norm_eps = d.eps,
             .sigmoid_gate = @intFromBool(d.gate == .sigmoid),
         }, segs.len);
-        return o.project(out, l.out, rows, l.out.partial);
+        return forward.projectOut(o, m, out, l.out, rows);
     }
     const y = try o.arena.of(f32, rows * vw);
     try pops.gdnConvSingle(o, .{
@@ -117,7 +117,7 @@ pub fn linearConvPlan1(
         .x_k = @intCast(d.hidden),
     }, segs.len);
     try o.gnormOut(y, l.norm, qz[1], out, rows * d.value_heads, d.value_dim, d.eps, d.gate);
-    return o.project(out, l.out, rows, l.out.partial);
+    return forward.projectOut(o, m, out, l.out, rows);
 }
 
 /// Dispatches fused single-token GDN or deferred anchor verify with fused a/b; returns null for legacy paths.

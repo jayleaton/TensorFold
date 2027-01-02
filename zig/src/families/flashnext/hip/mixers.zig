@@ -288,7 +288,7 @@ fn recur(
     }
     const out = try take(o, m.act, rows * vw);
     try o.gnormOut(y, l.norm, z, out, rows * d.value_heads, d.value_dim, d.eps, d.gate);
-    return o.project(out, l.out, rows, l.out.partial);
+    return forward.projectOut(o, m, out, l.out, rows);
 }
 
 /// Rows of a prompt's attention a slice: the indexer's scores and the attention's parts stay bounded.
@@ -488,7 +488,7 @@ pub fn sparse(
     }
     const gated = try take(o, m.act, rows * d.heads * hd);
     try o.attnGate(att, qg, gated, rows, d.heads, hd, true);
-    return o.project(gated, s.o, rows, s.o.partial);
+    return forward.projectOut(o, m, gated, s.o, rows);
 }
 
 /// One stream's `rows` rows from `pos` in slices; `graphed`: every row scored and selected over `staged.bound` blocks.

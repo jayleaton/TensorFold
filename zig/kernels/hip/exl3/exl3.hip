@@ -434,3 +434,4 @@ TF_EXL3_LINEAR_LIST(16, 8)
 #undef TF_EXL3_LINEAR_LIST
 
 #include "exl3_grouped.hpp"
+#include "exl3_partial.hpp"

@@ -99,6 +99,15 @@ pub fn hcPre(o: Ops, m: *const model.Model, hc: model.Hc, x: Tensor, rows: usize
     return mixed;
 }
 
+/// Projects a mixer output: K-sharded EXL3 gathers wave partials and finishes once; others use `o.project`.
+pub fn projectOut(o: Ops, m: *const model.Model, x: Tensor, proj: model.Projection, rows: usize) !Tensor {
+    if (proj.partial) if (proj.exl3) |h| {
+        const tp = m.tp orelse return error.BadShape;
+        return hip.ops.exl3.projectTp(o, tp, x, proj, h, rows, false);
+    };
+    return o.project(x, proj, rows, proj.partial);
+}
+
 /// A block's output into the streams, then their norm: a tp rank's fp32 share is gathered and summed in the kernel.
 pub fn hcBranch(o: Ops, m: *const model.Model, h: Tensor, branch: Tensor, inject: Tensor, x: Tensor, scale: u64, rows: usize) !void {
     if (branch.kind != .f32) return hcNorm(o, m, h, branch, inject, x, scale, rows);
@@ -546,7 +555,10 @@ pub fn run(ops: Ops, m: *const model.Model, host: *Host, segs: []const Seg, wind
         };
         try hcBranch(o, m, h, branch, inject, x, layer.mhc.scale, rows);
         const mixed2 = try hcPre(o, m, layer.mhc, x, rows, inject);
-        const y = try hip.moe.run(o, m.act, layer.moe, mixed2, rows, !window);
+        const y = if (m.tp) |tp| if (layer.moe.experts.exl3) |stacks|
+            try hip.moe_exl3.runTp(o, tp, m.act, layer.moe, stacks, mixed2, rows)
+        else
+            try hip.moe.run(o, m.act, layer.moe, mixed2, rows, !window) else try hip.moe.run(o, m.act, layer.moe, mixed2, rows, !window);
         const next = if (i + 1 < m.layers.len) m.layers[i + 1].ahc.scale else m.mix.scale;
         try hcBranch(o, m, h, y, inject, x, next, rows);
     }

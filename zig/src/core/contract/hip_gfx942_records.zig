@@ -179,6 +179,29 @@ const exl3_grouped_rows = [_]Row{
     .{ .symbol = "tf_exl3_plain_rows", .usage = .{ .vgprs = 28, .sgprs = 49, .lds = 0, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
 };
 
+// K-sharded EXL3 wave-partial linear and finish_waves kernels on gfx942 (measured wave64, 0 spills).
+const exl3_partial_rows = [_]Row{
+    .{ .symbol = "tf_exl3_linear_partial_k4_w1", .usage = .{ .vgprs = 294, .sgprs = 43, .lds = 1024, .private = 0, .wave = 64, .bound = 32 }, .agprs = 38 },
+    .{ .symbol = "tf_exl3_linear_partial_k4_w2", .usage = .{ .vgprs = 304, .sgprs = 44, .lds = 2048, .private = 0, .wave = 64, .bound = 64 }, .agprs = 48 },
+    .{ .symbol = "tf_exl3_linear_partial_k4_w4", .usage = .{ .vgprs = 304, .sgprs = 44, .lds = 4096, .private = 0, .wave = 64, .bound = 128 }, .agprs = 48 },
+    .{ .symbol = "tf_exl3_linear_partial_k6_w1", .usage = .{ .vgprs = 298, .sgprs = 43, .lds = 1280, .private = 0, .wave = 64, .bound = 32 }, .agprs = 42 },
+    .{ .symbol = "tf_exl3_linear_partial_k6_w2", .usage = .{ .vgprs = 306, .sgprs = 44, .lds = 2560, .private = 0, .wave = 64, .bound = 64 }, .agprs = 50 },
+    .{ .symbol = "tf_exl3_linear_partial_k6_w4", .usage = .{ .vgprs = 306, .sgprs = 44, .lds = 5120, .private = 0, .wave = 64, .bound = 128 }, .agprs = 50 },
+    .{ .symbol = "tf_exl3_linear_partial_k8_w1", .usage = .{ .vgprs = 298, .sgprs = 43, .lds = 1536, .private = 0, .wave = 64, .bound = 32 }, .agprs = 42 },
+    .{ .symbol = "tf_exl3_linear_partial_k8_w2", .usage = .{ .vgprs = 306, .sgprs = 44, .lds = 3072, .private = 0, .wave = 64, .bound = 64 }, .agprs = 50 },
+    .{ .symbol = "tf_exl3_linear_partial_k8_w4", .usage = .{ .vgprs = 306, .sgprs = 44, .lds = 6144, .private = 0, .wave = 64, .bound = 128 }, .agprs = 50 },
+    .{ .symbol = "tf_exl3_linear_partial_k10_w1", .usage = .{ .vgprs = 302, .sgprs = 43, .lds = 1792, .private = 0, .wave = 64, .bound = 32 }, .agprs = 46 },
+    .{ .symbol = "tf_exl3_linear_partial_k10_w2", .usage = .{ .vgprs = 310, .sgprs = 44, .lds = 3584, .private = 0, .wave = 64, .bound = 64 }, .agprs = 54 },
+    .{ .symbol = "tf_exl3_linear_partial_k10_w4", .usage = .{ .vgprs = 310, .sgprs = 44, .lds = 7168, .private = 0, .wave = 64, .bound = 128 }, .agprs = 54 },
+    .{ .symbol = "tf_exl3_linear_partial_k12_w1", .usage = .{ .vgprs = 302, .sgprs = 43, .lds = 2048, .private = 0, .wave = 64, .bound = 32 }, .agprs = 46 },
+    .{ .symbol = "tf_exl3_linear_partial_k12_w2", .usage = .{ .vgprs = 312, .sgprs = 44, .lds = 4096, .private = 0, .wave = 64, .bound = 64 }, .agprs = 56 },
+    .{ .symbol = "tf_exl3_linear_partial_k12_w4", .usage = .{ .vgprs = 312, .sgprs = 44, .lds = 8192, .private = 0, .wave = 64, .bound = 128 }, .agprs = 56 },
+    .{ .symbol = "tf_exl3_linear_partial_k16_w1", .usage = .{ .vgprs = 306, .sgprs = 43, .lds = 2560, .private = 0, .wave = 64, .bound = 32 }, .agprs = 50 },
+    .{ .symbol = "tf_exl3_linear_partial_k16_w2", .usage = .{ .vgprs = 314, .sgprs = 44, .lds = 5120, .private = 0, .wave = 64, .bound = 64 }, .agprs = 58 },
+    .{ .symbol = "tf_exl3_linear_partial_k16_w4", .usage = .{ .vgprs = 314, .sgprs = 44, .lds = 10240, .private = 0, .wave = 64, .bound = 128 }, .agprs = 58 },
+    .{ .symbol = "tf_exl3_finish_waves", .usage = .{ .vgprs = 26, .sgprs = 40, .lds = 0, .private = 0, .wave = 64, .bound = 128 }, .agprs = 0 },
+};
+
 fn affineTrap(symbol: []const u8, bound: u32) Row {
     return .{
         .symbol = symbol,
@@ -197,6 +220,7 @@ pub fn find(symbol: []const u8) ?*const Row {
     for (&mg_text_rows) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
     for (&muse_glimmer_vision) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
     for (&exl3_grouped_rows) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
+    for (&exl3_partial_rows) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
     return null;
 }
 

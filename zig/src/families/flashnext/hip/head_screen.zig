@@ -11,9 +11,11 @@ const Tensor = hip.ops.Tensor;
 pub fn storedHead(h: hip.quant.exl3.Matrix, k: usize, n: usize) exl3.Trellis {
     if (h.packed_nb) {
         const sk: usize = 8 * 4 * @as(usize, h.halves);
-        return .{ .words = h.trellis, .halves = h.halves, .stride_k = sk, .stride_nb = (k / 16) * sk };
+        return .{ .words = h.trellis, .halves = h.halves, .stride_k = sk, .stride_nb = (k / 16) * sk, .waves = h.waves };
     }
-    return exl3.stored(h.trellis, h.halves, n);
+    var t = exl3.stored(h.trellis, h.halves, n);
+    t.waves = h.waves;
+    return t;
 }
 
 /// Initial top blocks rescored by exact EXL3 linear to tighten `best_val[r]` before Stage 2 pruning.

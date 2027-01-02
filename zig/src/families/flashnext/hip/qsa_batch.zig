@@ -365,11 +365,11 @@ pub fn trySparse(
     if (!receiving_main_qualified) return null;
     if (canBatch(o, m, d, segs, rows, staged)) {
         const gated = try runBatch(o, m, d, s, qg, keys, values, idx, rows, dev_pos, staged.?);
-        return try o.project(gated, s.o, rows, s.o.partial);
+        return try forward.projectOut(o, m, gated, s.o, rows);
     }
     if (canSingleFused(o, m, d, segs, rows, staged)) {
         const gated = try runSingleFused(o, m, d, s, segs[0], layer, qg, keys, values, idx, rows, dev_pos, staged.?);
-        return try o.project(gated, s.o, rows, s.o.partial);
+        return try forward.projectOut(o, m, gated, s.o, rows);
     }
     return null;
 }
@@ -521,5 +521,5 @@ pub fn trySparseExact(
 ) !?Tensor {
     if (!canBatchExact(o, m, d, segs, rows, staged)) return null;
     const gated = try runBatchExact(o, m, d, s, qg, keys, values, idx, rows, dev_pos, staged.?);
-    return try o.project(gated, s.o, rows, s.o.partial);
+    return try forward.projectOut(o, m, gated, s.o, rows);
 }

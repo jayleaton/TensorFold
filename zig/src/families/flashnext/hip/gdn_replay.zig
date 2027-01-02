@@ -448,7 +448,7 @@ pub fn linear(
     }
     const out = try take(o, m.act, rows * vw);
     try o.gnormOut(y, l.norm, z, out, rows * d.value_heads, d.value_dim, d.eps, d.gate);
-    return o.project(out, l.out, rows, l.out.partial);
+    return forward.projectOut(o, m, out, l.out, rows);
 }
 
 test "the words keep every slot's arrays and put the pointers on even words" {

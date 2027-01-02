@@ -188,7 +188,7 @@ pub fn linear(
     }
     const out = try take(o, m.act, rows * vw);
     try o.gnormOut(y, l.norm, z, out, rows * d.value_heads, d.value_dim, d.eps, d.gate);
-    return o.project(out, l.out, rows, l.out.partial);
+    return forward.projectOut(o, m, out, l.out, rows);
 }
 
 /// Tree sparse attention: depth RoPE, distinct KV/raw write slots, per-row new-block pooling, ancestor key remap.
@@ -339,7 +339,7 @@ pub fn sparse(
     }
     const gated = try take(o, m.act, rows * d.heads * hd);
     try o.attnGate(att, qg, gated, rows, d.heads, hd, true);
-    return o.project(gated, s.o, rows, s.o.partial);
+    return forward.projectOut(o, m, gated, s.o, rows);
 }
 
 /// Keeps an arbitrary tree `path` of rows: compacts linear snapshots, sparse KV/raw, pooled blocks, and PLE tail.

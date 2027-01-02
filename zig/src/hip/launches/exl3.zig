@@ -14,6 +14,7 @@ fn invalid(what: []const u8) Error {
     return if (@import("builtin").is_test) error.Invalid else util.invalid(what);
 }
 pub const screen = @import("exl3_head_screen.zig");
+pub const partial = @import("exl3_partial.zig");
 
 /// The trellis widths with a linear (half-bits a weight, 2 to 8 bits), and the waves a block splits K over.
 pub const widths = [_]u32{ 4, 6, 8, 10, 12, 16 };
@@ -33,6 +34,8 @@ pub const Fns = struct {
     plain_rows: Function,
     /// Certified-lossless LM-head screen kernels (exl3/head_screen.hpp).
     screen: screen.Fns,
+    /// K-sharded wave-partial and cross-rank finishing kernels (exl3/exl3_partial.hpp).
+    partial: partial.Fns,
 
     pub fn load(m: Module) Error!Fns {
         var f: Fns = .{
@@ -47,6 +50,7 @@ pub const Fns = struct {
             .plain = try m.function("tf_exl3_plain"),
             .plain_rows = try m.function("tf_exl3_plain_rows"),
             .screen = try screen.Fns.load(m),
+            .partial = try partial.Fns.load(m),
         };
         inline for (widths, 0..) |k2, i| {
             inline for (wave_counts, 0..) |wk, j| {
@@ -78,6 +82,15 @@ pub fn waves(k: usize, n: usize) u32 {
     return if (n / 128 >= 64 and k / 16 / 8 >= 8) 8 else 4;
 }
 
+/// Resolves an optional explicit wave count (`0` -> `waves(k, n)`, else `4` or `8`).
+pub fn resolvedWaves(k: usize, n: usize, want: u8) Error!u32 {
+    return switch (want) {
+        0 => waves(k, n),
+        4, 8 => want,
+        else => invalid("exl3 waves"),
+    };
+}
+
 /// The linear's LDS for its waves' sums: 128 floats a wave and row, at most 8 rows.
 pub fn sharedBytes(wk: u32, rows: usize) u32 {
     return wk * @as(u32, @intCast(@min(rows, 8))) * 128 * 4;
@@ -96,7 +109,7 @@ pub fn rotIn(l: *const Launcher, x: u64, x_kind: c_int, suh: u64, xh: u64, rows:
 }
 
 /// A matrix's trellis words: `halves` a weight, tile (kt, nt) at kt stride_k + nt / 8 stride_nb + nt % 8 tile words.
-pub const Trellis = struct { words: u64, halves: u32, stride_k: u64, stride_nb: u64 };
+pub const Trellis = struct { words: u64, halves: u32, stride_k: u64, stride_nb: u64, waves: u8 = 0 };
 
 /// y [rows, n] (kind 0 fp32, 2 bf16) = (xh @ W) H / sqrt(128) * svh by 128-column blocks, W decoded from `t`.
 pub fn linear(
@@ -115,7 +128,7 @@ pub fn linear(
     if (!fits(rows, k, n) or (y_kind != 0 and y_kind != 2)) return invalid("exl3 linear");
     const most: u64 = std.math.maxInt(c_longlong);
     if (t.stride_k > most or t.stride_nb > most) return invalid("exl3 linear strides");
-    const wk = waves(k, n);
+    const wk = try resolvedWaves(k, n, t.waves);
     var a: Args = .{};
     try a.add(xh);
     try a.add(t.words);
@@ -150,7 +163,7 @@ pub fn linearList(
     if (blocks == 0 or !fits(rows, k, n) or (y_kind != 0 and y_kind != 2)) return invalid("exl3 linear list");
     const most: u64 = std.math.maxInt(c_longlong);
     if (t.stride_k > most or t.stride_nb > most) return invalid("exl3 linear list strides");
-    const wk = waves(k, n);
+    const wk = try resolvedWaves(k, n, t.waves);
     var a: Args = .{};
     try a.add(xh);
     try a.add(t.words);
@@ -269,7 +282,7 @@ pub fn linearGrid(
     const out_elems = std.math.mul(u64, rows, y_stride) catch return invalid("exl3 linear grid spans");
     const out_bytes = std.math.mul(u64, out_elems, if (y_kind == 0) 4 else 2) catch return invalid("exl3 linear grid spans");
     if (t.stride_k > most or t.stride_nb > most or out_bytes > most) return invalid("exl3 linear grid strides");
-    const wk: u32 = if (force_w4) 4 else waves(k, n);
+    const wk: u32 = if (force_w4) 4 else try resolvedWaves(k, n, t.waves);
     const my = gridRowsY(rows, n);
     var a: Args = .{};
     try a.add(xh);
@@ -404,6 +417,9 @@ test "exl3 launches: shapes in whole blocks, CUDA's wave counts, and LDS for at 
     try std.testing.expectEqual(@as(u32, 8 * 8 * 128 * 4), sharedBytes(8, 64));
     try std.testing.expectEqual(@as(?usize, 5), widthIndex(16));
     try std.testing.expectEqual(@as(?usize, null), widthIndex(14));
+    try std.testing.expectEqual(@as(u32, 8), try resolvedWaves(2048, 4096, 8));
+    try std.testing.expectEqual(@as(u32, 4), try resolvedWaves(2048, 4096, 0));
+    try std.testing.expectError(error.Invalid, resolvedWaves(2048, 4096, 2));
 }
 
 test "exl3 launches: routed counts, byte spans and the plain domain stay within the kernels' signed arguments" {
@@ -447,4 +463,5 @@ test "exl3 launches: grouped and grid helpers refuse invalid shapes before launc
 
 test {
     _ = screen;
+    _ = partial;
 }
